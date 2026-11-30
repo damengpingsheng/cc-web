@@ -5317,7 +5317,71 @@ async function testMidRunContextGuard() {
         .filter((e) => e?.event === 'process_spawn' && e.sessionId === sid9.slice(0, 8));
       assert(spawns9.length === 5, `Expected run + 2 compact/replay pairs (5 spawns), got ${spawns9.length}`);
 
-      // 10) 空输出 /compact 的单次与两次运行中自动压缩：验证实际 WS 到达顺序
+      // 10) Claude 原生 jsonl 同步与旧快照清洗：滤除运行中自动压缩噪声（[Request interrupted by user]、
+      //     No response requested.、自动 /compact、隐藏续跑提示），同时保留 compact-summary 与真实手动中断/压缩。
+      const cleanupSessionId = 'midrun-jsonl-cleanup-session';
+      const cleanupClaudeId = 'midrun-jsonl-cleanup-claude';
+      const cleanupCwd = path.join(tempRoot, 'cleanup-work');
+      const cleanupProjectName = cleanupCwd.replace(/^\//, '-').replace(/\//g, '-');
+      const cleanupProjectDir = path.join(homeDir, '.claude', 'projects', cleanupProjectName);
+      mkdirp(cleanupCwd);
+      mkdirp(cleanupProjectDir);
+      const hiddenPrompt = '[系统提示：上一轮执行过程中因上下文接近窗口安全上限，cc-web 已在第 1 次安全边界暂停并完成了 /compact 上下文压缩。]\n\n请基于压缩摘要与当前工作区已落盘的真实状态，直接接着完成先前尚未收尾的工作，不要从头重复已经完成的步骤。\n\n原始任务要求：\nreal user prompt';
+      fs.writeFileSync(path.join(cleanupProjectDir, `${cleanupClaudeId}.jsonl`), [
+        JSON.stringify({ type: 'user', cwd: cleanupCwd, timestamp: '2026-11-27T01:00:00.000Z', message: { content: 'real user prompt' } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-11-27T01:00:01.000Z', message: { content: [{ type: 'text', text: 'first half answer' }] } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-11-27T01:00:02.000Z', message: { content: [{ type: 'text', text: '[Request interrupted by user]' }] } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-11-27T01:00:03.000Z', message: { content: [{ type: 'text', text: 'No response requested.' }] } }),
+        JSON.stringify({ type: 'user', isCompactSummary: true, timestamp: '2026-11-27T01:00:04.000Z', message: { content: 'midrun summary body' } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-11-27T01:00:05.000Z', message: { content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>' } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-11-27T01:00:06.000Z', message: { content: '<local-command-stdout>Compacted</local-command-stdout>' } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-11-27T01:00:07.000Z', message: { content: hiddenPrompt } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-11-27T01:00:08.000Z', message: { content: [{ type: 'text', text: 'second half answer' }] } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-11-27T01:00:09.000Z', message: { content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>' } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-11-27T01:00:10.000Z', message: { content: '<local-command-stdout>Manual compact ok</local-command-stdout>' } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-11-27T01:00:11.000Z', message: { content: 'manual task' } }),
+        JSON.stringify({ type: 'user', timestamp: '2026-11-27T01:00:12.000Z', message: { content: [{ type: 'text', text: '[Request interrupted by user]' }] } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-11-27T01:00:13.000Z', message: { content: [{ type: 'text', text: 'No response requested.' }] } }),
+      ].join('\n') + '\n');
+      fs.writeFileSync(path.join(sessionsDir, `${cleanupSessionId}.json`), JSON.stringify({
+        id: cleanupSessionId,
+        agent: 'claude',
+        title: 'real user prompt',
+        cwd: cleanupCwd,
+        importedFrom: cleanupProjectName,
+        claudeSessionId: cleanupClaudeId,
+        messages: [
+          { role: 'user', content: 'real user prompt', attachments: [{ id: 'keep-att' }] },
+          { role: 'assistant', content: 'first half answer', toolCalls: [], segments: [{ type: 'text', content: 'first half answer' }] },
+          { role: 'user', content: '[Request interrupted by user]' },
+          { role: 'assistant', content: 'No response requested.', toolCalls: [], segments: [{ type: 'text', content: 'No response requested.' }] },
+          { role: 'system', kind: 'compact-summary', content: 'midrun summary body' },
+          { role: 'user', kind: 'local-command', content: '', localCommand: { type: 'slash', command: '/compact', stdout: 'Compacted', stderr: '' } },
+          { role: 'user', content: hiddenPrompt },
+          { role: 'assistant', content: 'second half answer', toolCalls: [], segments: [{ type: 'text', content: 'second half answer' }] },
+          { role: 'user', kind: 'local-command', content: '', localCommand: { type: 'slash', command: '/compact', stdout: 'Manual compact ok', stderr: '' } },
+          { role: 'user', content: 'manual task' },
+          { role: 'user', content: '[Request interrupted by user]' },
+          { role: 'assistant', content: 'No response requested.', toolCalls: [], segments: [{ type: 'text', content: 'No response requested.' }] },
+        ],
+      }));
+      ws.send(JSON.stringify({ type: 'load_session', sessionId: cleanupSessionId }));
+      const cleanedInfo = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === cleanupSessionId);
+      const cleanedMsgs = cleanedInfo.messages || [];
+      assert(!cleanedMsgs.some((m) => (m.content || '').includes('cc-web 已在第 1 次安全边界暂停')),
+        'Cleaned session must not contain leaked mid-run continuation prompt');
+      assert(cleanedMsgs.filter((m) => m.kind === 'compact-summary').length === 1,
+        'Cleaned session must preserve compact-summary card');
+      assert(cleanedMsgs.filter((m) => m.kind === 'local-command' && m.localCommand?.command === '/compact').length === 1
+        && cleanedMsgs.find((m) => m.kind === 'local-command')?.localCommand?.stdout === 'Manual compact ok',
+        'Cleaned session must strip mid-run /compact card while keeping genuine manual /compact');
+      assert(cleanedMsgs.filter((m) => m.content === '[Request interrupted by user]').length === 1
+        && cleanedMsgs.filter((m) => m.content === 'No response requested.').length === 1,
+        'Cleaned session must strip mid-run abort noise while keeping genuine manual user interrupt');
+      assert(cleanedMsgs[0]?.attachments?.[0]?.id === 'keep-att',
+        'Cleaning mid-run noise must preserve cc-web-only attachments on real messages');
+
+      // 11) 空输出 /compact 的单次与两次运行中自动压缩：验证实际 WS 到达顺序
       ws.send(JSON.stringify({ type: 'new_session', agent: 'claude', cwd: workDir, mode: 'yolo', taskMode: 'local' }));
       const s11a = await nextMessage(messages, ws, (msg) => (
         msg.type === 'session_info' && msg.agent === 'claude'

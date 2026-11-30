@@ -3502,10 +3502,18 @@ function syncImportedSession(sessionId, { diffChanged = false } = {}) {
   const next = parsed.messages;
   const previousTotal = previous.length;
 
+  const hasLeakedMidRunPrompt = source.agent === 'claude'
+    && previous.some((message) => message?.role === 'user' && !message?.kind && isMidRunContinuationText(message.content));
+  const cleanedPrevious = hasLeakedMidRunPrompt ? stripMidRunNoiseFromSavedMessages(previous) : previous;
+  const claudeMidRunNoiseCleanup = hasLeakedMidRunPrompt
+    && cleanedPrevious.length < previousTotal
+    && (next.length >= cleanedPrevious.length || isClaudeToolLayoutMigration(cleanedPrevious, next));
+
   // Preserve cc-web-only fields that native history does not contain.
-  for (let i = 0; i < previousTotal && i < next.length; i++) {
-    if (previous[i]?.attachments && !next[i]?.attachments) {
-      next[i].attachments = previous[i].attachments;
+  const attachmentSource = claudeMidRunNoiseCleanup ? cleanedPrevious : previous;
+  for (let i = 0; i < attachmentSource.length && i < next.length; i++) {
+    if (attachmentSource[i]?.attachments && !next[i]?.attachments) {
+      next[i].attachments = attachmentSource[i].attachments;
     }
   }
 
@@ -3523,7 +3531,9 @@ function syncImportedSession(sessionId, { diffChanged = false } = {}) {
   }
   if (source.agent === 'claude' && !diffChanged) {
     // Claude history is append-only in the existing sync contract.
-    if (claudeToolLayoutMigration && exactNativePrefix) {
+    if (claudeMidRunNoiseCleanup) {
+      fromIndex = firstChangedMessageIndex(previous, next);
+    } else if (claudeToolLayoutMigration && exactNativePrefix) {
       if (next.length > previousTotal) fromIndex = previousTotal;
     } else if (claudeToolLayoutMigration) {
       // Only container/segment boundaries changed: rebuild the visible history
@@ -3535,7 +3545,7 @@ function syncImportedSession(sessionId, { diffChanged = false } = {}) {
     // Codex 历史可能因分段重建或压缩而少于旧快照；逐轮匹配后只替换能确认
     // 属于同一用户输入的助手轮次，cc-web-only 轮次和尾部消息继续保留。
     fromIndex = 0;
-  } else if (next.length >= previousTotal || claudeToolLayoutMigration) {
+  } else if (next.length >= previousTotal || claudeToolLayoutMigration || claudeMidRunNoiseCleanup) {
     // Codex 会在不增加条数的情况下更新当前 assistant/工具消息，故同长度也需 diff；
     // claude 带 diffChanged 时（刚落盘过合并版轮次，快照已不是原生历史的前缀）同理。
     // 但当解析出的原生历史比已落盘的更短时（例如浏览器下发的轮次经隔离 CODEX_HOME
@@ -3891,6 +3901,10 @@ function recoverMidRunInput(inputText) {
   const rootMarker = '\n\n原始任务要求：\n';
   const rootOffset = text.indexOf(rootMarker, match[0].length);
   return { isCompact: false, hideInHistory: true, count: Number(match[1]), rootTaskText: rootOffset < 0 ? '' : text.slice(rootOffset + rootMarker.length) };
+}
+
+function isMidRunContinuationText(inputText) {
+  return /^\[系统提示：上一轮执行过程中因上下文接近窗口安全上限，cc-web 已在第 \d+ 次安全边界暂停并完成了 \/compact 上下文压缩。\]\n\n请基于压缩摘要与当前工作区已落盘的真实状态，直接接着完成先前尚未收尾的工作，不要从头重复已经完成的步骤。/.test(String(inputText || '').trimStart());
 }
 
 function clearMidRunGraceTimer(guard) {
@@ -7317,11 +7331,75 @@ function extractClaudeUserText(raw) {
 function isInjectedClaudeUserEntry(entry, text) {
   if (entry?.isMeta === true) return true;
   const normalized = String(text || '').trimStart();
+  if (isMidRunContinuationText(normalized)) return true;
   // stream-json marks Skill context as synthetic but omits isMeta; require both
   // signals here so a real user message with the same prefix is left untouched.
   if (entry?.isSynthetic === true && CLAUDE_SKILL_CONTEXT_PREFIX.test(normalized)) return true;
   const match = normalized.match(/^<([a-z-]+)>/);
   return match ? INJECTED_USER_TAGS.has(match[1]) : false;
+}
+
+function isMidRunCompactCommandMessage(message) {
+  return message?.role === 'user'
+    && message?.kind === 'local-command'
+    && message?.localCommand?.type === 'slash'
+    && /^\/compact(?:\s|$)/.test(String(message.localCommand.command || '').trim());
+}
+
+function isMidRunInterruptNoticeMessage(message) {
+  return message?.role === 'user'
+    && !message?.kind
+    && String(message?.content || '').trim() === '[Request interrupted by user]';
+}
+
+function isMidRunNoResponseMessage(message) {
+  return message?.role === 'assistant'
+    && !(message?.toolCalls?.length)
+    && String(message?.content || '').trim() === 'No response requested.';
+}
+
+function stripPrecedingMidRunCompactArtifacts(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return;
+  const keptTail = [];
+  let strippedCompactCmd = false;
+  let strippedNoResponse = false;
+  while (messages.length > 0) {
+    const tail = messages[messages.length - 1];
+    if (tail?.role === 'system' && tail?.kind === 'compact-summary') {
+      keptTail.push(messages.pop());
+      continue;
+    }
+    if (!strippedCompactCmd && isMidRunCompactCommandMessage(tail)) {
+      strippedCompactCmd = true;
+      messages.pop();
+      continue;
+    }
+    if (strippedCompactCmd && !strippedNoResponse && isMidRunNoResponseMessage(tail)) {
+      strippedNoResponse = true;
+      messages.pop();
+      continue;
+    }
+    if (strippedCompactCmd && isMidRunInterruptNoticeMessage(tail)) {
+      messages.pop();
+      break;
+    }
+    break;
+  }
+  while (keptTail.length > 0) {
+    messages.push(keptTail.pop());
+  }
+}
+
+function stripMidRunNoiseFromSavedMessages(messages) {
+  const cleaned = [];
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role === 'user' && !message?.kind && isMidRunContinuationText(message.content)) {
+      stripPrecedingMidRunCompactArtifacts(cleaned);
+      continue;
+    }
+    cleaned.push(message);
+  }
+  return cleaned;
 }
 
 // /model 这类斜杠命令的回显里带 \x1b[1m 之类的样式码，是给终端看的，
@@ -7427,6 +7505,10 @@ function parseJsonlToMessages(lines) {
             prev.localCommand.stdout = local.stdout;
             prev.localCommand.stderr = local.stderr;
           }
+          continue;
+        }
+        if (isMidRunContinuationText(content)) {
+          stripPrecedingMidRunCompactArtifacts(messages);
           continue;
         }
         // caveat、系统提醒、subagent 完成通知等纯注入内容不是用户说的话，没有阅读价值
