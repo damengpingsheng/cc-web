@@ -2127,7 +2127,7 @@ async function main() {
   // cache_creation = 200k tokens ≥ 默认 200k 窗口的 80%），导入后发消息应先 /compact 再重放
   createFakeClaudeHistory(homeDir, {
     sessionId: 'claude-usage-import-test',
-    projectDirName: 'tmp-project-usage',
+    projectDirName: claudeUsageFixtureCwd.replace(/\//g, '-'),
     prompt: 'Claude usage import prompt',
     answer: 'Claude usage import answer',
     cwd: claudeUsageFixtureCwd,
@@ -2780,15 +2780,26 @@ async function main() {
     assert(usageImportItem, 'Claude high-usage fixture should be listed');
     ws.send(JSON.stringify({ type: 'import_native_session', sessionId: usageImportItem.sessionId, projectDir: usageImportItem.dir }));
     const usageSession = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'claude' && msg.title === 'Claude usage import prompt');
+    const preemptEvents = [];
+    const preemptListener = (buf) => {
+      try { preemptEvents.push(JSON.parse(String(buf))); } catch {}
+    };
+    ws.on('message', preemptListener);
     ws.send(JSON.stringify({ type: 'message', text: 'preempt usage replay prompt', sessionId: usageSession.sessionId, mode: 'yolo', agent: 'claude' }));
     const preemptNotice = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /◎ 检测到上下文接近上限，先执行压缩再发送您的消息/.test(msg.message || ''));
     assert(preemptNotice.kind === 'compact', 'Preemptive compact notice should be a kind=compact system_message');
     await nextMessage(messages, ws, (msg) => msg.type === 'text_delta' && /Claude compact finished/.test(msg.text || ''));
     await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /上下文已压缩（前 93,158 → 后 5,762 tokens）/.test(msg.message || ''));
-    await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /已自动按压缩计划继续执行/.test(msg.message || ''));
+    const preemptResume = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /已自动按压缩计划继续执行/.test(msg.message || ''));
+    assert(preemptResume.kind === 'compact' && /前置上下文压缩已完成，现已自动按压缩计划继续执行您的消息/.test(preemptResume.message || ''),
+      `Preemptive compact must emit preemptive-specific resume notice (got ${preemptResume.message})`);
     const preemptReplay = await nextMessage(messages, ws, (msg) => msg.type === 'text_delta' && /preempt usage replay prompt/.test(msg.text || ''));
     assert(/preempt usage replay prompt/.test(preemptReplay.text || ''), 'Original prompt must be replayed after preemptive compact');
-    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === usageSession.sessionId);
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === usageSession.sessionId && !msg.willContinue);
+    ws.off('message', preemptListener);
+    const preemptSysTexts = preemptEvents.filter((e) => e.type === 'system_message').map((e) => e.message || '');
+    assert(!preemptSysTexts.some((text) => /因上下文过大失败|下次继续在同一会话发送即可/.test(text)),
+      `Preemptive compact must not emit error-replay or manual-compact wording (got ${JSON.stringify(preemptSysTexts)})`);
     const preemptSpawns = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
       .trim()
       .split('\n')
@@ -3118,6 +3129,7 @@ async function main() {
   await testRecoveryReplayRuntime();
   await testMidRunRecoveryAttach();
   await testMidRunContextGuard();
+  await testEmptyStreamBubbleCleanup();
 
   // Static + HTTP-header checks for XSS hardening (Goal 2)
   await testXssHardening();
@@ -5121,6 +5133,11 @@ async function testMidRunContextGuard() {
       ws.send(JSON.stringify({ type: 'new_session', agent: 'claude', cwd: workDir, mode: 'yolo', taskMode: 'local' }));
       const s1 = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'claude');
       const sid1 = s1.sessionId;
+      const midrunEvents1 = [];
+      const midrunListener1 = (buf) => {
+        try { midrunEvents1.push(JSON.parse(String(buf))); } catch {}
+      };
+      ws.on('message', midrunListener1);
       ws.send(JSON.stringify({ type: 'message', text: 'trigger claude midrun guard', sessionId: sid1, mode: 'yolo', agent: 'claude' }));
 
       const midrunNotice1 = await nextMessage(messages, ws, (msg) => (
@@ -5132,11 +5149,19 @@ async function testMidRunContextGuard() {
 
       await nextMessage(messages, ws, (msg) => msg.type === 'text_delta' && /Claude compact finished/.test(msg.text || ''));
       await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /上下文已压缩/.test(msg.message || ''));
+      const midrunResume1 = await nextMessage(messages, ws, (msg) => (
+        msg.type === 'system_message' && /运行中上下文压缩已完成，现已自动继续执行当前任务/.test(msg.message || '')
+      ));
+      assert(midrunResume1.kind === 'compact', 'Mid-run compact completion must emit kind=compact resume notice');
       const contDelta1 = await nextMessage(messages, ws, (msg) => msg.type === 'text_delta' && /MIDRUN_CONTINUATION_COMPLETED: HAS_ROOT/.test(msg.text || ''));
       assert(/MIDRUN_CONTINUATION_COMPLETED: HAS_ROOT/.test(contDelta1.text || ''), 'Continuation turn must receive rootTaskText');
       const finalDone1 = await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sid1 && msg.willContinue === false);
       assert(finalDone1.willContinue === false, 'Final continuation turn must emit done with willContinue=false');
+      ws.off('message', midrunListener1);
       assert(!messages.some((msg) => msg.type === 'error'), 'Mid-run abort + continuation must not emit error messages');
+      const midrunSysTexts1 = midrunEvents1.filter((e) => e.type === 'system_message').map((e) => e.message || '');
+      assert(!midrunSysTexts1.some((text) => /因上下文过大失败|下次继续在同一会话发送即可/.test(text)),
+        `Mid-run auto compact must not emit error-replay or manual-compact wording (got ${JSON.stringify(midrunSysTexts1)})`);
 
       const saved1 = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sid1}.json`), 'utf8'));
       if (saved1.claudeSessionId) mockStateFiles.push(path.join(os.tmpdir(), `cc-web-mock-claude-${saved1.claudeSessionId}.json`));
@@ -5292,6 +5317,71 @@ async function testMidRunContextGuard() {
         .filter((e) => e?.event === 'process_spawn' && e.sessionId === sid9.slice(0, 8));
       assert(spawns9.length === 5, `Expected run + 2 compact/replay pairs (5 spawns), got ${spawns9.length}`);
 
+      // 10) 空输出 /compact 的单次与两次运行中自动压缩：验证实际 WS 到达顺序
+      ws.send(JSON.stringify({ type: 'new_session', agent: 'claude', cwd: workDir, mode: 'yolo', taskMode: 'local' }));
+      const s11a = await nextMessage(messages, ws, (msg) => (
+        msg.type === 'session_info' && msg.agent === 'claude'
+        && ![sid1, sid2, sid3, sid5, sid6, sid7].includes(msg.sessionId)
+      ));
+      const sid11a = s11a.sessionId;
+      const events11a = [];
+      const listener11a = (buf) => {
+        try { events11a.push(JSON.parse(String(buf))); } catch {}
+      };
+      ws.on('message', listener11a);
+      ws.send(JSON.stringify({ type: 'message', text: 'trigger claude midrun empty compact', sessionId: sid11a, mode: 'yolo', agent: 'claude' }));
+      await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sid11a && msg.willContinue === false);
+      ws.off('message', listener11a);
+      const saved11a = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sid11a}.json`), 'utf8'));
+      if (saved11a.claudeSessionId) mockStateFiles.push(path.join(os.tmpdir(), `cc-web-mock-claude-${saved11a.claudeSessionId}.json`));
+      const iHalfText = events11a.findIndex((e) => e.type === 'text_delta' && /MIDRUN_HALF_PROGRESS_TEXT/.test(e.text || ''));
+      const iMidAbort = events11a.findIndex((e) => e.type === 'system_message' && /运行中上下文接近安全上限/.test(e.message || ''));
+      const iDoneCont1 = events11a.findIndex((e) => e.type === 'done' && e.sessionId === sid11a && e.willContinue === true);
+      const iBoundary = events11a.findIndex((e) => e.type === 'system_message' && /上下文已压缩/.test(e.message || ''));
+      const iMidResume = events11a.findIndex((e) => e.type === 'system_message' && /运行中上下文压缩已完成/.test(e.message || ''));
+      const iDoneCont2 = events11a.findIndex((e, idx) => idx > iDoneCont1 && e.type === 'done' && e.sessionId === sid11a && e.willContinue === true);
+      const iContText = events11a.findIndex((e) => e.type === 'text_delta' && /MIDRUN_CONTINUATION_COMPLETED/.test(e.text || ''));
+      const iFinalDone = events11a.findIndex((e) => e.type === 'done' && e.sessionId === sid11a && e.willContinue === false);
+      assert(
+        iHalfText >= 0 && iMidAbort > iHalfText && iDoneCont1 > iMidAbort
+        && iBoundary > iDoneCont1 && iMidResume > iBoundary && iDoneCont2 > iMidResume
+        && iContText > iDoneCont2 && iFinalDone > iContText,
+        `Empty /compact mid-run WS sequence out of order: ${JSON.stringify({
+          iHalfText, iMidAbort, iDoneCont1, iBoundary, iMidResume, iDoneCont2, iContText, iFinalDone,
+        })}`,
+      );
+      assert(!events11a.some((e) => e.type === 'text_delta' && /Claude compact finished/.test(e.text || '')),
+        'Empty compact fixture must not emit compact text_delta');
+
+      ws.send(JSON.stringify({ type: 'new_session', agent: 'claude', cwd: workDir, mode: 'yolo', taskMode: 'local' }));
+      const s11b = await nextMessage(messages, ws, (msg) => (
+        msg.type === 'session_info' && msg.agent === 'claude'
+        && ![sid1, sid2, sid3, sid5, sid6, sid7, sid11a].includes(msg.sessionId)
+      ));
+      const sid11b = s11b.sessionId;
+      const events11b = [];
+      const listener11b = (buf) => {
+        try { events11b.push(JSON.parse(String(buf))); } catch {}
+      };
+      ws.on('message', listener11b);
+      ws.send(JSON.stringify({ type: 'message', text: 'trigger claude midrun double empty compact', sessionId: sid11b, mode: 'yolo', agent: 'claude' }));
+      await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sid11b && msg.willContinue === false);
+      ws.off('message', listener11b);
+      const saved11b = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sid11b}.json`), 'utf8'));
+      if (saved11b.claudeSessionId) mockStateFiles.push(path.join(os.tmpdir(), `cc-web-mock-claude-${saved11b.claudeSessionId}.json`));
+      const abortIndices = events11b.map((e, idx) => (e.type === 'system_message' && /运行中上下文接近安全上限/.test(e.message || '') ? idx : -1)).filter((idx) => idx >= 0);
+      const boundaryIndices = events11b.map((e, idx) => (e.type === 'system_message' && /上下文已压缩/.test(e.message || '') ? idx : -1)).filter((idx) => idx >= 0);
+      const resumeIndices = events11b.map((e, idx) => (e.type === 'system_message' && /运行中上下文压缩已完成/.test(e.message || '') ? idx : -1)).filter((idx) => idx >= 0);
+      assert(abortIndices.length === 2 && boundaryIndices.length === 2 && resumeIndices.length === 2,
+        `Double mid-run empty compact must emit 2 sets of notices (got abort=${abortIndices.length}, boundary=${boundaryIndices.length}, resume=${resumeIndices.length})`);
+      assert(abortIndices[0] < boundaryIndices[0] && boundaryIndices[0] < resumeIndices[0]
+        && resumeIndices[0] < abortIndices[1] && abortIndices[1] < boundaryIndices[1] && boundaryIndices[1] < resumeIndices[1],
+        'Double mid-run empty compact notices must strictly alternate round-by-round');
+      const spawns11b = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
+        .split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
+        .filter((e) => e?.event === 'process_spawn' && e.sessionId === sid11b.slice(0, 8));
+      assert(spawns11b.length === 5, `Double mid-run empty compact must spawn 5 times, got ${spawns11b.length}`);
+
       ws.close();
     });
   } finally {
@@ -5301,6 +5391,130 @@ async function testMidRunContextGuard() {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
   console.log('Mid-run context guard checks passed.');
+}
+
+async function testEmptyStreamBubbleCleanup() {
+  const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+  const start = appSource.indexOf('  function hasStreamingBubbleContent(bubble) {');
+  const end = appSource.indexOf('\n  // --- Rendering ---', start);
+  assert(start >= 0 && end > start, 'Streaming bubble helpers must be extractable from public/app.js');
+  const fnSource = appSource.slice(start, end);
+
+  const runFinish = ({ text = '', hasTool = false, willContinue = false }) => {
+    let adoptCount = 0;
+    let removed = false;
+    let idRemoved = false;
+    const bubble = {
+      textContent: text,
+      querySelector: (sel) => (hasTool && sel.includes('.tool-call') ? {} : null),
+    };
+    const streamEl = {
+      querySelector: (sel) => (sel === '.msg-bubble' ? bubble : null),
+      querySelectorAll: () => [],
+      removeAttribute: (attr) => { if (attr === 'id') idRemoved = true; },
+      remove: () => { removed = true; },
+    };
+    const state = { virtStreamEl: streamEl, currentSessionId: 's1' };
+    const fn = new Function('state', 'streamEl', 'willContinue', `
+      let isGenerating = true;
+      let queuedGenerationRestartSessionId = null;
+      let pendingText = '';
+      let currentSessionId = state.currentSessionId;
+      let virtStreamEl = state.virtStreamEl;
+      let virtItems = [];
+      let stickToBottom = true;
+      let streamingSegments = [];
+      let pendingBackgroundTasks = [];
+      const sendBtn = { hidden: true };
+      const abortBtn = { hidden: false };
+      const msgInput = { focus() {} };
+      const messagesDiv = { querySelector: () => null };
+      const activeToolCalls = new Map();
+      const sessionGoalState = new Map();
+      const document = {
+        querySelectorAll: () => [],
+        getElementById: (id) => (id === 'streaming-msg' ? streamEl : null),
+        createElement: () => ({ className: '', innerHTML: '' }),
+      };
+      const setCurrentSessionRunningState = () => {};
+      const flushRender = () => {};
+      const appendBackgroundNote = () => {};
+      const setMsgTimeText = () => {};
+      const virtAttachStream = () => {};
+      const virtAdoptStream = () => { if (virtStreamEl) { virtStreamEl = null; state.adopted++; } };
+      const virtRebalance = () => {};
+      const scrollToBottom = () => {};
+      const updateGoalBar = () => {};
+      const syncComposerAction = () => {};
+      ${fnSource}
+      finishGenerating('s1', { willContinue });
+      state.virtStreamEl = virtStreamEl;
+      state.isGenerating = isGenerating;
+      state.queuedRestartId = queuedGenerationRestartSessionId;
+      state.abortHidden = abortBtn.hidden;
+    `);
+    state.adopted = 0;
+    fn(state, streamEl, willContinue);
+    adoptCount = state.adopted;
+    return {
+      adoptCount,
+      removed,
+      idRemoved,
+      virtStreamEl: state.virtStreamEl,
+      isGenerating: state.isGenerating,
+      queuedRestartId: state.queuedRestartId,
+      abortHidden: state.abortHidden,
+    };
+  };
+
+  const emptyRes = runFinish({ text: '   \n  ', hasTool: false });
+  assert(emptyRes.removed === true && emptyRes.adoptCount === 0 && emptyRes.virtStreamEl === null,
+    `Empty streaming bubble must be removed without adopting (got ${JSON.stringify(emptyRes)})`);
+
+  const textRes = runFinish({ text: 'hello', hasTool: false });
+  assert(textRes.removed === false && textRes.idRemoved === true && textRes.adoptCount === 1 && textRes.isGenerating === false && textRes.abortHidden === true,
+    `Non-empty text streaming bubble must be adopted (got ${JSON.stringify(textRes)})`);
+
+  const toolRes = runFinish({ text: '', hasTool: true });
+  assert(toolRes.removed === false && toolRes.idRemoved === true && toolRes.adoptCount === 1,
+    `Tool-only streaming bubble must be adopted (got ${JSON.stringify(toolRes)})`);
+
+  const contTextRes = runFinish({ text: 'halfway', hasTool: false, willContinue: true });
+  assert(contTextRes.removed === false && contTextRes.idRemoved === true && contTextRes.adoptCount === 1
+    && contTextRes.isGenerating === true && contTextRes.queuedRestartId === 's1' && contTextRes.abortHidden === false,
+    `willContinue=true must seal non-empty bubble while keeping generation active (got ${JSON.stringify(contTextRes)})`);
+
+  const contEmptyRes = runFinish({ text: '  ', hasTool: false, willContinue: true });
+  assert(contEmptyRes.removed === true && contEmptyRes.adoptCount === 0 && contEmptyRes.virtStreamEl === null
+    && contEmptyRes.isGenerating === true && contEmptyRes.queuedRestartId === 's1',
+    `willContinue=true must drop empty bubble while keeping generation active (got ${JSON.stringify(contEmptyRes)})`);
+
+  // Verify persisted-count & DOM-index mapping ignores ephemeral system notices
+  const virtCountStart = appSource.indexOf('  function virtItemCount() {');
+  const virtCountEnd = appSource.indexOf('  function virtEnsureSpacers() {', virtCountStart);
+  assert(virtCountStart >= 0 && virtCountEnd > virtCountStart, 'virtPersistedItemCount helpers must be extractable');
+  const virtHelperSource = appSource.slice(virtCountStart, virtCountEnd);
+  const virtCheck = new Function('items', `
+    let virtItems = items;
+    ${virtHelperSource}
+    return {
+      total: virtItemCount(),
+      persisted: virtPersistedItemCount(),
+      idx0: virtDomIndexForPersistedIndex(0),
+      idx1: virtDomIndexForPersistedIndex(1),
+      idx2: virtDomIndexForPersistedIndex(2),
+      idx3: virtDomIndexForPersistedIndex(3),
+    };
+  `)( [
+    { el: { dataset: {} } },
+    { el: { dataset: { ephemeral: '1' } } },
+    { el: { dataset: {} } },
+    { el: { dataset: { ephemeral: '1' } } },
+  ]);
+  assert(virtCheck.total === 4 && virtCheck.persisted === 2 && virtCheck.idx0 === 0 && virtCheck.idx1 === 2 && virtCheck.idx2 === 4 && virtCheck.idx3 === 4,
+    `Ephemeral items must not skew persisted count or replaceFrom mapping (got ${JSON.stringify(virtCheck)})`);
+
+  console.log('Empty stream bubble cleanup checks passed.');
 }
 
 main().catch((err) => {

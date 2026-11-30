@@ -3818,7 +3818,17 @@ function compactAutoStartMessage(agent) {
     : '检测到上下文达到上限，正在按 Claude Code 原版策略自动执行 /compact，然后继续当前任务…';
 }
 
-function compactAutoResumeMessage(agent) {
+function compactAutoResumeMessage(agent, trigger = 'error') {
+  if (trigger === 'midrun') {
+    return agent === 'codex'
+      ? '运行中上下文压缩已完成，现已自动继续当前任务。'
+      : '◎ 运行中上下文压缩已完成，现已自动继续执行当前任务。';
+  }
+  if (trigger === 'preemptive') {
+    return agent === 'codex'
+      ? '前置上下文压缩已完成，现已自动按压缩计划继续执行您的消息。'
+      : '◎ 前置上下文压缩已完成，现已自动按压缩计划继续执行您的消息。';
+  }
   return agent === 'codex'
     ? '检测到上一条请求因上下文过大失败，现已按 Codex 压缩计划继续执行。'
     : '检测到上一条请求因上下文过大失败，现已自动按压缩计划继续执行。';
@@ -4277,6 +4287,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   let shouldReturnForFollowup = false;
   let shouldAutoCompact = false;
   let compactAutoRetryRequested = false;
+  let compactAutoTrigger = 'error';
   let midRunLimitReached = false;
   let autoCompactLimitReached = false;
 
@@ -4287,6 +4298,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     const retry = pendingCompactRetries.get(sessionId);
     compactAutoRetryRequested = !!(retry?.text && retry?.reason === 'auto');
     if (compactAutoRetryRequested) {
+      compactAutoTrigger = retry?.trigger || 'error';
       if (contextLimitExceeded || completionError || userAbort || (typeof exitCode === 'number' && exitCode !== 0)) {
         pendingCompactRetries.delete(sessionId);
       } else {
@@ -4308,6 +4320,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
           text: pendingRetry?.text || entry.inputText || '',
           mode: pendingRetry?.mode || entry.mode || session.permissionMode || 'yolo',
           reason: 'auto',
+          trigger: 'midrun',
           hideInHistory: true,
           skipUserHistory: true,
           rootTaskText: pendingRetry?.rootTaskText || entry.rootTaskText,
@@ -4324,6 +4337,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
           text: pendingRetry?.text || entry.inputText || '',
           mode: pendingRetry?.mode || entry.mode || session.permissionMode || 'yolo',
           reason: 'auto',
+          trigger: 'error',
           hideInHistory: pendingRetry?.hideInHistory || entry.hideInHistory,
           skipUserHistory: true,
           rootTaskText: pendingRetry?.rootTaskText || entry.rootTaskText,
@@ -4349,7 +4363,9 @@ function handleProcessComplete(sessionId, exitCode, signal) {
           rootTaskText,
           mode: entry.mode || session.permissionMode || 'yolo',
           reason: 'auto',
+          trigger: 'midrun',
           hideInHistory: true,
+          skipUserHistory: true,
         });
         shouldAutoCompact = true;
       }
@@ -4413,8 +4429,15 @@ function handleProcessComplete(sessionId, exitCode, signal) {
         if (!shouldReturnForFollowup) {
           wsSend(entry.ws, { type: 'system_message', message: '自动 /compact 未成功，已暂停续跑，请检查错误后手动处理。' });
         } else {
-          wsSend(entry.ws, { type: 'system_message', message: compactDoneMessage(entry.agent || 'claude') });
-          wsSend(entry.ws, { type: 'system_message', message: compactAutoResumeMessage(entry.agent || 'claude') });
+          const compactAgent = entry.agent || 'claude';
+          if (compactAutoTrigger === 'error' && compactAgent === 'codex') {
+            wsSend(entry.ws, { type: 'system_message', message: compactDoneMessage(compactAgent) });
+          }
+          wsSend(entry.ws, {
+            type: 'system_message',
+            kind: 'compact',
+            message: compactAutoResumeMessage(compactAgent, compactAutoTrigger),
+          });
         }
       } else if (contextLimitExceeded) {
         wsSend(entry.ws, { type: 'system_message', message: '已尝试执行 /compact，但仍未成功解除上下文超限。请手动缩小输入范围后重试。' });
@@ -6642,7 +6665,7 @@ async function handleMessage(ws, msg, options = {}) {
         wsSend(ws, { type: 'system_message', kind: 'compact', message: '◎ 检测到上下文接近上限，先执行压缩再发送您的消息' });
         // 与 handleProcessComplete 的 auto 分支完全一致的注入方式：
         // reason:'auto' 的重试条目 + kind:'compact' 的 slash 标记 + /compact 走 handleMessage spawn
-        pendingCompactRetries.set(session.id, { text: normalizedText, mode: session.permissionMode || 'yolo', reason: 'auto' });
+        pendingCompactRetries.set(session.id, { text: normalizedText, mode: session.permissionMode || 'yolo', reason: 'auto', trigger: 'preemptive' });
         pendingSlashCommands.set(session.id, { kind: 'compact' });
         handleMessage(ws, { text: '/compact', sessionId: session.id, mode: session.permissionMode || 'yolo' }, { hideInHistory: true });
         return;

@@ -199,7 +199,10 @@ function readStdin() {
     || effectiveInput === 'trigger claude midrun overflow loop'
     || effectiveInput === 'trigger claude midrun grace'
     || effectiveInput === 'trigger claude midrun p0 loop'
+    || effectiveInput === 'trigger claude midrun empty compact'
+    || effectiveInput === 'trigger claude midrun double empty compact'
     || (/上一轮执行过程中因上下文接近窗口安全上限/.test(effectiveInput) && state.midrunOverflowLoop)
+    || (/上一轮执行过程中因上下文接近窗口安全上限/.test(effectiveInput) && (state.midrunRemaining || 0) > 0)
   ) {
     if (effectiveInput === 'trigger claude midrun p0 loop') {
       state.midrunP0Loop = true;
@@ -207,6 +210,18 @@ function readStdin() {
     }
     if (effectiveInput === 'trigger claude midrun overflow loop') {
       state.midrunOverflowLoop = true;
+      fs.writeFileSync(statePath, JSON.stringify(state));
+    }
+    if (effectiveInput === 'trigger claude midrun empty compact') {
+      state.emptyCompactOutput = true;
+      fs.writeFileSync(statePath, JSON.stringify(state));
+    }
+    if (effectiveInput === 'trigger claude midrun double empty compact') {
+      state.emptyCompactOutput = true;
+      state.midrunRemaining = 1;
+      fs.writeFileSync(statePath, JSON.stringify(state));
+    } else if (/上一轮执行过程中因上下文接近窗口安全上限/.test(effectiveInput) && (state.midrunRemaining || 0) > 0) {
+      state.midrunRemaining -= 1;
       fs.writeFileSync(statePath, JSON.stringify(state));
     }
     const homeDir = process.env.HOME || process.env.USERPROFILE || '';
@@ -331,11 +346,13 @@ function readStdin() {
         })}\n`);
       }
     }
-    process.stdout.write(`${JSON.stringify({
-      type: 'assistant',
-      session_id: sessionId,
-      message: { content: [{ type: 'text', text: 'Claude compact finished.' }] },
-    })}\n`);
+    if (!state.emptyCompactOutput) {
+      process.stdout.write(`${JSON.stringify({
+        type: 'assistant',
+        session_id: sessionId,
+        message: { content: [{ type: 'text', text: 'Claude compact finished.' }] },
+      })}\n`);
+    }
     // Compact boundary event exactly as emitted on stream-json stdout by Claude CLI
     // (snake_case compact_metadata; the on-disk transcript uses camelCase compactMetadata).
     process.stdout.write(`${JSON.stringify({

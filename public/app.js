@@ -2565,7 +2565,10 @@
     currentModel = currentAgent === 'claude' ? 'opus' : '';
     currentEffort = '';
     isGenerating = false;
+    queuedGenerationRestartSessionId = null;
     pendingText = '';
+    streamingSegments = [];
+    pendingBackgroundTasks = [];
     pendingAttachments = [];
     uploadingAttachments = [];
     activeToolCalls.clear();
@@ -2597,10 +2600,13 @@
     }
     if (isGenerating && !preserveStreaming) {
       isGenerating = false;
+      queuedGenerationRestartSessionId = null;
       sendBtn.hidden = false;
       abortBtn.hidden = true;
       pendingText = '';
+      streamingSegments = [];
       activeToolCalls.clear();
+      pendingBackgroundTasks = [];
     }
     currentSessionId = snapshot.sessionId;
     syncSessionHistory(currentSessionId);
@@ -3682,14 +3688,15 @@
           if (msg.totalUsage) setStatsDisplay({ totalUsage: msg.totalUsage });
           const changesMessages = replacement.length > 0 || historyTotal !== previousTotal;
           if (changesMessages) {
-            const renderedCount = virtItemCount()
-              + ((virtStreamEl && virtStreamEl.parentNode === messagesDiv) ? 1 : 0);
+            const renderedCount = virtPersistedItemCount()
+              + ((virtStreamEl && virtStreamEl.parentNode === messagesDiv && !virtStreamEl.dataset?.ephemeral) ? 1 : 0);
             if (validRange && renderedCount === previousTotal) {
+              const domFromIndex = virtDomIndexForPersistedIndex(fromIndex);
               renderEpoch++;
               const welcome = messagesDiv.querySelector('.welcome-msg');
               if (welcome) welcome.remove();
               virtAdopt(replacement.map((message) => buildMsgElement(message)), {
-                replaceFrom: fromIndex,
+                replaceFrom: domFromIndex,
                 pinTail: true,
               });
               scrollToBottom();
@@ -3708,13 +3715,13 @@
       }
 
       case 'text_delta':
-        if (!isGenerating || !document.getElementById('streaming-msg')) startGenerating();
+        ensureStreamingBubble();
         appendStreamingText(msg.text);
         scheduleRender();
         break;
 
       case 'tool_start':
-        if (!isGenerating || !document.getElementById('streaming-msg')) startGenerating();
+        ensureStreamingBubble();
         activeToolCalls.set(msg.toolUseId, { name: msg.name, input: msg.input, kind: msg.kind || null, meta: msg.meta || null, done: false });
         appendToolCall(msg.toolUseId, msg.name, msg.input, false, msg.kind || null, msg.meta || null);
         rememberBackgroundTask(msg.toolUseId, msg.name, msg.input);
@@ -3758,7 +3765,7 @@
         break;
 
       case 'done':
-        finishGenerating(msg.sessionId);
+        finishGenerating(msg.sessionId, { willContinue: !!msg.willContinue });
         if (!msg.willContinue) tryDispatchQueuedMessage(msg.sessionId, { authoritativeIdle: true });
         break;
 
@@ -3766,12 +3773,7 @@
         if (msg.kind === 'goal_feedback') {
           // Close the current streaming bubble so feedback appears between turns,
           // and let the next text_delta open a fresh assistant bubble.
-          flushRender();
-          const streamingMsg = document.getElementById('streaming-msg');
-          if (streamingMsg) {
-            streamingMsg.removeAttribute('id');
-            streamingMsg.querySelectorAll('.typing-indicator').forEach((el) => el.remove());
-          }
+          sealStreamingBubble();
           const cleaned = (msg.message || '').replace(/^Stop hook feedback:\s*\n?/, '');
           appendSystemMessage(`◎ Goal · ${cleaned}`);
           if (currentSessionId) {
@@ -3783,10 +3785,16 @@
             updateGoalBar();
           }
         } else if (msg.kind === 'compact_summary') {
+          sealStreamingBubble();
           // 摘要是上一段对话的收尾，实时通道也要渲成折叠卡片并排在本轮气泡之前，
           // 否则刷新前后的位置和样式都不一样（刷新走 kind:'compact-summary' 的历史路径）。
-          insertBeforeStreaming(buildCompactSummaryElement({ content: msg.message }));
+          const summaryEl = buildCompactSummaryElement({ content: msg.message });
+          summaryEl.dataset.ephemeral = '1';
+          insertBeforeStreaming(summaryEl);
         } else {
+          if (msg.kind === 'compact' || msg.kind === 'hook_feedback' || msg.afterTurn) {
+            sealStreamingBubble();
+          }
           appendSystemMessage(msg.message);
         }
         break;
@@ -3840,8 +3848,16 @@
       case 'resume_generating':
         // Server has an active process for this session — resume streaming
         setCurrentSessionRunningState(true);
-        if (!isGenerating || !document.getElementById('streaming-msg')) {
+        if (!isGenerating) {
           startGenerating();
+        } else if (!document.getElementById('streaming-msg')) {
+          queuedGenerationRestartSessionId = null;
+          sendBtn.hidden = true;
+          abortBtn.hidden = false;
+          activeToolCalls.clear();
+          pendingText = '';
+          streamingSegments = [];
+          attachStreamingBubble();
         } else {
           sendBtn.hidden = true;
           abortBtn.hidden = false;
@@ -3923,11 +3939,7 @@
 
       case 'error':
         queuedGenerationRestartSessionId = null;
-        appendError(msg.message);
         clearSessionLoading();
-        if (!isGenerating && currentSessionId) {
-          setCurrentSessionRunningState(!!getSessionMeta(currentSessionId)?.isRunning);
-        }
         // B+: server-side reject (e.g. expired attachment) — drop any pending optimistic /goal state
         if (pendingGoalForNewSession) {
           pendingGoalForNewSession = null;
@@ -3936,7 +3948,10 @@
         if (isGenerating) {
           pauseActiveMessageQueue('任务出错，队列已暂停');
           finishGenerating();
+        } else if (currentSessionId) {
+          setCurrentSessionRunningState(!!getSessionMeta(currentSessionId)?.isRunning);
         }
+        appendError(msg.message);
         break;
 
       case 'notify_config':
@@ -4048,17 +4063,14 @@
   }
 
   // --- Generating State ---
-  function startGenerating() {
-    isGenerating = true;
-    setCurrentSessionRunningState(true);
-    pendingText = '';
-    activeToolCalls.clear();
-    streamingSegments = [];
-    pendingBackgroundTasks = [];
-    sendBtn.hidden = true;
-    abortBtn.hidden = false;
-    // 不禁用输入框，允许用户继续输入并加入待发送队列
+  function hasStreamingBubbleContent(bubble) {
+    return !!bubble && (
+      Boolean(bubble.querySelector('.tool-call, .tool-group, .msg-bg-note, .msg-attachments, img, pre, table'))
+      || Boolean((bubble.textContent || '').trim())
+    );
+  }
 
+  function attachStreamingBubble() {
     const welcome = messagesDiv.querySelector('.welcome-msg');
     if (welcome) welcome.remove();
 
@@ -4072,7 +4084,86 @@
     ensureTypingIndicator(bubble);
     virtAttachStream(msgEl);
     scrollToBottom();
+  }
+
+  function startGenerating() {
+    isGenerating = true;
+    setCurrentSessionRunningState(true);
+    pendingText = '';
+    activeToolCalls.clear();
+    streamingSegments = [];
+    pendingBackgroundTasks = [];
+    sendBtn.hidden = true;
+    abortBtn.hidden = false;
+    // 不禁用输入框，允许用户继续输入并加入待发送队列
+
+    attachStreamingBubble();
     syncComposerAction();
+  }
+
+  function ensureStreamingBubble() {
+    if (!isGenerating) {
+      startGenerating();
+      return;
+    }
+    if (!document.getElementById('streaming-msg')) {
+      pendingText = '';
+      streamingSegments = [];
+      attachStreamingBubble();
+    }
+  }
+
+  function sealStreamingBubble(options = {}) {
+    if (pendingText || streamingSegments.some((segment) => segment.type === 'text' && segment.dirty)) {
+      flushRender();
+    }
+    let hadBubble = false;
+    let appendedBackgroundNote = false;
+    const streamEl = document.getElementById('streaming-msg');
+    if (streamEl) {
+      streamEl.querySelectorAll('.typing-indicator').forEach((el) => el.remove());
+      const bubble = streamEl.querySelector('.msg-bubble');
+      if (hasStreamingBubbleContent(bubble)) {
+        hadBubble = true;
+        if (options.appendBackgroundNote) {
+          // 本轮出现过 run_in_background：在气泡末尾补状态条 + 唤醒按钮（见 buildBackgroundNoteElement）
+          appendBackgroundNote(bubble, pendingBackgroundTasks);
+          appendedBackgroundNote = Boolean(bubble.querySelector(':scope > .msg-bg-note'));
+        }
+        // 服务端是在进程收尾时给这条 assistant 消息打 timestamp 的，
+        // 这里同步校准，刷新页面后气泡上的时间不会往前跳
+        const time = streamEl.querySelector(':scope > .msg-time');
+        if (time) setMsgTimeText(time, new Date());
+        streamEl.removeAttribute('id');
+        // 这一轮结束了，流式气泡变成普通消息，纳入虚拟化的高度缓存
+        virtAdoptStream();
+      } else {
+        if (virtStreamEl === streamEl) virtStreamEl = null;
+        streamEl.remove();
+      }
+    } else {
+      virtAdoptStream();
+    }
+    pendingText = '';
+    streamingSegments = [];
+    return { hadBubble, appendedBackgroundNote };
+  }
+
+  function appendBackgroundNoteToLastAssistant(tasks) {
+    if (!Array.isArray(tasks) || tasks.length === 0 || !Array.isArray(virtItems)) return false;
+    for (let i = virtItems.length - 1; i >= 0; i--) {
+      const item = virtItems[i];
+      if (item?.el?.classList?.contains('user')) break;
+      if (!item?.el || !item.el.classList?.contains('assistant')) continue;
+      const bubble = item.el.querySelector('.msg-bubble');
+      if (!bubble) continue;
+      appendBackgroundNote(bubble, tasks);
+      if (typeof virtRebalance === 'function') {
+        virtRebalance(item.el.parentNode === messagesDiv ? { pinTail: stickToBottom } : { around: i });
+      }
+      return Boolean(bubble.querySelector(':scope > .msg-bg-note'));
+    }
+    return false;
   }
 
   // 「仍在生成」指示。挂在 bubble 末尾而不是 .msg-text 里：flushRender 每次都重写
@@ -4109,34 +4200,44 @@
     pendingText = segment.content;
   }
 
-  function finishGenerating(sessionId) {
-    isGenerating = false;
-    sendBtn.hidden = false;
-    abortBtn.hidden = true;
-    setCurrentSessionRunningState(false);
-    msgInput.focus();
-
-    if (pendingText) flushRender();
+  function finishGenerating(sessionId, options = {}) {
+    const willContinue = !!options.willContinue;
+    if (sessionId && currentSessionId && sessionId !== currentSessionId) {
+      syncSessionRunningState(sessionId, willContinue);
+      if (!willContinue) tryDispatchQueuedMessage(sessionId, { authoritativeIdle: true });
+      return;
+    }
+    const targetSessionId = sessionId || currentSessionId;
+    if (sessionId) currentSessionId = sessionId;
 
     // 收尾时全删：指示点现在挂在气泡末尾，querySelector 只摘一个的话，
     // 中途 goal_feedback 封口过的气泡里可能还留着一串。
     document.querySelectorAll('.typing-indicator').forEach((el) => el.remove());
 
-    const streamEl = document.getElementById('streaming-msg');
-    if (streamEl) {
-      // 服务端是在进程收尾时给这条 assistant 消息打 timestamp 的，
-      // 这里同步校准，刷新页面后气泡上的时间不会往前跳
-      const time = streamEl.querySelector(':scope > .msg-time');
-      if (time) setMsgTimeText(time, new Date());
-      streamEl.removeAttribute('id');
-      // 本轮出现过 run_in_background：在气泡末尾补状态条 + 唤醒按钮（见 buildBackgroundNoteElement）
-      appendBackgroundNote(streamEl.querySelector('.msg-bubble'), pendingBackgroundTasks);
+    if (willContinue) {
+      sealStreamingBubble({ appendBackgroundNote: false });
+      isGenerating = true;
+      queuedGenerationRestartSessionId = targetSessionId || null;
+      sendBtn.hidden = true;
+      abortBtn.hidden = false;
+      setCurrentSessionRunningState(true);
+      activeToolCalls.clear();
+      syncComposerAction();
+      return;
     }
-    // 这一轮结束了，流式气泡变成普通消息，纳入虚拟化的高度缓存
-    virtAdoptStream();
 
-    if (sessionId) currentSessionId = sessionId;
-    pendingText = '';
+    isGenerating = false;
+    queuedGenerationRestartSessionId = null;
+    sendBtn.hidden = false;
+    abortBtn.hidden = true;
+    setCurrentSessionRunningState(false);
+    msgInput.focus();
+
+    const sealed = sealStreamingBubble({ appendBackgroundNote: true });
+    if (pendingBackgroundTasks.length > 0 && !sealed.appendedBackgroundNote) {
+      appendBackgroundNoteToLastAssistant(pendingBackgroundTasks);
+    }
+
     activeToolCalls.clear();
     pendingBackgroundTasks = [];
     // /goal: process exited, mark goal inactive (B+); done is authoritative — clear optimism too
@@ -4948,6 +5049,25 @@
   }
 
   function virtItemCount() {
+    return virtItems.length;
+  }
+
+  function virtPersistedItemCount() {
+    let count = 0;
+    for (const it of virtItems) {
+      if (!it?.el?.dataset?.ephemeral) count++;
+    }
+    return count;
+  }
+
+  function virtDomIndexForPersistedIndex(persistedIndex) {
+    if (persistedIndex <= 0) return 0;
+    let seen = 0;
+    for (let i = 0; i < virtItems.length; i++) {
+      if (virtItems[i]?.el?.dataset?.ephemeral) continue;
+      if (seen === persistedIndex) return i;
+      seen++;
+    }
     return virtItems.length;
   }
 
@@ -6158,8 +6278,22 @@
     const nextContent = buildToolContentElement(tool);
     const content = el.querySelector('.tool-call-content');
     if (content) content.replaceWith(nextContent);
-    const streamEl = document.getElementById('streaming-msg');
-    if (streamEl && streamEl.contains(el)) syncToolFoldAction(streamEl);
+    const msgEl = el.closest('.msg');
+    if (msgEl) {
+      syncToolFoldAction(msgEl);
+      if (msgEl !== document.getElementById('streaming-msg') && typeof virtIndexOfNode === 'function') {
+        const idx = virtIndexOfNode(msgEl);
+        if (idx >= 0 && virtItems[idx]) {
+          if (msgEl.parentNode === messagesDiv) {
+            virtMeasureItems([virtItems[idx]]);
+            virtRebuildPrefix();
+            virtRebalance({ pinTail: stickToBottom });
+          } else {
+            virtItems[idx].h = 0;
+          }
+        }
+      }
+    }
   }
 
   function getDeleteConfirmMessage(agent) {
@@ -6258,12 +6392,15 @@
   }
 
   function appendSystemMessage(message) {
-    insertBeforeStreaming(createMsgElement('system', message));
+    const div = createMsgElement('system', message);
+    div.dataset.ephemeral = '1';
+    insertBeforeStreaming(div);
   }
 
   function appendError(message) {
     const div = document.createElement('div');
     div.className = 'msg system';
+    div.dataset.ephemeral = '1';
     div.innerHTML = `<div class="msg-bubble" style="border-color:var(--danger);color:var(--danger)">⚠ ${escapeHtml(message)}</div>`;
     virtAppendEls([div]);
     scrollToBottom();
