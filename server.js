@@ -856,6 +856,33 @@ const midRunCompactCounts = new Map();
 // 单次用户请求连续触发 P0 自动 compact-replay 计数：sessionId -> count
 const autoCompactReplayCounts = new Map();
 const AUTO_COMPACT_MAX_RETRIES = MIDRUN_MAX_CONTINUATIONS;
+const inFlightMessageSpawns = new Map();
+const abortedPendingSpawns = new Set();
+
+async function awaitWithPendingSpawn(sessionId, fn) {
+  inFlightMessageSpawns.set(sessionId, (inFlightMessageSpawns.get(sessionId) || 0) + 1);
+  try {
+    return await fn();
+  } finally {
+    const remaining = (inFlightMessageSpawns.get(sessionId) || 0) - 1;
+    if (remaining > 0) inFlightMessageSpawns.set(sessionId, remaining);
+    else inFlightMessageSpawns.delete(sessionId);
+  }
+}
+
+function isSessionRunning(sessionId) {
+  return !!(sessionId && (activeProcesses.has(sessionId) || (inFlightMessageSpawns.get(sessionId) || 0) > 0));
+}
+
+function resolveSessionWs(sessionId, fallbackWs) {
+  if (fallbackWs && fallbackWs.readyState === 1 && wsSessionMap.get(fallbackWs) === sessionId) {
+    return fallbackWs;
+  }
+  for (const [client, sid] of wsSessionMap) {
+    if (sid === sessionId && client.readyState === 1) return client;
+  }
+  return (fallbackWs && fallbackWs.readyState === 1) ? fallbackWs : null;
+}
 
 // Per-session loop timers. Schedule data itself is persisted on session.loop.
 const activeLoops = new Map();
@@ -3045,7 +3072,7 @@ function sendSessionList(ws) {
           };
           sessionSummaryCache.set(f, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
         }
-        sessions.push({ ...summary, isRunning: activeProcesses.has(summary.id) });
+        sessions.push({ ...summary, isRunning: isSessionRunning(summary.id) });
       } catch {}
     }
     // 会话删除后同步丢掉缓存条目，避免 Map 随删除次数无限增长
@@ -6316,7 +6343,7 @@ function handleLoadSession(ws, sessionId) {
     }
   }
   // Refresh native CLI history before sending the session snapshot.
-  if (!activeProcesses.has(sessionId)) {
+  if (!isSessionRunning(sessionId)) {
     const { session: synced } = syncImportedSession(sessionId);
     if (synced) Object.assign(session, synced);
   }
@@ -6360,7 +6387,7 @@ function handleLoadSession(ws, sessionId) {
     historyBuffered: recentMessages.length,
     historyPending: olderChunks.length > 0,
     updated: session.updated,
-    isRunning: activeProcesses.has(sessionId),
+    isRunning: isSessionRunning(sessionId),
     // 断线补齐数据源：运行中任务的实时全量输出（内存 fullText，尚未落盘）。
     // undefined 时 JSON.stringify 自动省略该键，无任务的 load_session 行为与旧版完全一致
     activeOutput: activeProcesses.has(sessionId) ? (activeProcesses.get(sessionId).fullText || '') : undefined,
@@ -6380,7 +6407,7 @@ function handleLoadSession(ws, sessionId) {
     });
   }
 
-  // Resume streaming if process is still active
+  // Resume streaming if process is still active (or pending spawn)
   if (activeProcesses.has(sessionId)) {
     const entry = activeProcesses.get(sessionId);
     entry.ws = ws;
@@ -6396,6 +6423,14 @@ function handleLoadSession(ws, sessionId) {
       text: entry.fullText || '',
       toolCalls: entry.toolCalls || [],
       segments: entry.segments || [],
+    });
+  } else if ((inFlightMessageSpawns.get(sessionId) || 0) > 0) {
+    wsSend(ws, {
+      type: 'resume_generating',
+      sessionId,
+      text: '',
+      toolCalls: [],
+      segments: [],
     });
   }
 
@@ -6606,8 +6641,17 @@ function handleAbort(ws) {
   const sessionId = wsSessionMap.get(ws);
   if (!sessionId) return;
   const entry = activeProcesses.get(sessionId);
-  if (!entry) return;
+  if (!entry) {
+    if ((inFlightMessageSpawns.get(sessionId) || 0) > 0) {
+      abortedPendingSpawns.add(sessionId);
+      pendingCompactRetries.delete(sessionId);
+      pendingSlashCommands.delete(sessionId);
+      plog('INFO', 'user_abort_pending_spawn', { sessionId: sessionId.slice(0, 8) });
+    }
+    return;
+  }
 
+  abortedPendingSpawns.delete(sessionId);
   plog('INFO', 'user_abort', { sessionId: sessionId.slice(0, 8), pid: entry.pid });
   entry.abortedByUser = true;
   clearMidRunGraceTimer(entry.contextGuard);
@@ -6659,7 +6703,7 @@ async function handleMessage(ws, msg, options = {}) {
     storageState: attachment.storageState,
   }));
 
-  if (sessionId && activeProcesses.has(sessionId)) {
+  if (sessionId && isSessionRunning(sessionId)) {
     return wsSend(ws, { type: 'error', message: '正在处理中，请先点击停止按钮。' });
   }
 
@@ -6711,15 +6755,25 @@ async function handleMessage(ws, msg, options = {}) {
   }
 
   if (isClaudeSession(session)) {
-    const modelCheck = await validateClaudeModelForRoute(session);
+    const modelCheck = await awaitWithPendingSpawn(session.id, () => validateClaudeModelForRoute(session));
+    if (abortedPendingSpawns.delete(session.id)) {
+      const targetWs = resolveSessionWs(session.id, ws);
+      wsSend(targetWs, { type: 'done', sessionId: session.id, costUsd: null, willContinue: false });
+      if (targetWs) sendSessionList(targetWs);
+      return;
+    }
     if (!modelCheck.ok) {
+      if (hideInHistory || isCompactReplay) {
+        pendingSlashCommands.delete(session.id);
+        pendingCompactRetries.delete(session.id);
+      }
       plog('WARN', 'claude_model_route_mismatch', {
         sessionId: session.id.slice(0, 8),
         model: session.model,
         gateway: modelCheck.route.gateway,
         upstream: modelCheck.route.upstream,
       });
-      return wsSend(ws, { type: 'error', message: modelCheck.message });
+      return wsSend(resolveSessionWs(session.id, ws), { type: 'error', message: modelCheck.message });
     }
   }
 
@@ -6732,7 +6786,11 @@ async function handleMessage(ws, msg, options = {}) {
     && session.claudeSessionId
     && !locateClaudeSessionJsonl(session.claudeSessionId)
   ) {
-    return requestClaudeRecovery(ws, session, textValue, attachments, session.permissionMode || 'yolo', { hideInHistory });
+    if (hideInHistory || isCompactReplay) {
+      pendingSlashCommands.delete(session.id);
+      pendingCompactRetries.delete(session.id);
+    }
+    return requestClaudeRecovery(resolveSessionWs(session.id, ws) || ws, session, textValue, attachments, session.permissionMode || 'yolo', { hideInHistory });
   }
 
   // === P2 预防性水位压缩（仅 Claude transcript）===
@@ -6805,7 +6863,7 @@ async function handleMessage(ws, msg, options = {}) {
 
   const currentSessionId = session.id;
 
-  if (ws) {
+  if (ws && ws.readyState === 1) {
     for (const [, entry] of activeProcesses) {
       if (entry.ws === ws) entry.ws = null;
     }
@@ -6848,20 +6906,36 @@ async function handleMessage(ws, msg, options = {}) {
   const route = gatewayParts(session.codexGateway);
   if (route.transport === 'proxy') {
     try {
-      activeCodexProxyBaseUrl = await codexProxyManager.ensureReady();
+      activeCodexProxyBaseUrl = await awaitWithPendingSpawn(session.id, () => codexProxyManager.ensureReady());
       if (!activeCodexProxyBaseUrl) {
         throw new Error('代理托管已禁用');
       }
     } catch (error) {
+      if (abortedPendingSpawns.delete(session.id)) {
+        const targetWs = resolveSessionWs(currentSessionId, ws);
+        wsSend(targetWs, { type: 'done', sessionId: currentSessionId, costUsd: null, willContinue: false });
+        if (targetWs) sendSessionList(targetWs);
+        return;
+      }
+      if (hideInHistory || isCompactReplay) {
+        pendingSlashCommands.delete(currentSessionId);
+        pendingCompactRetries.delete(currentSessionId);
+      }
       plog('ERROR', 'codex_proxy_unavailable', {
         sessionId: session.id.slice(0, 8),
         gateway: session.codexGateway,
         error: error.message,
       });
-      return wsSend(ws, {
+      return wsSend(resolveSessionWs(currentSessionId, ws), {
         type: 'error',
         message: `codex_api_proxy 未就绪，代理请求未发送：${error.message}`,
       });
+    }
+    if (abortedPendingSpawns.delete(session.id)) {
+      const targetWs = resolveSessionWs(currentSessionId, ws);
+      wsSend(targetWs, { type: 'done', sessionId: currentSessionId, costUsd: null, willContinue: false });
+      if (targetWs) sendSessionList(targetWs);
+      return;
     }
   }
   const dir = runDir(currentSessionId);
@@ -6874,7 +6948,11 @@ async function handleMessage(ws, msg, options = {}) {
     : buildCodexSpawnSpec(session, { attachments: resolvedAttachments });
   if (spawnSpec?.error) {
     cleanRunDir(currentSessionId);
-    return wsSend(ws, { type: 'error', message: spawnSpec.error });
+    if (hideInHistory || isCompactReplay) {
+      pendingSlashCommands.delete(currentSessionId);
+      pendingCompactRetries.delete(currentSessionId);
+    }
+    return wsSend(resolveSessionWs(currentSessionId, ws), { type: 'error', message: spawnSpec.error });
   }
   if (spawnSpec.settingsEnv) {
     fs.writeFileSync(spawnSpec.settingsPath, JSON.stringify({ env: spawnSpec.settingsEnv }), { mode: 0o600 });
@@ -7015,9 +7093,10 @@ async function handleMessage(ws, msg, options = {}) {
     }, 300);
   });
 
+  const liveWs = sessionId ? resolveSessionWs(currentSessionId, ws) : ws;
   const entry = {
     pid: proc.pid,
-    ws,
+    ws: liveWs,
     agent: getSessionAgent(session),
     cwd: spawnSpec.cwd,
     inputText: spawnText,
@@ -7051,7 +7130,7 @@ async function handleMessage(ws, msg, options = {}) {
     contextGuard: createContextGuard(session, processStartedAtMs, initialClaudeSnap, false),
   };
   activeProcesses.set(currentSessionId, entry);
-  sendSessionList(ws);
+  if (liveWs) sendSessionList(liveWs);
 
   // Tail the output file for real-time streaming
   entry.tailer = new FileTailer(outputPath, (line) => {

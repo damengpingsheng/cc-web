@@ -3130,6 +3130,7 @@ async function main() {
   await testMidRunRecoveryAttach();
   await testMidRunContextGuard();
   await testEmptyStreamBubbleCleanup();
+  await testPendingSpawnCancellation();
 
   // Static + HTTP-header checks for XSS hardening (Goal 2)
   await testXssHardening();
@@ -5716,6 +5717,78 @@ async function testEmptyStreamBubbleCleanup() {
     `Ephemeral items must not skew persisted count or replaceFrom mapping (got ${JSON.stringify(virtCheck)})`);
 
   console.log('Empty stream bubble cleanup checks passed.');
+}
+
+async function testPendingSpawnCancellation() {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-pending-spawn-'));
+  const configDir = path.join(tempRoot, 'config');
+  const sessionsDir = path.join(tempRoot, 'sessions');
+  const logsDir = path.join(tempRoot, 'logs');
+  const homeDir = path.join(tempRoot, 'home');
+  for (const dir of [configDir, sessionsDir, logsDir, homeDir]) mkdirp(dir);
+  const sessionId = 'pending-spawn-claude';
+  const model = 'claude-test-route';
+  fs.writeFileSync(path.join(sessionsDir, `${sessionId}.json`), JSON.stringify({
+    id: sessionId, agent: 'claude', cwd: tempRoot, model, codexGateway: 'direct-apirouter', messages: [],
+  }));
+
+  let modelsResponse;
+  const gateway = http.createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      modelsResponse = res;
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve, reject) => {
+    gateway.once('error', reject);
+    gateway.listen(0, '127.0.0.1', resolve);
+  });
+
+  const port = await getFreePort();
+  const password = 'PendingSpawn!234';
+  try {
+    await withServer({
+      PORT: String(port), CC_WEB_PASSWORD: password, CC_WEB_CONFIG_DIR: configDir,
+      CC_WEB_SESSIONS_DIR: sessionsDir, CC_WEB_LOGS_DIR: logsDir, HOME: homeDir,
+      CLAUDE_PATH: MOCK_CLAUDE, APIROUTER_BASE_URL: `http://127.0.0.1:${gateway.address().port}/v1`,
+    }, async () => {
+      const { ws, messages } = await connectWs(port, password);
+      const send = (type, fields = {}) => ws.send(JSON.stringify({ type, ...fields }));
+      const load = () => {
+        send('load_session', { sessionId });
+        return nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+      };
+      try {
+        assert(!(await load()).isRunning, 'Unstarted session must be idle');
+        send('message', { sessionId, text: 'cancel while validating the route' });
+        await waitForCondition(() => !!modelsResponse, 'Claude route validation did not reach the mock gateway', 4000);
+        assert((await load()).isRunning, 'Session must remain running while awaiting route validation');
+        await nextMessage(messages, ws, (msg) => msg.type === 'resume_generating' && msg.sessionId === sessionId);
+
+        send('message', { sessionId, text: 'do not start a second request' });
+        await nextMessage(messages, ws, (msg) => msg.type === 'error' && /正在处理中/.test(msg.message || ''));
+        send('abort');
+        send('list_sessions');
+        await nextMessage(messages, ws, (msg) => msg.type === 'session_list'
+          && msg.sessions.some((item) => item.id === sessionId && item.isRunning));
+        modelsResponse.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: [{ id: model }] }));
+        await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId && msg.willContinue === false);
+        assert(!(await load()).isRunning, 'Cancelled session must return to idle');
+        const saved = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sessionId}.json`), 'utf8'));
+        const events = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8').trim().split('\n').map(JSON.parse);
+        assert(saved.messages.length === 0 && !events.some((e) => e.event === 'process_spawn' && e.sessionId === sessionId.slice(0, 8)),
+          'Cancelled route validation must not start Claude or save the cancelled prompt');
+      } finally {
+        ws.close();
+      }
+    });
+  } finally {
+    gateway.closeAllConnections();
+    await new Promise((resolve) => gateway.close(resolve));
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+  console.log('Pending spawn cancellation checks passed.');
 }
 
 main().catch((err) => {
