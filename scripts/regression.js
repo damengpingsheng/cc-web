@@ -5126,7 +5126,7 @@ async function testMidRunContextGuard() {
       CC_WEB_MIDRUN_GRACE_MS: '5000',
       CC_WEB_MIDRUN_MONITOR_INTERVAL_MS: '200',
     }, async () => {
-      const { ws, messages } = await connectWs(port, password);
+      const { ws, messages, token } = await connectWs(port, password);
       await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
 
       // 1) Claude 连续 450KB tool_result 在第 3 个 tool_result 收尾后熔断 → /compact → 隐藏续跑 → done(willContinue=false)
@@ -5445,6 +5445,143 @@ async function testMidRunContextGuard() {
         .split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } })
         .filter((e) => e?.event === 'process_spawn' && e.sessionId === sid11b.slice(0, 8));
       assert(spawns11b.length === 5, `Double mid-run empty compact must spawn 5 times, got ${spawns11b.length}`);
+
+      // 12) 纯图片原生解析不泄漏 _nativeImageCount，且重复文本错位时不猜挂附件
+      const imgImportClaudeId = 'native-pure-image-import';
+      const imgImportCwd = path.join(tempRoot, 'img-import-work');
+      const imgImportProj = imgImportCwd.replace(/^\//, '-').replace(/\//g, '-');
+      const imgImportDir = path.join(homeDir, '.claude', 'projects', imgImportProj);
+      mkdirp(imgImportCwd);
+      mkdirp(imgImportDir);
+      fs.writeFileSync(path.join(imgImportDir, `${imgImportClaudeId}.jsonl`), [
+        JSON.stringify({
+          type: 'user', cwd: imgImportCwd, timestamp: '2026-11-27T02:00:00.000Z',
+          message: { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }] },
+        }),
+        JSON.stringify({
+          type: 'assistant', timestamp: '2026-11-27T02:00:01.000Z',
+          message: { content: [{ type: 'text', text: 'saw 1 image' }] },
+        }),
+        JSON.stringify({
+          type: 'user', cwd: imgImportCwd, timestamp: '2026-11-27T02:00:02.000Z',
+          message: {
+            role: 'user',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } },
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'BB==' } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant', timestamp: '2026-11-27T02:00:03.000Z',
+          message: { content: [{ type: 'text', text: 'saw 2 images' }] },
+        }),
+      ].join('\n') + '\n');
+      ws.send(JSON.stringify({ type: 'import_native_session', sessionId: imgImportClaudeId, projectDir: imgImportProj }));
+      const importedImgInfo = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.title === `${imgImportClaudeId.slice(0, 20)}(无用户对话)`);
+      assert(importedImgInfo.messages?.[0]?.content === '[图片]' && importedImgInfo.messages?.[2]?.content === '[图片 ×2]',
+        `Native pure-image import should label image counts (got ${JSON.stringify(importedImgInfo.messages)})`);
+      assert((importedImgInfo.messages || []).every((m) => m._nativeImageCount === undefined),
+        'Imported native messages must never leak _nativeImageCount');
+
+      const dupAttachSessionId = 'dup-text-no-guess-session';
+      const dupAttachClaudeId = 'dup-text-no-guess-claude';
+      fs.writeFileSync(path.join(imgImportDir, `${dupAttachClaudeId}.jsonl`), [
+        JSON.stringify({ type: 'user', cwd: imgImportCwd, timestamp: '2026-11-27T03:00:00.000Z', message: { content: '前置同步' } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-11-27T03:00:01.000Z', message: { content: [{ type: 'text', text: 'a0' }] } }),
+        JSON.stringify({ type: 'user', cwd: imgImportCwd, timestamp: '2026-11-27T03:00:02.000Z', message: { content: '继续' } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-11-27T03:00:03.000Z', message: { content: [{ type: 'text', text: 'a1' }] } }),
+        JSON.stringify({ type: 'user', cwd: imgImportCwd, timestamp: '2026-11-27T03:00:04.000Z', message: { content: '继续' } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-11-27T03:00:05.000Z', message: { content: [{ type: 'text', text: 'a2' }] } }),
+      ].join('\n') + '\n');
+      fs.writeFileSync(path.join(sessionsDir, `${dupAttachSessionId}.json`), JSON.stringify({
+        id: dupAttachSessionId,
+        agent: 'claude',
+        title: '继续',
+        cwd: imgImportCwd,
+        importedFrom: imgImportProj,
+        claudeSessionId: dupAttachClaudeId,
+        messages: [
+          { role: 'user', content: '继续', attachments: [{ id: 'dup-att-1' }], timestamp: '2026-11-27T03:00:02.000Z' },
+          { role: 'assistant', content: 'a1', toolCalls: [], segments: [{ type: 'text', content: 'a1' }] },
+          { role: 'user', content: '继续', timestamp: '2026-11-27T03:00:04.000Z' },
+          { role: 'assistant', content: 'a2', toolCalls: [], segments: [{ type: 'text', content: 'a2' }] },
+        ],
+      }));
+      ws.send(JSON.stringify({ type: 'load_session', sessionId: dupAttachSessionId }));
+      const dupLoaded = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === dupAttachSessionId);
+      assert((dupLoaded.messages || []).every((m) => !m.attachments || m.attachments.length === 0),
+        'Diverged duplicate-text history must not guess attachment ownership');
+
+      // 13) 再次导入已有 Claude 会话时保留原有用户附件；重复文本但助手回复/时间/图片数不匹配时不误挂；尾部多出未落盘消息仍保留前面已对齐附件
+      const reimportClaudeId = 'reimport-keep-att-claude';
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a27sAAAAASUVORK5CYII=';
+      const uploadedImage = await uploadAttachment(port, token, {
+        filename: 'reimport.png', mime: 'image/png', data: Buffer.from(png, 'base64'),
+      });
+      fs.writeFileSync(path.join(imgImportDir, `${reimportClaudeId}.jsonl`), [
+        JSON.stringify({
+          type: 'user', cwd: imgImportCwd, timestamp: '2026-11-27T04:00:00.000Z',
+          message: {
+            role: 'user',
+            content: [
+              { type: 'text', text: '看图排查' },
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant', timestamp: '2026-11-27T04:00:01.000Z',
+          message: { content: [{ type: 'text', text: 'reimport reply' }] },
+        }),
+      ].join('\n') + '\n');
+      const reimportExistingId = 'reimport-existing-session';
+      fs.writeFileSync(path.join(sessionsDir, `${reimportExistingId}.json`), JSON.stringify({
+        id: reimportExistingId,
+        agent: 'claude',
+        title: '看图排查',
+        cwd: imgImportCwd,
+        importedFrom: imgImportProj,
+        claudeSessionId: reimportClaudeId,
+        messages: [
+          { role: 'user', content: '看图排查', attachments: [uploadedImage], timestamp: '2026-11-27T04:00:00.500Z' },
+          { role: 'assistant', content: 'reimport reply', toolCalls: [], segments: [{ type: 'text', content: 'reimport reply' }] },
+          { role: 'user', content: 'unsaved trailing prompt', timestamp: '2026-11-27T04:00:10.000Z' },
+        ],
+      }));
+      ws.send(JSON.stringify({ type: 'import_native_session', sessionId: reimportClaudeId, projectDir: imgImportProj }));
+      const reimportedInfo = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === reimportExistingId);
+      const preserved = reimportedInfo.messages?.[0]?.attachments?.[0];
+      assert(preserved?.id === uploadedImage.id && preserved.storageState === 'available',
+        'Re-importing an existing Claude session must preserve aligned user attachments even with trailing unsaved turn');
+      ws.send(JSON.stringify({ type: 'message', sessionId: reimportExistingId, text: 'resend preserved attachment', attachments: [preserved] }));
+      await nextMessage(messages, ws, (msg) => msg.type === 'text_delta' && /\(1 image\): resend preserved attachment/.test(msg.text || ''));
+      await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === reimportExistingId && !msg.willContinue);
+
+      const midDupSessionId = 'mid-dup-insert-no-guess';
+      const midDupClaudeId = 'mid-dup-insert-claude';
+      fs.writeFileSync(path.join(imgImportDir, `${midDupClaudeId}.jsonl`), [
+        JSON.stringify({ type: 'user', cwd: imgImportCwd, timestamp: '2026-11-27T05:00:00.000Z', message: { content: '继续' } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-11-27T05:00:01.000Z', message: { content: [{ type: 'text', text: 'inserted reply' }] } }),
+        JSON.stringify({ type: 'user', cwd: imgImportCwd, timestamp: '2026-11-27T05:00:05.000Z', message: { content: '继续' } }),
+        JSON.stringify({ type: 'assistant', timestamp: '2026-11-27T05:00:06.000Z', message: { content: [{ type: 'text', text: 'original reply' }] } }),
+      ].join('\n') + '\n');
+      fs.writeFileSync(path.join(sessionsDir, `${midDupSessionId}.json`), JSON.stringify({
+        id: midDupSessionId,
+        agent: 'claude',
+        title: '继续',
+        cwd: imgImportCwd,
+        importedFrom: imgImportProj,
+        claudeSessionId: midDupClaudeId,
+        messages: [
+          { role: 'user', content: '继续', attachments: [{ id: 'mid-dup-att' }] },
+          { role: 'assistant', content: 'original reply', toolCalls: [], segments: [{ type: 'text', content: 'original reply' }] },
+        ],
+      }));
+      ws.send(JSON.stringify({ type: 'load_session', sessionId: midDupSessionId }));
+      const midDupLoaded = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === midDupSessionId);
+      assert((midDupLoaded.messages || []).every((m) => !m.attachments || m.attachments.length === 0),
+        'Duplicate-text history with mismatched assistant anchor must not attach onto inserted turn');
 
       ws.close();
     });

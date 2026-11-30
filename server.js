@@ -3490,6 +3490,105 @@ function isClaudeToolLayoutMigration(previous, next) {
     && isPrefix(oldTools, newTools);
 }
 
+function normalizeAttachmentMatchText(text) {
+  return String(text || '').trim();
+}
+
+function isRealUserAttachmentMessage(message) {
+  if (message?.role !== 'user' || message?.kind) return false;
+  if (Array.isArray(message.attachments) && message.attachments.length > 0) return true;
+  return normalizeAttachmentMatchText(message.content) !== '[Request interrupted by user]';
+}
+
+function canMatchUserAttachmentMessage(srcMsg, dstMsg) {
+  const srcText = normalizeAttachmentMatchText(srcMsg?.content);
+  const dstText = normalizeAttachmentMatchText(dstMsg?.content);
+  const dstImageCount = Number(dstMsg?._nativeImageCount) || 0;
+  const srcTime = srcMsg?.timestamp ? Date.parse(srcMsg.timestamp) : NaN;
+  const dstTime = dstMsg?.timestamp ? Date.parse(dstMsg.timestamp) : NaN;
+  if (Number.isFinite(srcTime) && Number.isFinite(dstTime) && Math.abs(srcTime - dstTime) > 5 * 60 * 1000) {
+    return false;
+  }
+  if (dstText === '' && dstImageCount > 0) {
+    const fallbackLabel = dstImageCount > 1 ? `[图片 ×${dstImageCount}]` : '[图片]';
+    if (Array.isArray(srcMsg?.attachments) && srcMsg.attachments.length > 0) {
+      return (srcText === '' || srcText === fallbackLabel) && dstImageCount === srcMsg.attachments.length;
+    }
+    return srcText === fallbackLabel;
+  }
+  if (srcText !== dstText || srcText === '') return false;
+  if (dstImageCount > 0 && Array.isArray(srcMsg?.attachments) && srcMsg.attachments.length > 0) {
+    return dstImageCount === srcMsg.attachments.length;
+  }
+  return true;
+}
+
+function nextAssistantTextAfter(messages, userIndex) {
+  for (let i = userIndex + 1; i < (messages || []).length; i++) {
+    const m = messages[i];
+    if (m?.role === 'user' && !m?.kind) break;
+    if (m?.role === 'assistant') {
+      const normalized = String(m.content || '').replace(/\s+/g, '').trim();
+      if (normalized) return normalized.slice(0, 120);
+    }
+  }
+  return '';
+}
+
+function preserveUserMessageAttachments(sourceMessages, nextMessages) {
+  const srcUsers = [];
+  for (let i = 0; i < (sourceMessages || []).length; i++) {
+    if (isRealUserAttachmentMessage(sourceMessages[i])) {
+      srcUsers.push({ msg: sourceMessages[i], index: i });
+    }
+  }
+  const dstUsers = [];
+  for (let j = 0; j < (nextMessages || []).length; j++) {
+    if (isRealUserAttachmentMessage(nextMessages[j])) {
+      dstUsers.push({ msg: nextMessages[j], index: j });
+    }
+  }
+  const commonLen = Math.min(srcUsers.length, dstUsers.length);
+  if (commonLen === 0) return;
+  for (let i = 0; i < commonLen; i++) {
+    if (!canMatchUserAttachmentMessage(srcUsers[i].msg, dstUsers[i].msg)) return;
+  }
+
+  const dstTextCounts = new Map();
+  for (const entry of dstUsers) {
+    const key = normalizeAttachmentMatchText(entry.msg.content);
+    dstTextCounts.set(key, (dstTextCounts.get(key) || 0) + 1);
+  }
+
+  for (let i = 0; i < commonLen; i++) {
+    const src = srcUsers[i].msg;
+    const dst = dstUsers[i].msg;
+    if (!src.attachments?.length || dst.attachments) continue;
+    const key = normalizeAttachmentMatchText(dst.content);
+    if (srcUsers.length < dstUsers.length && (dstTextCounts.get(key) || 0) > 1) {
+      const srcReply = nextAssistantTextAfter(sourceMessages, srcUsers[i].index);
+      const dstReply = nextAssistantTextAfter(nextMessages, dstUsers[i].index);
+      if (srcReply && dstReply && !dstReply.startsWith(srcReply) && !srcReply.startsWith(dstReply)) {
+        continue;
+      }
+    }
+    dst.attachments = src.attachments;
+  }
+}
+
+function finalizeImportedNativeMessages(messages) {
+  for (const message of messages || []) {
+    if (!message || typeof message !== 'object') continue;
+    const imgCount = Number(message._nativeImageCount) || 0;
+    if (imgCount > 0) {
+      if (!message.attachments?.length && !String(message.content || '').trim()) {
+        message.content = imgCount > 1 ? `[图片 ×${imgCount}]` : '[图片]';
+      }
+      delete message._nativeImageCount;
+    }
+  }
+}
+
 function syncImportedSession(sessionId, { diffChanged = false } = {}) {
   const session = loadSession(sessionId);
   const source = resolveImportedSessionSource(session);
@@ -3508,22 +3607,19 @@ function syncImportedSession(sessionId, { diffChanged = false } = {}) {
   const claudeMidRunNoiseCleanup = hasLeakedMidRunPrompt
     && cleanedPrevious.length < previousTotal
     && (next.length >= cleanedPrevious.length || isClaudeToolLayoutMigration(cleanedPrevious, next));
-
-  // Preserve cc-web-only fields that native history does not contain.
-  const attachmentSource = claudeMidRunNoiseCleanup ? cleanedPrevious : previous;
-  for (let i = 0; i < attachmentSource.length && i < next.length; i++) {
-    if (attachmentSource[i]?.attachments && !next[i]?.attachments) {
-      next[i].attachments = attachmentSource[i].attachments;
-    }
-  }
-
-  let fromIndex = -1;
-  const exactNativePrefix = next.length >= previousTotal
-    && previous.every((message, index) => JSON.stringify(message) === JSON.stringify(next[index]));
   const claudeToolLayoutMigration = source.agent === 'claude'
     && isClaudeToolLayoutMigration(previous, next);
   const codexToolLayoutMigration = source.agent === 'codex'
     && needsCodexToolLayoutMigration(previous, next);
+
+  // Preserve cc-web-only fields that native history does not contain.
+  const attachmentSource = claudeMidRunNoiseCleanup ? cleanedPrevious : previous;
+  preserveUserMessageAttachments(attachmentSource, next);
+  finalizeImportedNativeMessages(next);
+  const exactNativePrefix = next.length >= previousTotal
+    && previous.every((message, index) => JSON.stringify(message) === JSON.stringify(next[index]));
+
+  let fromIndex = -1;
   let messagesToSave = next;
   if (codexToolLayoutMigration) {
     messagesToSave = mergeCodexHistoryByUserTurn(previous, next);
@@ -7468,14 +7564,16 @@ function parseJsonlToMessages(lines) {
     if (entry.type === 'user') {
       const raw = entry.message?.content;
       let content = '';
+      let directImageCount = 0;
       if (typeof raw === 'string') {
         content = raw;
       } else if (Array.isArray(raw)) {
-        // skip tool_result blocks, only take text blocks
+        // skip tool_result blocks, only take text blocks and direct user image blocks
         content = raw
           .filter(b => b.type === 'text')
           .map(b => b.text || '')
           .join('');
+        directImageCount = raw.filter(b => b.type === 'image').length;
       }
       if (content.trim()) {
         // 上下文压缩后 CLI 自动注入的续接摘要(isCompactSummary)不是用户手打的，
@@ -7515,6 +7613,8 @@ function parseJsonlToMessages(lines) {
         if (isInjectedClaudeUserEntry(entry, content)) continue;
 
         messages.push({ role: 'user', content, timestamp: entry.timestamp || null });
+      } else if (directImageCount > 0 && entry.isMeta !== true && entry.isCompactSummary !== true) {
+        messages.push({ role: 'user', content: '', _nativeImageCount: directImageCount, timestamp: entry.timestamp || null });
       }
     } else if (entry.type === 'assistant') {
       const blocks = entry.message?.content;
@@ -7691,6 +7791,10 @@ function handleImportNativeSession(ws, msg) {
       } catch {}
     }
   } catch {}
+  if (existingSession?.messages?.length) {
+    preserveUserMessageAttachments(existingSession.messages, messages);
+  }
+  finalizeImportedNativeMessages(messages);
 
   // Determine title and cwd from messages/raw
   // 与列表同口径：兜底标题带"(无用户对话)"标注，扫描不到真实用户消息时保留
