@@ -4385,6 +4385,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     saveSession(session);
     completionError = null;
   }
+  let savedAssistantMessage = false;
   if (session && (entry.fullText || shouldRetryCodexEmptyFinal || (midRunCompactAbort && (entry.toolCalls?.length > 0 || entry.segments?.length > 0)))) {
     const msg = {
       role: 'assistant',
@@ -4397,7 +4398,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     if (entry.toolCallsTruncated) msg.toolCallsTruncated = true;
     session.messages.push(msg);
     session.updated = new Date().toISOString();
-    if (!entry.ws) session.hasUnread = true;
+    savedAssistantMessage = true;
     saveSession(session);
   }
 
@@ -4512,6 +4513,15 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   const willContinue = !!((retryCodexWithoutResume && wsConnected)
     || (shouldRetryCodexEmptyFinal && wsConnected)
     || shouldReturnForFollowup || shouldAutoCompact);
+
+  // 只有真正收尾的这一轮才算「后台任务已完成」：压缩轮 / 重放轮 / codex 重试 /
+  // goal 续跑各自是一次独立子进程退出，若在这里打未读，切走期间发生一次压缩就会
+  // 留下红点，回到会话时再弹一次，与 broadcastBackgroundDone 的误报同源。
+  // 未读要在 willContinue 算定之后才判定，所以上面的保存先记录，这里补标记再存一次。
+  if (savedAssistantMessage && !entry.ws && !willContinue) {
+    session.hasUnread = true;
+    saveSession(session);
+  }
   if (!midRunCompactAbort && !willContinue && pendingSlash?.kind !== 'compact' && !contextLimitExceeded) {
     midRunCompactCounts.delete(sessionId);
     autoCompactReplayCounts.delete(sessionId);
@@ -4644,8 +4654,11 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     }
     wsSend(entry.ws, { type: 'done', sessionId, costUsd: entry.lastCost || null, willContinue });
     sendSessionList(entry.ws);
-    // 同步给其他客户端，避免只有发起的那个标签页知道任务完成
-    broadcastBackgroundDone(sessionId, entry, entry.ws);
+    // 同步给其他客户端，避免只有发起的那个标签页知道任务完成。
+    // 紧接着还要再起一轮的（compact 压缩 / compact 重放 / codex 重试 / goal 续跑）
+    // 不算任务完成：它们每个都是一次独立子进程退出，若不排除，一次压缩+重放会让
+    // 其他标签页连弹两次「任务完成」。detached 分支（下面 willContinue 那处）同理。
+    if (!willContinue) broadcastBackgroundDone(sessionId, entry, entry.ws);
     // 必须排在 done 之后：前端要先 finishGenerating 把流式气泡封口成普通 .msg，
     // DOM 里的条数才对得上 previousTotal。紧接着还要再起一轮的（codex 重试 /
     // compact 重放 / goal 续跑）跳过，等那一轮自己收尾时再重排。
