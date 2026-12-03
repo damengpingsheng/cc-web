@@ -59,6 +59,7 @@
   const AGENT_LABELS = {
     claude: 'Claude',
     codex: 'Codex',
+    agy: 'Antigravity',
   };
 
   const DEFAULT_AGENT = 'claude';
@@ -135,6 +136,23 @@
   }
   let sessionCache = new Map();
   let isGenerating = false;
+  // 本页最近一次发送的请求 id。busy 回包带回同一个 id 时，才能确定被拒的是
+  // 这次尝试，从而只收掉它自己的生成态，不影响同会话里另一条仍在跑的请求。
+  let activeTurnRequestId = '';
+  // 本页刚发出、还没收到任何回执的请求 id。它和 activeTurnRequestId 分开记：
+  // 弱缓存打开会话时，服务端快照可能先把 activeTurnRequestId 改成正在观察的
+  // 另一轮；busy 回执仍要按这个 id 认出「本页这次被拒的请求」。
+  let localPendingRequestId = '';
+  let localPendingRequestSessionId = '';
+  // 当前这一轮是哪个入口发出的、发往哪个会话：busy 回执要按来源归还
+  // （队列项放回队列，输入框发送的退回输入框），不能一律写进输入框覆盖草稿。
+  let activeTurnContext = null;
+  let clientRequestSeq = 0;
+
+  function newClientRequestId() {
+    clientRequestSeq += 1;
+    return `req-${Date.now()}-${clientRequestSeq}`;
+  }
   let reconnectAttempts = 0;
   let reconnectTimer = null;
   let pendingText = '';
@@ -153,6 +171,7 @@
   const sessionGoalState = new Map(); // sessionId -> { active, turns, lastFeedback }
   const SESSION_GOAL_STATE_CAP = 100;
   let pendingGoalForNewSession = null;
+  let pendingGoalRequestId = null;
   let currentEffort = '';
   // 输入框历史回溯（↑/↓）。promptHistoryIndex < 0 表示不在回溯态，此时 ↑ 只在输入框为空时接管。
   let promptHistory = [];
@@ -168,6 +187,7 @@
   const SEARCH_INPUT_DEBOUNCE = 120;
   // 服务端推送的网关可用模型 / effort 列表，null 表示尚未拿到
   let modelCatalog = null;
+  let agyModelsQueried = false;
   // 优先恢复本标签页自己的选择：sessionStorage 按标签页隔离、刷新不丢、关页才清空，
   // 刷新后不被其他标签页的切换带偏；新开标签页没有本页记录时回退到 localStorage 的全局最后一次选择。
   let currentAgent = normalizeAgent(sessionStorage.getItem('cc-web-agent') || localStorage.getItem('cc-web-agent'));
@@ -221,6 +241,11 @@
   const messageQueues = new Map();
   const pausedMessageQueues = new Map();
   const PENDING_NEW_SESSION_QUEUE = '__pending_new_session__';
+  // 还没落成会话的创建请求（欢迎页首条消息、弹窗新建）按请求 id 登记：
+  // 队列迁移、Goal 转移、是否发 detach_view、取消收尾都以它为准。
+  // 只按 Agent 判断会让同一 Agent 的另一个创建请求接走前一个请求的队列/Goal。
+  const pendingCreationRequests = new Map(); // requestId -> { agent, queueOwned }
+  let creationRequestSeq = 0;
   const MESSAGE_QUEUE_CAP = 20;
   let queuedGenerationRestartSessionId = null;
   let loginPasswordValue = ''; // store login password for force-change flow
@@ -236,9 +261,13 @@
   ];
   const GATEWAY_LABELS = Object.fromEntries(GATEWAY_OPTIONS);
   const GATEWAY_ALIASES = { apirouter: 'direct-apirouter', localproxy: 'proxy-apirouter' };
+  // agy 的空字符串/该哨兵值表示「不绑定网关」，交给 CLI 读 ~/.agents/antigravity.env
+  // 或团队默认配置；其余 agent 仍必须有明确路由。
+  const CLI_DEFAULT_GATEWAY = 'cli-default';
   const DEFAULT_NEW_SESSION_GATEWAYS = {
     claude: 'direct-llmproxy',
     codex: 'proxy-llmproxy',
+    agy: '',
   };
   function normalizeGateway(value) {
     const raw = String(value || '').trim();
@@ -247,17 +276,35 @@
     return gatewayId;
   }
   function defaultNewSessionGateway(agent) {
-    return DEFAULT_NEW_SESSION_GATEWAYS[agent] || 'direct-apirouter';
+    // agy 的默认值是空字符串，不能用 || 兜底成 direct-apirouter。
+    return Object.prototype.hasOwnProperty.call(DEFAULT_NEW_SESSION_GATEWAYS, agent)
+      ? DEFAULT_NEW_SESSION_GATEWAYS[agent]
+      : 'direct-apirouter';
   }
-  function gatewayOptionsHtml(selected) {
-    const active = normalizeGateway(selected);
-    return GATEWAY_OPTIONS.map(([value, label]) =>
+  function normalizeGatewayForAgent(agent, value) {
+    const raw = String(value || '').trim();
+    const targetAgent = normalizeAgent(agent);
+    if (targetAgent === 'agy' && (!raw || raw === CLI_DEFAULT_GATEWAY)) return CLI_DEFAULT_GATEWAY;
+    const normalized = normalizeGateway(raw);
+    if (targetAgent !== 'agy') return normalized;
+    return normalized.startsWith('proxy-') ? `direct-${normalized.slice(6)}` : normalized;
+  }
+  function gatewayOptionsHtml(selected, agent = currentAgent) {
+    const targetAgent = normalizeAgent(agent);
+    const active = normalizeGatewayForAgent(targetAgent, selected);
+    const options = targetAgent === 'agy'
+      ? [[CLI_DEFAULT_GATEWAY, 'CLI / 默认配置'], ...GATEWAY_OPTIONS.filter(([value]) => value.startsWith('direct-'))]
+      : GATEWAY_OPTIONS;
+    return options.map(([value, label]) =>
       `<option value="${value}"${value === active ? ' selected' : ''}>${label}</option>`).join('');
   }
   let currentSessionRunning = false;
   // 最近一条已乐观渲染、但可能被 Claude transcript 预检拦下的消息。选择恢复时
   // 保留气泡；取消发送时恢复输入框和附件，避免 UI 看起来已经发送。
   let pendingClaudeRecoveryUi = null;
+  // 当前打开的恢复弹窗所属 token：同一 token 在别的页面被恢复或取消时，
+  // 服务端广播 settled，本页据此关闭弹窗而不是把内容退回草稿。
+  let activeClaudeRecovery = null;
   let skipDeleteConfirm = localStorage.getItem('cc-web-skip-delete-confirm') === '1';
   let pendingInitialSessionLoad = false;
   // 区分首次 auth 成功 vs WS 重连后的 auth 成功：
@@ -1411,8 +1458,65 @@
     syncComposerAction();
   }
 
+  // 欢迎页当前等待中的创建请求（按 Agent）。队列条目记下自己排队时的请求，
+  // 迁移时按 requestId 取，避免别的请求落成的会话接走这批消息。
+  const welcomeQueueRequestByAgent = new Map();
+
+  // 每次创建会话的请求都带一个前端生成的 id；服务端在 session_info 和待启动
+  // 取消的 done 里原样带回。队列与 /goal 只认发起它们的那次请求。
+  function nextCreationRequestId() {
+    creationRequestSeq += 1;
+    return `new-${Date.now().toString(36)}-${creationRequestSeq}`;
+  }
+
+  function registerPendingCreationRequest(agent, options = {}) {
+    const requestId = nextCreationRequestId();
+    const targetAgent = normalizeAgent(agent || currentAgent);
+    const queueOwned = options.queueOwned === true;
+    pendingCreationRequests.set(requestId, { agent: targetAgent, queueOwned });
+    // 欢迎页队列仍然按 Agent 存放（两侧页面各自可见），但每一条都记下排队时
+    // 正在等待的创建请求。迁移只取自己请求排下的消息，另一个请求落成的会话
+    // 不会把别人排队的内容执行到自己的上下文里。
+    if (queueOwned) welcomeQueueRequestByAgent.set(targetAgent, requestId);
+    return requestId;
+  }
+
+  // 离开当前创建请求（切 Agent 欢迎页 / 打开别的会话）：请求的迟到回包已经
+  // 被服务端丢弃，前端这边的队列归属和 /goal 状态也要一起收尾。
+  function clearPendingCreationRequests() {
+    pendingCreationRequests.clear();
+    // 队列条目的归属也一起失效，否则切回同一 Agent 欢迎页后，
+    // 旧条目仍可能被一个恰好同 id 的新请求迁走。
+    welcomeQueueRequestByAgent.clear();
+    pendingGoalForNewSession = null;
+    pendingGoalRequestId = null;
+  }
+
+  function clearPendingCreationRequestsForAgent(agent) {
+    const target = normalizeAgent(agent || currentAgent);
+    for (const [requestId, pending] of pendingCreationRequests) {
+      if (pending.agent === target) pendingCreationRequests.delete(requestId);
+    }
+  }
+
+  // 只把 /goal 交给发起它的那次创建请求；别的会话创建（同 Agent 的弹窗新建、
+  // 另一个 Agent 的新会话）不能接手已取消/已切页的 Goal。
+  function takePendingGoalForSession(sessionId, requestId) {
+    if (!sessionId || !requestId || requestId !== pendingGoalRequestId || !pendingGoalForNewSession) return null;
+    const goal = pendingGoalForNewSession;
+    pendingGoalForNewSession = null;
+    pendingGoalRequestId = null;
+    return goal;
+  }
+
+  // 欢迎页队列按 Agent 分开存放：一个 Agent 的首条消息还在等启动时切到另一个
+  // Agent 的欢迎页，两边的待发队列不能共用同一个 key。
+  function getPendingNewSessionQueueKey(agent = currentAgent) {
+    return `${PENDING_NEW_SESSION_QUEUE}:${normalizeAgent(agent)}`;
+  }
+
   function getActiveMessageQueueKey() {
-    return currentSessionId || PENDING_NEW_SESSION_QUEUE;
+    return currentSessionId || getPendingNewSessionQueueKey(currentAgent);
   }
 
   function queuePreview(item) {
@@ -1429,6 +1533,40 @@
     pausedMessageQueues.delete(key);
   }
 
+  // 取回把排队内容放回输入框（附件继续复用，不删服务器文件）。
+  // 欢迎页上没有会话可派发，这是被取消/失败请求留下的消息唯一的去处。
+  function reclaimQueuedMessage(key, queueId) {
+    const queue = messageQueues.get(key) || [];
+    const index = queue.findIndex((item) => item.id === queueId);
+    if (index < 0) return;
+    const item = queue[index];
+    const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+    // 取回的图片要和输入框里已有的合并后仍不超过服务端上限；超限时整条保留在
+    // 队列里（不能先移除再丢附件，否则发送时只剩前 4 张、界面却显示 5 张）。
+    // 正在上传的图片也占名额：上传完成前只算已就绪的会让 2+1+2 变成 5 张。
+    const inFlightAttachments = pendingAttachments.length + uploadingAttachments.length;
+    if (inFlightAttachments + attachments.length > 4) {
+      appendError('输入框中的图片加上队列项已超过 4 张，请先移除部分图片再取回。');
+      return;
+    }
+    queue.splice(index, 1);
+    const text = String(item.text || '');
+    if (text) {
+      const current = msgInput.value;
+      msgInput.value = current ? `${current}\n${text}` : text;
+    }
+    if (attachments.length > 0) {
+      pendingAttachments = pendingAttachments.concat(
+        attachments.map((attachment) => ({ ...attachment, reuse: true })),
+      );
+      renderPendingAttachments();
+    }
+    cleanupMessageQueue(key);
+    renderMessageQueue();
+    autoResize();
+    msgInput.focus();
+  }
+
   function renderMessageQueue() {
     if (!messageQueueEl) return;
     const key = getActiveMessageQueueKey();
@@ -1440,12 +1578,16 @@
       return;
     }
     const pausedReason = pausedMessageQueues.get(key);
+    // 欢迎页没有会话可以自动派发；被取消/失败的创建请求留下的旧消息要能取回
+    // 输入框，否则它们既发不出去、也不会随新会话迁移。
+    const isWelcomeQueue = !currentSessionId && key === getPendingNewSessionQueueKey(currentAgent);
     const itemsHtml = queue.map((item, index) => {
       const preview = queuePreview(item).slice(0, 120);
       const label = index === 0 ? '下一条' : String(index + 1);
       return `<div class="message-queue-item">
         <span class="message-queue-index">${label}</span>
         <span class="message-queue-preview" title="${escapeHtml(queuePreview(item))}">${escapeHtml(preview)}</span>
+        ${isWelcomeQueue ? `<button class="message-queue-reclaim" type="button" data-queue-id="${escapeHtml(item.id)}" title="取回到输入框">取回</button>` : ''}
         <button class="message-queue-remove" type="button" data-queue-id="${escapeHtml(item.id)}" title="移出队列" aria-label="移出队列第 ${index + 1} 条">✕</button>
       </div>`;
     }).join('');
@@ -1468,10 +1610,21 @@
         renderMessageQueue();
       });
     });
+    messageQueueEl.querySelectorAll('.message-queue-reclaim').forEach((button) => {
+      button.addEventListener('click', () => reclaimQueuedMessage(key, button.dataset.queueId));
+    });
     const resumeButton = messageQueueEl.querySelector('.message-queue-resume');
     if (resumeButton) {
       resumeButton.addEventListener('click', () => {
         pausedMessageQueues.delete(key);
+        // 欢迎页没有可派发的会话 id：把队首取回输入框，由用户自己发出。
+        if (isWelcomeQueue) {
+          const first = (messageQueues.get(key) || [])[0];
+          if (first) {
+            reclaimQueuedMessage(key, first.id);
+            return;
+          }
+        }
         renderMessageQueue();
         tryDispatchQueuedMessage(currentSessionId || null);
       });
@@ -1490,16 +1643,40 @@
     sendBtn.setAttribute('aria-label', canQueue ? '加入队列' : '发送');
   }
 
-  function migratePendingMessageQueue(sessionId) {
-    if (!sessionId) return;
-    const pendingQueue = messageQueues.get(PENDING_NEW_SESSION_QUEUE) || [];
-    if (pendingQueue.length === 0) return;
+  // 只有「该 Agent 欢迎页上、由发起请求排下的」队列才迁到新会话。
+  // 同一 Agent 的其它创建请求（例如等待期间用弹窗另建会话）、从侧栏打开的
+  // 历史会话、另一个 Agent 新建的会话都不能接手这里的队列。
+  // 欢迎页队列按 Agent 共用一份，所以按条目上的 requestId 挑：别的请求排队时
+  // 记的是它自己的 id，这里不会被本请求的会话_info 带走。
+  function migratePendingMessageQueue(sessionId, agent, requestId) {
+    if (!sessionId || !requestId) return;
+    const pending = pendingCreationRequests.get(requestId);
+    if (!pending) return;
+    pendingCreationRequests.delete(requestId);
+    if (!pending.queueOwned) return;
+    const pendingAgent = normalizeAgent(agent || currentAgent);
+    if (pending.agent !== pendingAgent) return;
+    if (welcomeQueueRequestByAgent.get(pendingAgent) === requestId) {
+      welcomeQueueRequestByAgent.delete(pendingAgent);
+    }
+    const pendingKey = getPendingNewSessionQueueKey(pendingAgent);
+    const pendingQueue = messageQueues.get(pendingKey) || [];
+    const mine = pendingQueue.filter((item) => item.requestId === requestId);
+    if (mine.length === 0) {
+      if (pendingQueue.length === 0) pausedMessageQueues.delete(pendingKey);
+      return;
+    }
+    const rest = pendingQueue.filter((item) => item.requestId !== requestId);
     const queue = messageQueues.get(sessionId) || [];
-    messageQueues.set(sessionId, queue.concat(pendingQueue));
-    messageQueues.delete(PENDING_NEW_SESSION_QUEUE);
-    if (pausedMessageQueues.has(PENDING_NEW_SESSION_QUEUE)) {
-      pausedMessageQueues.set(sessionId, pausedMessageQueues.get(PENDING_NEW_SESSION_QUEUE));
-      pausedMessageQueues.delete(PENDING_NEW_SESSION_QUEUE);
+    messageQueues.set(sessionId, queue.concat(mine));
+    if (rest.length > 0) {
+      messageQueues.set(pendingKey, rest);
+    } else {
+      messageQueues.delete(pendingKey);
+      if (pausedMessageQueues.has(pendingKey)) {
+        pausedMessageQueues.set(sessionId, pausedMessageQueues.get(pendingKey));
+        pausedMessageQueues.delete(pendingKey);
+      }
     }
   }
 
@@ -1510,6 +1687,45 @@
     renderMessageQueue();
   }
 
+  // 按会话暂停队列：终态可能属于后台标签页或欢迎页请求，不能只暂停当前页。
+  // 取消与真实启动失败都先暂停，等用户点「继续队列」再派发。
+  function pauseMessageQueueForSession(sessionId, reason) {
+    const key = sessionId || getPendingNewSessionQueueKey(currentAgent);
+    if ((messageQueues.get(key) || []).length === 0) return;
+    pausedMessageQueues.set(key, reason);
+    if (key === getActiveMessageQueueKey()) renderMessageQueue();
+  }
+
+  // busy 拒绝的消息能否直接退回输入框：只允许退回它发起的会话，且当前输入框
+  // 与上传队列都为空。切页、已有草稿或图片还在上传时一律放回原会话队列，
+  // 避免 A 的内容串进 B，或退回后超过 4 张上限。
+  function canRestoreRejectedToComposer(context) {
+    if (!context || context.sessionId !== currentSessionId) return false;
+    if (msgInput.value.trim() !== '') return false;
+    return pendingAttachments.length + uploadingAttachments.length === 0;
+  }
+
+  // 被服务端以 busy 拒绝的消息按原会话归还：原本从队列派发的放回队首，
+  // 保持后续条目的顺序；用户当前正在输入的草稿和图片不受影响。
+  function requeueRejectedMessage(context) {
+    if (!context?.sessionId) return false;
+    const key = context.sessionId === currentSessionId
+      ? getActiveMessageQueueKey()
+      : context.sessionId;
+    const queue = messageQueues.get(key) || [];
+    queue.unshift({
+      id: `queue-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+      text: String(context.text || ''),
+      attachments: (context.attachments || []).map((attachment) => ({ ...attachment })),
+      mode: context.mode || currentMode,
+      agent: context.agent || currentAgent,
+      requestId: '',
+    });
+    messageQueues.set(key, queue);
+    renderMessageQueue();
+    return true;
+  }
+
   function enqueueMessage(text, attachments = [], mode = currentMode, agent = currentAgent) {
     const key = getActiveMessageQueueKey();
     const queue = messageQueues.get(key) || [];
@@ -1517,12 +1733,17 @@
       appendError(`最多排队 ${MESSAGE_QUEUE_CAP} 条消息，请等待当前队列处理。`);
       return false;
     }
+    // 欢迎页排队时记下等待中的创建请求，迁移时只把这条交给它落成的会话。
+    const ownerRequestId = currentSessionId
+      ? ''
+      : (welcomeQueueRequestByAgent.get(normalizeAgent(agent || currentAgent)) || '');
     queue.push({
       id: `queue-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
       text,
       attachments: attachments.map((attachment) => ({ ...attachment })),
       mode,
       agent,
+      requestId: ownerRequestId,
     });
     messageQueues.set(key, queue);
     renderMessageQueue();
@@ -1562,6 +1783,19 @@
     virtAppendEls([createMsgElement('user', item.text, attachments, Date.now())]);
     scrollToBottom(true);
     pendingClaudeRecoveryUi = { sessionId, text: item.text, attachments: attachments.map((attachment) => ({ ...attachment })) };
+    const requestId = newClientRequestId();
+    activeTurnRequestId = requestId;
+    localPendingRequestId = requestId;
+    localPendingRequestSessionId = sessionId;
+    activeTurnContext = {
+      requestId,
+      sessionId,
+      text: item.text,
+      attachments: attachments.map((attachment) => ({ ...attachment })),
+      mode: item.mode || currentMode,
+      agent: item.agent || currentAgent,
+      source: 'queue',
+    };
     send({
       type: 'message',
       text: item.text,
@@ -1569,6 +1803,7 @@
       sessionId,
       mode: item.mode || currentMode,
       agent: item.agent || currentAgent,
+      requestId,
     });
     // done 与紧随其后的 session_list(isRunning=false) 是两个独立 WS 消息。
     // 队首消息可能先启动下一轮，这条旧快照不能再触发“漏收 done”的重新加载兜底。
@@ -1612,7 +1847,9 @@
   async function handleSelectedImageFiles(fileList) {
     const files = Array.from(fileList || []).filter((file) => file && /^image\//.test(file.type || ''));
     if (!files.length) return;
-    if (pendingAttachments.length + files.length > 4) {
+    // 正在上传的图片也占名额，否则连续两次选择会让界面显示 5 张、
+    // 服务端只保留前 4 张。
+    if (pendingAttachments.length + uploadingAttachments.length + files.length > 4) {
       appendError('单条消息最多附带 4 张图片。');
       return;
     }
@@ -1807,6 +2044,7 @@
           session.lastMessage,
           session.claudeSessionId,
           session.codexThreadId,
+          session.agyConversationId,
           AGENT_LABELS[normalizeAgent(session.agent)],
           getSessionOverviewGroupName(session),
         ].filter(Boolean);
@@ -1841,14 +2079,22 @@
   }
 
   function getSessionOverviewGateway(session) {
-    if (normalizeAgent(session.agent) === 'claude' && currentClaudeMode === 'custom') {
+    const agent = normalizeAgent(session.agent);
+    if (agent === 'claude' && currentClaudeMode === 'custom') {
       return {
         label: '自定义模板',
         title: '该 Claude 会话使用全局自定义模板 endpoint',
       };
     }
-    const selected = String(session.codexGateway || codexConfigCache?.gateway || '').trim();
-    const gateway = normalizeGateway(selected);
+    const rawGateway = String(session.codexGateway || '').trim();
+    if (agent === 'agy' && !rawGateway) {
+      return {
+        label: 'CLI / 默认配置',
+        title: '该 Antigravity 会话未单独指定网关，将使用 ~/.agents/antigravity.env 或 CLI 默认配置',
+      };
+    }
+    const selected = String(rawGateway || codexConfigCache?.gateway || '').trim();
+    const gateway = normalizeGatewayForAgent(agent, selected);
     return {
       label: GATEWAY_LABELS[gateway],
       title: selected
@@ -1901,7 +2147,9 @@
     const agent = normalizeAgent(session.agent);
     const agentLabel = AGENT_LABELS[agent];
     const project = getSessionOverviewProject(session.cwd);
-    const runtimeId = agent === 'codex' ? (session.codexThreadId || '') : (session.claudeSessionId || '');
+    const runtimeId = agent === 'codex'
+      ? (session.codexThreadId || '')
+      : (agent === 'agy' ? (session.agyConversationId || '') : (session.claudeSessionId || ''));
     const favorite = isSessionOverviewFavorite(session.id);
     const statuses = [];
     if (session.id === currentSessionId) statuses.push('<span class="session-overview-state current">当前</span>');
@@ -1947,7 +2195,8 @@
 
   function buildSessionOverviewGroup(title, groupSessions, groupKey) {
     const claudeCount = groupSessions.filter((session) => normalizeAgent(session.agent) === 'claude').length;
-    const codexCount = groupSessions.length - claudeCount;
+    const codexCount = groupSessions.filter((session) => normalizeAgent(session.agent) === 'codex').length;
+    const agyCount = groupSessions.filter((session) => normalizeAgent(session.agent) === 'agy').length;
     const collapsed = sessionOverviewCollapsedGroups.has(groupKey);
     const itemsId = `session-overview-items-${encodeURIComponent(groupKey)}`;
     return `
@@ -1961,6 +2210,7 @@
           <div class="session-overview-group-mix">
             ${claudeCount ? `<span class="agent-claude">Claude ${claudeCount}</span>` : ''}
             ${codexCount ? `<span class="agent-codex">Codex ${codexCount}</span>` : ''}
+            ${agyCount ? `<span class="agent-agy">Antigravity ${agyCount}</span>` : ''}
           </div>
           <button type="button" class="session-overview-group-toggle" data-overview-group-toggle data-overview-group-key="${escapeHtml(groupKey)}" aria-expanded="${collapsed ? 'false' : 'true'}" aria-controls="${escapeHtml(itemsId)}" aria-label="${collapsed ? '展开' : '折叠'}分组 ${escapeHtml(title)}"></button>
         </header>
@@ -2018,10 +2268,13 @@
     if (total) total.textContent = String(sessions.length);
 
     const claudeCount = sessions.filter((session) => normalizeAgent(session.agent) === 'claude').length;
-    const codexCount = sessions.length - claudeCount;
+    const codexCount = sessions.filter((session) => normalizeAgent(session.agent) === 'codex').length;
+    const agyCount = sessions.filter((session) => normalizeAgent(session.agent) === 'agy').length;
     $('#session-overview-agent-all-count').textContent = String(sessions.length);
     $('#session-overview-agent-claude-count').textContent = String(claudeCount);
     $('#session-overview-agent-codex-count').textContent = String(codexCount);
+    const agyCountEl = $('#session-overview-agent-agy-count');
+    if (agyCountEl) agyCountEl.textContent = String(agyCount);
 
     const agentSessions = sessions.filter((session) => sessionOverviewAgent === 'all'
       || normalizeAgent(session.agent) === sessionOverviewAgent);
@@ -2419,13 +2672,25 @@
       syncGatewayMenu('');
       return;
     }
-    // 会话级值为空 = 建会话时没有单独选过（旧会话/导入会话），跟着全局配置走
-    const sessionLevel = currentCodexGateway ? normalizeGateway(currentCodexGateway) : '';
-    const gateway = sessionLevel || normalizeGateway(config.gateway);
+    // 会话级值为空 = 建会话时没有单独选过（旧会话/导入会话），agy 回退到 CLI/默认配置，其余跟着全局配置走
+    const sessionLevel = currentCodexGateway ? normalizeGatewayForAgent(currentAgent, currentCodexGateway) : '';
+    if (currentAgent === 'agy' && !sessionLevel) {
+      chatGateway.textContent = 'CLI / 默认配置';
+      chatGateway.title = '当前路由: Antigravity 默认配置（~/.agents/antigravity.env 或 CLI 团队默认）'
+        + '\n本会话未单独指定网关；点击切换可固定为指定网关（下一轮生效）';
+      chatGateway.disabled = false;
+      chatGateway.hidden = false;
+      if (chatGatewayAnchor) chatGatewayAnchor.hidden = false;
+      syncGatewayMenu(CLI_DEFAULT_GATEWAY);
+      return;
+    }
+    const gateway = sessionLevel || normalizeGatewayForAgent(currentAgent, config.gateway || defaultNewSessionGateway(currentAgent));
     chatGateway.textContent = GATEWAY_LABELS[gateway];
     chatGateway.title = `当前路由: ${GATEWAY_LABELS[gateway]}`
       + `\n来源: ${sessionLevel ? '本会话创建时选择' : '全局配置（本会话未单独指定）'}`
-      + '\n代理模式由 CC-Web 自动启动和守护；点击切换（下一轮生效）';
+      + (currentAgent === 'agy'
+        ? '\nAntigravity 直接连接选定网关（下一轮生效）'
+        : '\n代理模式由 CC-Web 自动启动和守护；点击切换（下一轮生效）');
     chatGateway.disabled = false;
     chatGateway.hidden = false;
     if (chatGatewayAnchor) chatGatewayAnchor.hidden = false;
@@ -2436,7 +2701,13 @@
   function syncGatewayMenu(activeGateway) {
     if (!chatGatewayMenu) return;
     chatGatewayMenu.querySelectorAll('[data-gateway]').forEach((btn) => {
-      btn.classList.toggle('active', !!activeGateway && btn.dataset.gateway === activeGateway);
+      const gatewayId = String(btn.dataset.gateway || '');
+      const isProxy = gatewayId.startsWith('proxy-');
+      // agy 只能选直连或 CLI 默认；其余 agent 没有「CLI 默认」这一档。
+      btn.hidden = currentAgent === 'agy'
+        ? isProxy
+        : gatewayId === CLI_DEFAULT_GATEWAY;
+      btn.classList.toggle('active', !!activeGateway && gatewayId === activeGateway);
     });
     // 没有可选中的网关（claude 会话、custom 模式、欢迎页）就不留开着的一半菜单
     if (!activeGateway) closeGatewayMenu();
@@ -2489,7 +2760,7 @@
     // 服务端下发的 Claude 模型名是 opus/sonnet/haiku 槽位别名，这里用 model_options 带来的
     // aliasModels 还原成真实模型名（服务端已剥掉 [1m]，与终端 /model 的显示口径一致）。
     // 目录还没到、或本来就填的是完整模型名时，aliasModels 查不到，按原样显示。
-    const aliasModels = currentAgent === 'codex' ? {} : (modelCatalog?.aliasModels || {});
+    const aliasModels = currentAgent === 'claude' ? (modelCatalog?.aliasModels || {}) : {};
     // session.model 为空说明从没跑过 /model，会话用的是 CLI 自己的默认模型，服务端也不知道具体是哪个
     const modelLabel = aliasModels[base] || base || '默认模型';
     // 没显式设过强度时也把这一段占住，徽标始终是「模型 · 强度」两段，不用悬停才知道
@@ -2523,7 +2794,19 @@
       });
     }
     if (importSessionBtn) {
-      importSessionBtn.textContent = currentAgent === 'codex' ? '导入本地 Codex 会话' : '导入本地 Claude 会话';
+      if (currentAgent === 'codex') {
+        importSessionBtn.textContent = '导入本地 Codex 会话';
+        importSessionBtn.disabled = false;
+        importSessionBtn.title = '';
+      } else if (currentAgent === 'agy') {
+        importSessionBtn.textContent = '导入本地 Antigravity 会话';
+        importSessionBtn.disabled = true;
+        importSessionBtn.title = '暂不支持导入本地 Antigravity 会话';
+      } else {
+        importSessionBtn.textContent = '导入本地 Claude 会话';
+        importSessionBtn.disabled = false;
+        importSessionBtn.title = '';
+      }
     }
     updateModelBadge();
     updateGatewayBadge();
@@ -2537,6 +2820,9 @@
     currentMode = localStorage.getItem(getAgentModeStorageKey(currentAgent)) || 'yolo';
     modeSelect.value = currentMode;
     updateAgentScopedUI();
+    if (currentAgent === 'agy' && !agyModelsQueried && isWsConnected()) {
+      send({ type: 'list_models', agent: 'agy' });
+    }
   }
 
   function closeAgentMenu() {
@@ -2562,7 +2848,9 @@
     setCurrentSessionRunningState(false);
     currentCwd = null;
     currentCodexGateway = '';
-    currentModel = currentAgent === 'claude' ? 'opus' : '';
+    currentModel = currentAgent === 'claude'
+      ? 'opus'
+      : (currentAgent === 'agy' ? (modelCatalog?.agyDefaultModel || '') : '');
     currentEffort = '';
     isGenerating = false;
     queuedGenerationRestartSessionId = null;
@@ -2590,15 +2878,30 @@
     restoreComposerDraft(agent, null);
   }
 
+  // 快照到达后是否保留“正在生成”的界面（停止按钮）。欢迎页首条消息在等
+  // 模型目录/代理时收到 session_info（isRunning=true、带 requestId），会话 id
+  // 刚变成新 id 也不能把这一轮收掉，否则用户没机会取消。
+  function resolveSnapshotGenerating(snapshot, options, state) {
+    const preserveStreaming = !!(
+      options.preserveStreaming && state.isGenerating
+      && snapshot.sessionId === state.currentSessionId && snapshot.isRunning
+    );
+    const keepGenerating = preserveStreaming
+      || !!(options.keepGenerating && state.isGenerating && snapshot.isRunning);
+    return { preserveStreaming, keepGenerating };
+  }
+
   function applySessionSnapshot(snapshot, options = {}) {
     if (!snapshot) return;
-    const preserveStreaming = !!(options.preserveStreaming && isGenerating && snapshot.sessionId === currentSessionId && snapshot.isRunning);
+    const { preserveStreaming, keepGenerating } = resolveSnapshotGenerating(
+      snapshot, options, { isGenerating, currentSessionId },
+    );
     const previousSessionId = currentSessionId;
     const previousAgent = currentAgent;
     if (previousSessionId !== snapshot.sessionId) {
       saveComposerDraft(previousAgent, previousSessionId);
     }
-    if (isGenerating && !preserveStreaming) {
+    if (isGenerating && !keepGenerating) {
       isGenerating = false;
       queuedGenerationRestartSessionId = null;
       sendBtn.hidden = false;
@@ -2607,6 +2910,10 @@
       streamingSegments = [];
       activeToolCalls.clear();
       pendingBackgroundTasks = [];
+    } else if (keepGenerating) {
+      isGenerating = true;
+      sendBtn.hidden = true;
+      abortBtn.hidden = false;
     }
     currentSessionId = snapshot.sessionId;
     syncSessionHistory(currentSessionId);
@@ -2638,6 +2945,9 @@
       renderMessages(snapshot.messages || [], { immediate: !!options.immediate });
       rebuildPromptHistory(snapshot.messages || []);
     }
+    // 生成态被保留但消息树刚重建时，流式气泡也一起没了。重新建一个空的，
+    // 否则等代理就绪后的 text_delta 找不到挂载点，本轮输出会整段丢失。
+    if (keepGenerating && !preserveStreaming) startGenerating();
     renderMessageQueue();
     syncComposerAction();
     highlightActiveSession();
@@ -2661,7 +2971,15 @@
       return;
     }
 
-    if (currentSessionId && (!currentMeta || normalizeAgent(currentMeta.agent) !== targetAgent)) {
+    // 会话视图切到别的 Agent：摘掉本连接在旧会话上的挂载。
+    // 欢迎页也可能有已发出、会话尚未创建的请求（currentSessionId 为 null），
+    // 同样要通知服务端；否则旧请求的 session_info / 流式输出和取消回包会落到
+    // 新 Agent 的欢迎页上。不能只看 isGenerating：别的快照会把它清掉，
+    // 而待建请求仍在服务端排队（例如还在等模型目录）。
+    const leavingOtherAgentSession = currentSessionId
+      && (!currentMeta || normalizeAgent(currentMeta.agent) !== targetAgent);
+    if (leavingOtherAgentSession || (!currentSessionId && (isGenerating || pendingCreationRequests.size > 0))) {
+      clearPendingCreationRequests();
       send({ type: 'detach_view' });
     }
 
@@ -2749,7 +3067,11 @@
   function showCachedSession(sessionId) {
     const snapshot = buildCachedSessionSnapshot(sessionId);
     if (!snapshot) return false;
-    if (currentSessionId && currentSessionId !== sessionId) {
+    // 从欢迎页直接打开缓存会话同样要摘挂载：欢迎页可能还有待建请求，
+    // 它迟到的 session_info 会把页面切回那个会话。
+    if ((currentSessionId && currentSessionId !== sessionId)
+        || (!currentSessionId && pendingCreationRequests.size > 0)) {
+      clearPendingCreationRequests();
       send({ type: 'detach_view' });
     }
     clearSessionLoading();
@@ -2786,7 +3108,7 @@
   }
 
   function setStatsDisplay(msg) {
-    if (currentAgent === 'codex' && msg && msg.totalUsage) {
+    if ((currentAgent === 'codex' || currentAgent === 'agy') && msg && msg.totalUsage) {
       const usage = msg.totalUsage;
       if ((usage.inputTokens || 0) > 0 || (usage.outputTokens || 0) > 0) {
         const cacheText = usage.cachedInputTokens ? ` · cache ${usage.cachedInputTokens}` : '';
@@ -2829,6 +3151,8 @@
       lines.push('时间口径：Codex turn.started 至 turn.completed，包含工具执行等待，不含 CLI 启动');
     } else if (stats.durationSource === 'codex_turn_duration') {
       lines.push('时间口径：Codex turn.completed 自带的 duration，不含 CLI 启动');
+    } else if (stats.durationSource === 'agy_turn_duration') {
+      lines.push('时间口径：Antigravity result 自带的 duration_seconds');
     } else {
       lines.push('时间口径：本轮进程启动至结束，包含启动和工具执行等待');
     }
@@ -3334,6 +3658,7 @@
       // new session that may have been orphaned across the disconnect.
       for (const gs of sessionGoalState.values()) gs.optimistic = false;
       pendingGoalForNewSession = null;
+      pendingGoalRequestId = null;
     };
 
     ws.onmessage = (e) => {
@@ -3400,7 +3725,8 @@
           loginOverlay.hidden = true;
           app.hidden = false;
           send({ type: 'get_codex_config' });
-          send({ type: 'list_models' });
+          agyModelsQueried = false;
+          send({ type: 'list_models', agent: currentAgent });
           // Check if must change password
           if (msg.mustChangePassword) {
             showForceChangePassword();
@@ -3489,12 +3815,33 @@
       }
 
       case 'session_info':
-        migratePendingMessageQueue(msg.sessionId);
         const snapshot = normalizeSessionSnapshot(msg);
         // load_session 的 isRunning 是队列派发守卫读取的权威状态。多标签页抢占
         // entry.ws 时，本页通常收不到 done，只会在 background_done 后重新 load_session；
         // 若不回写 sessions，finishSessionSwitch() 仍会读到旧的“运行中”并静默卡住队首。
         syncSessionRunningState(msg.sessionId, msg.isRunning);
+        // 快照带的是该会话当前轮次的请求标识：切页/重连后用它替换本页记录的
+        // 已发送请求，同一会话里上一轮迟到的 done 才不会结束新的一轮。
+        // 但本页刚发出、还没回执的请求不能被快照覆盖：弱缓存打开会话时快照
+        // 可能先于本地请求的 busy 到达，覆盖后 busy 就认不出该退回哪条消息。
+        const localPendingForThisView = Boolean(
+          localPendingRequestId
+          && (localPendingRequestSessionId || '') === (msg.sessionId || ''),
+        );
+        if (typeof msg.turnRequestId === 'string' && msg.turnRequestId) {
+          if (!localPendingForThisView) {
+            activeTurnRequestId = msg.turnRequestId;
+            activeTurnContext = null;
+          }
+        } else if (!msg.isRunning && !localPendingForThisView) {
+          activeTurnRequestId = '';
+          activeTurnContext = null;
+        }
+        // 只有发起创建请求的那次 session_info 才接收欢迎页队列；
+        // 显式 load_session 打开的历史会话不带 requestId，也不会接收。
+        if (!(activeSessionLoad && activeSessionLoad.sessionId === msg.sessionId)) {
+          migratePendingMessageQueue(msg.sessionId, msg.agent || currentAgent, msg.requestId);
+        }
         // 服务端在 load_session 里已经把这条会话磁盘上的 hasUnread 清了，但它不回推
         // session_list，而侧栏红点读的是本地 sessions：不在这里跟着灭，红点就会一直挂到
         // 下一次列表刷新（别的会话跑完 / 改名归组 / 刷新页面）。snapshot.hasUnread 是清除前
@@ -3510,6 +3857,9 @@
           immediate: isBlockingSessionLoad(msg.sessionId),
           suppressUnreadToast: false,
           preserveStreaming: msg.sessionId === currentSessionId && msg.isRunning,
+          // 带 requestId 的快照是对本页首条消息的创建确认；等待启动期间
+          // isRunning 为 true，保留停止按钮。
+          keepGenerating: !!msg.requestId && isGenerating,
         });
         // 断线补齐：断线期间 text_delta 丢失会让流式气泡停留在残缺状态（黑洞）。
         // 服务端对运行中会话在 session_info 附带实时全量输出（activeOutput），
@@ -3521,6 +3871,10 @@
           pendingText = snapshot.activeOutput;
           scheduleRender();
         }
+        // 待启动请求的 isRunning 同样来自服务端快照。从空闲页面打开、切回或
+        // 刷新时没有既有生成态，preserveStreaming/keepGenerating 都不会成立，
+        // 这里按权威状态补出生成态，停止按钮才有入口；已有流式不会被重置。
+        if (msg.isRunning === true && !isGenerating) startGenerating();
         if (!msg.historyPending) {
           if (activeSessionLoad?.sessionId === msg.sessionId) {
             finalizeLoadedSession(msg.sessionId);
@@ -3530,9 +3884,10 @@
           }
         }
         // B+: transfer any pending /goal state to the freshly created session (via LRU helper)
-        if (pendingGoalForNewSession && msg.sessionId) {
-          setGoalState(msg.sessionId, pendingGoalForNewSession);
-          pendingGoalForNewSession = null;
+        // 只认发起它的那次创建请求：切页后残留的 Goal 不能被别的会话创建接走。
+        {
+          const pendingGoal = takePendingGoalForSession(msg.sessionId, msg.requestId);
+          if (pendingGoal) setGoalState(msg.sessionId, pendingGoal);
         }
         // B+: server confirms session is now running — drop optimistic flag so any future
         // isRunning=false snapshot (e.g. after a WS reconnect) can safely clear the bar.
@@ -3764,10 +4119,81 @@
         if (msg.sessionId === currentSessionId) setTurnStatsDisplay(msg.stats);
         break;
 
-      case 'done':
-        finishGenerating(msg.sessionId, { willContinue: !!msg.willContinue });
-        if (!msg.willContinue) tryDispatchQueuedMessage(msg.sessionId, { authoritativeIdle: true });
+      case 'done': {
+        // 迟到的 done 可能属于其他会话（例如待启动请求被取消后用户已切页），
+        // 不能拿它结束当前页面的生成态。sessionId 为空表示请求还没落成会话
+        // （欢迎页首条消息）：真实欢迎页的 currentSessionId 是 null 而不是 ''，
+        // 且切到另一 Agent 的欢迎页时前端不会发 detach_view，所以还要比对 agent。
+        const doneSessionId = msg.sessionId || '';
+        const doneAgent = msg.agent ? normalizeAgent(msg.agent) : '';
+        const doneRequestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+        // 取消终态按会话生效：页面可能已经切到 B，但 A 的取消仍必须暂停 A 的
+        // 队列并失效缓存；否则切回 A 时会自动发出本应暂停的队首。同一会话里
+        // 属于旧轮次的迟到取消不动新轮，避免误停正在跑的那一轮。
+        const staleCancelledInView = Boolean(
+          doneSessionId === currentSessionId
+          && doneRequestId && activeTurnRequestId
+          && doneRequestId !== activeTurnRequestId
+          && doneRequestId !== localPendingRequestId,
+        );
+        if (msg.cancelled && doneSessionId && !staleCancelledInView) {
+          pauseMessageQueueForSession(doneSessionId, '本轮已取消，队列已暂停');
+          invalidateSessionCache(doneSessionId);
+        }
+        if (doneSessionId) {
+          if (doneSessionId !== currentSessionId) break;
+        } else {
+          if (currentSessionId != null) break;
+          if (doneAgent && doneAgent !== currentAgent) break;
+        }
+        // 同一会话里取消上一轮后马上又发了新请求：上一轮的 cancelled done
+        // 可能晚到，不能拿它结束新请求的生成态，也不能触发队列派发。
+        // 普通完成回执不带 requestId，不能因此被误判成过期。
+        const staleDone = Boolean(
+          doneRequestId && activeTurnRequestId && doneRequestId !== activeTurnRequestId
+          && doneRequestId !== localPendingRequestId,
+        );
+        if (!doneSessionId) {
+          // 欢迎页请求在会话落成前被取消：它登记的欢迎页状态要一起收尾，
+          // 否则下次普通消息创建会话时会把已取消的 Goal 带进新会话。
+          // 有 requestId 时只清这一次请求；旧版回执没有 id 才按 Agent 兜底。
+          if (doneRequestId) {
+            pendingCreationRequests.delete(doneRequestId);
+            // 队列归属也要一起失效：这次请求已被取消，它排下的条目不能
+            // 再被任何后续同名请求接走，用户在欢迎页可取回。
+            if (welcomeQueueRequestByAgent.get(doneAgent || currentAgent) === doneRequestId) {
+              welcomeQueueRequestByAgent.delete(doneAgent || currentAgent);
+            }
+            if (pendingGoalRequestId === doneRequestId) {
+              pendingGoalForNewSession = null;
+              pendingGoalRequestId = null;
+              updateGoalBar();
+            }
+          } else {
+            clearPendingCreationRequestsForAgent(doneAgent || currentAgent);
+            if (pendingGoalForNewSession) {
+              pendingGoalForNewSession = null;
+              pendingGoalRequestId = null;
+              updateGoalBar();
+            }
+          }
+        }
+        if (!staleDone) {
+          finishGenerating(doneSessionId, { willContinue: !!msg.willContinue });
+          if (msg.cancelled) {
+            // 会话级暂停与缓存失效已在上面的归属判断里完成；欢迎页没有会话 ID，
+            // 按当前 Agent 暂停它的欢迎页队列。
+            if (!doneSessionId) {
+              pauseMessageQueueForSession('', '本轮已取消，队列已暂停');
+            } else if (doneSessionId === currentSessionId) {
+              // 取消的轮次没有落盘：当前页按磁盘重新加载，撤掉临时用户气泡。
+              openSession(doneSessionId, { forceSync: true, blocking: false });
+            }
+          }
+          if (!msg.willContinue) tryDispatchQueuedMessage(doneSessionId, { authoritativeIdle: true });
+        }
         break;
+      }
 
       case 'system_message': {
         if (msg.kind === 'goal_feedback') {
@@ -3811,39 +4237,69 @@
         }
         break;
 
-      case 'model_changed':
+      case 'model_changed': {
         if (msg.model) {
-          currentModel = msg.model;
-          if (msg.effort !== undefined) currentEffort = msg.effort || '';
-          if (currentSessionId) {
-            updateCachedSession(currentSessionId, (snapshot) => {
+          // 回包按 sessionId 归属：/model 的目录查询可能较慢，切页后迟到的回包
+          // 只能更新它自己会话的缓存，不能改当前页显示的模型徽标。
+          const targetSessionId = msg.sessionId || '';
+          const targetAgent = msg.agent ? normalizeAgent(msg.agent) : '';
+          if (targetSessionId) {
+            updateCachedSession(targetSessionId, (snapshot) => {
               snapshot.model = msg.model;
               if (msg.effort !== undefined) snapshot.effort = msg.effort || '';
             });
             const metadata = { model: msg.model };
             if (msg.effort !== undefined) metadata.effort = msg.effort || '';
-            syncSessionOverviewMetadata(currentSessionId, metadata);
+            syncSessionOverviewMetadata(targetSessionId, metadata);
           }
+          // 空 sessionId 表示 /model 是在欢迎页执行的：目录查询期间用户可能已经
+          // 打开别的会话，这条回执只能更新仍停在同一个 Agent 欢迎页的视图。
+          const appliesToView = targetSessionId
+            ? targetSessionId === currentSessionId
+            : (currentSessionId == null && (!targetAgent || targetAgent === currentAgent));
+          if (appliesToView) {
+            currentModel = msg.model;
+            if (msg.effort !== undefined) currentEffort = msg.effort || '';
+            updateModelBadge();
+          }
+        }
+        break;
+      }
+
+      case 'effort_changed': {
+        const targetSessionId = msg.sessionId || '';
+        const targetAgent = msg.agent ? normalizeAgent(msg.agent) : '';
+        if (targetSessionId) {
+          const nextEffort = msg.effort || '';
+          updateCachedSession(targetSessionId, (snapshot) => { snapshot.effort = nextEffort; });
+          syncSessionOverviewMetadata(targetSessionId, { effort: nextEffort });
+        }
+        const appliesToView = targetSessionId
+          ? targetSessionId === currentSessionId
+          : (currentSessionId == null && (!targetAgent || targetAgent === currentAgent));
+        if (appliesToView) {
+          currentEffort = msg.effort || '';
           updateModelBadge();
         }
         break;
+      }
 
-      case 'effort_changed':
-        currentEffort = msg.effort || '';
-        if (currentSessionId) {
-          updateCachedSession(currentSessionId, (snapshot) => { snapshot.effort = currentEffort; });
-          syncSessionOverviewMetadata(currentSessionId, { effort: currentEffort });
-        }
-        updateModelBadge();
-        break;
-
-      case 'model_options':
-        modelCatalog = msg;
+      case 'model_options': {
+        const keepAgy = !msg.agyModelsQueried && agyModelsQueried && modelCatalog;
+        modelCatalog = keepAgy
+          ? {
+            ...msg,
+            agyModels: Array.isArray(modelCatalog.agyModels) ? modelCatalog.agyModels : [],
+            agyDefaultModel: modelCatalog.agyDefaultModel || '',
+          }
+          : msg;
+        if (msg.agyModelsQueried) agyModelsQueried = true;
         // 目录里的 aliasModels 决定徽标显示真实模型名还是槽位名，
         // 而它通常晚于 session_info 到达（服务端要 await 网关），到手后补刷一次
         updateModelBadge();
         if (sessionOverviewOpen) renderSessionOverview();
         break;
+      }
 
       case 'resume_generating':
         // Server has an active process for this session — resume streaming
@@ -3917,13 +4373,17 @@
         flushRender();
         break;
 
-      case 'claude_recovery_required':
+      case 'claude_recovery_required': {
+        // 恢复提示只属于它自己的会话：页面已经切到 B 时收到 A 的提示，
+        // 不能结束 B 的生成态，也不能把 A 的消息写进 B 的输入框。
+        if (!msg.sessionId || msg.sessionId !== currentSessionId) break;
         finishGenerating(msg.sessionId);
         showClaudeRecoveryModal(msg, (action) => {
           const pending = pendingClaudeRecoveryUi?.sessionId === msg.sessionId ? pendingClaudeRecoveryUi : null;
           pendingClaudeRecoveryUi = null;
           if (action === 'cancel') {
-            if (pending) {
+            // 弹窗打开后用户可能已经切走：只把内容退回它自己的会话输入框。
+            if (pending && msg.sessionId === currentSessionId) {
               msgInput.value = pending.text;
               scheduleComposerDraftSave();
               pendingAttachments = pending.attachments;
@@ -3936,16 +4396,145 @@
           }
         });
         break;
+      }
+
+      case 'claude_recovery_settled':
+        // 同一 token 已在其他页面完成恢复或取消：关闭本页弹窗，不退回草稿。
+        if (activeClaudeRecovery && msg.recoveryToken === activeClaudeRecovery.token) {
+          activeClaudeRecovery.close();
+          pendingClaudeRecoveryUi = null;
+        }
+        break;
 
       case 'error':
         queuedGenerationRestartSessionId = null;
         clearSessionLoading();
-        // B+: server-side reject (e.g. expired attachment) — drop any pending optimistic /goal state
-        if (pendingGoalForNewSession) {
-          pendingGoalForNewSession = null;
-          updateGoalBar();
+        // 被占用检查拒绝的是另一条请求，不属于当前正在执行的那一轮：
+        // 只提示，不能收掉停止按钮，也不能暂停正在跑的队列。
+        if (msg.reason === 'busy') {
+          // 回执带着本次请求的 id：说明这次消息没启动，页面上却已经乐观地进了生成态。
+          // 只撤销这次请求，把输入内容和附件退回输入框，再按磁盘重载去掉临时气泡。
+          const rejectedRequestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+          // 本页刚发出的请求可能已被弱缓存快照改成观察中的另一轮；两处都要认，
+          // 否则快照先于 busy 到达时，被拒的文字和图片就退不回去了。
+          if (rejectedRequestId
+            && (rejectedRequestId === activeTurnRequestId || rejectedRequestId === localPendingRequestId)) {
+            const context = activeTurnContext?.requestId === rejectedRequestId
+              ? activeTurnContext
+              : null;
+            const pending = pendingClaudeRecoveryUi?.sessionId === msg.sessionId
+              ? pendingClaudeRecoveryUi
+              : null;
+            activeTurnRequestId = '';
+            localPendingRequestId = '';
+            localPendingRequestSessionId = '';
+            activeTurnContext = null;
+            if (pending) pendingClaudeRecoveryUi = null;
+            if (context && context.source === 'queue') {
+              // 队首消息被拒：归还队列，不覆盖用户正在编辑的草稿与图片。
+              requeueRejectedMessage(context);
+            } else if (context) {
+              // 只有被拒消息属于当前会话、输入框和上传队列都为空时才退回输入框：
+              // 切到会话 B 后 A 的回包不能把 A 的文字/图片写进 B；正在上传的
+              // 图片也占名额，退回后可能超过 4 张，一律放回原会话队列。
+              if (canRestoreRejectedToComposer(context)) {
+                msgInput.value = context.text || '';
+                scheduleComposerDraftSave();
+                pendingAttachments = (context.attachments || []).map((attachment) => ({ ...attachment }));
+                renderPendingAttachments();
+                autoResize();
+              } else {
+                requeueRejectedMessage(context);
+              }
+            } else if (pending) {
+              // 旧版回执没有上下文：保持原来的退回输入框行为。
+              msgInput.value = pending.text;
+              scheduleComposerDraftSave();
+              pendingAttachments = pending.attachments;
+              renderPendingAttachments();
+              autoResize();
+            }
+            if (msg.sessionId) invalidateSessionCache(msg.sessionId);
+            if (msg.sessionId && msg.sessionId === currentSessionId) {
+              finishGenerating();
+              openSession(msg.sessionId, { forceSync: true, blocking: false });
+            }
+          }
+          break;
         }
-        if (isGenerating) {
+        // 消息没落盘（缺凭据等启动失败）：缓存的快照里还带着临时用户气泡，
+        // 重新加载当前会话以和磁盘一致。
+        if (msg.resetHistory) {
+          const errorSessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+          const errorRequestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+          const matchesActiveTurn = Boolean(
+            errorRequestId
+            && (errorRequestId === activeTurnRequestId || errorRequestId === localPendingRequestId),
+          );
+          // 迟到的失败回执（同一会话或欢迎页）不属于当前轮：不能结束新轮、
+          // 暂停新队列，也不能把用户正在编辑的内容按旧快照重载掉。
+          const staleForThisView = Boolean(
+            errorRequestId && !matchesActiveTurn
+            && (!errorSessionId || errorSessionId === currentSessionId),
+          );
+          if (staleForThisView) break;
+          if (errorRequestId) {
+            pendingCreationRequests.delete(errorRequestId);
+            if (welcomeQueueRequestByAgent.get(currentAgent) === errorRequestId) {
+              welcomeQueueRequestByAgent.delete(currentAgent);
+            }
+            if (pendingGoalRequestId === errorRequestId) {
+              pendingGoalForNewSession = null;
+              pendingGoalRequestId = null;
+              updateGoalBar();
+            }
+          }
+          // 启动失败同样先暂停所属会话的队列，避免队首在本轮未启动时被自动发出。
+          pauseMessageQueueForSession(errorSessionId, '任务启动失败，队列已暂停');
+          if (pendingClaudeRecoveryUi && (!errorSessionId || pendingClaudeRecoveryUi.sessionId === errorSessionId)) {
+            pendingClaudeRecoveryUi = null;
+          }
+          if (errorSessionId) invalidateSessionCache(errorSessionId);
+          if (errorSessionId && errorSessionId === currentSessionId) {
+            finishGenerating(errorSessionId);
+            openSession(errorSessionId, { forceSync: true, blocking: false });
+          } else if (matchesActiveTurn) {
+            // 新建会话还没发 session_info 时服务端回 sessionId:''，只能按本页
+            // 发起的 requestId 结束欢迎页的生成态，否则停止按钮会一直挂着。
+            finishGenerating();
+          }
+          break;
+        }
+        // 弹窗新建会话（queueOwned=false）的报错只属于那次创建请求。
+        // 它到达时页面上可能正跑着别的会话，不能因此暂停/结束当前这一轮。
+        const failedCreationRequest = (typeof msg.requestId === 'string' && msg.requestId)
+          ? pendingCreationRequests.get(msg.requestId)
+          : null;
+        if (!isGenerating && currentSessionId) {
+          setCurrentSessionRunningState(!!getSessionMeta(currentSessionId)?.isRunning);
+        }
+        // B+: server-side reject (e.g. expired attachment) — drop any pending optimistic /goal state
+        // 回执带 requestId 时只清这一次请求：同 Agent 可能还有另一个欢迎页请求
+        // 在等模型目录，按 Agent 一刀切会把它一起清掉，它落成后接不到自己排的队列。
+        if (typeof msg.requestId === 'string' && msg.requestId) {
+          pendingCreationRequests.delete(msg.requestId);
+          if (welcomeQueueRequestByAgent.get(currentAgent) === msg.requestId) {
+            welcomeQueueRequestByAgent.delete(currentAgent);
+          }
+          if (pendingGoalRequestId === msg.requestId) {
+            pendingGoalForNewSession = null;
+            pendingGoalRequestId = null;
+            updateGoalBar();
+          }
+        } else {
+          clearPendingCreationRequestsForAgent(currentAgent);
+          if (pendingGoalForNewSession) {
+            pendingGoalForNewSession = null;
+            pendingGoalRequestId = null;
+            updateGoalBar();
+          }
+        }
+        if (isGenerating && !(failedCreationRequest && failedCreationRequest.queueOwned === false)) {
           pauseActiveMessageQueue('任务出错，队列已暂停');
           finishGenerating();
         } else if (currentSessionId) {
@@ -4227,6 +4816,9 @@
     }
 
     isGenerating = false;
+    activeTurnRequestId = '';
+    localPendingRequestId = '';
+    activeTurnContext = null;
     queuedGenerationRestartSessionId = null;
     sendBtn.hidden = false;
     abortBtn.hidden = true;
@@ -4646,6 +5238,8 @@
       avatar.textContent = 'U';
     } else if (currentAgent === 'codex') {
       avatar.innerHTML = `<img src="/codex.png" width="24" height="24" style="display:block;" alt="Codex">`;
+    } else if (currentAgent === 'agy') {
+      avatar.innerHTML = `<img src="/antigravity.svg" width="24" height="24" style="display:block;" alt="Antigravity">`;
     } else {
       avatar.innerHTML = `<img src="/claude.png" width="24" height="24" style="display:block;" alt="Claude">`;
     }
@@ -6301,6 +6895,9 @@
     if (normalized === 'codex') {
       return '删除本会话将同步删去本地 Codex rollout 历史与线程记录，不可恢复。确认删除？';
     }
+    if (normalized === 'agy') {
+      return '删除本会话将从 CC-Web 中移除该 Antigravity 对话记录，不可恢复。确认删除？';
+    }
     return '删除本会话将同步删去本地 Claude 中的会话历史，不可恢复。确认删除？';
   }
 
@@ -6797,6 +7394,15 @@
         </button>
       </div>
     ` : '';
+    const agyId = normalizeAgent(s.agent) === 'agy' ? (s.agyConversationId || '') : '';
+    const agyIdRow = agyId ? `
+      <div class="session-item-claude-id session-item-agy-id" title="Antigravity 会话 ID ${escapeHtml(agyId)}">
+        <span class="session-item-claude-id-value">${escapeHtml(agyId)}</span>
+        <button type="button" class="session-item-claude-id-copy session-item-agy-id-copy" title="复制 Antigravity 会话 ID" aria-label="复制 Antigravity 会话 ID">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.6" y="5.6" width="8" height="8" rx="1.6"/><path d="M10.4 3.4H3.4a1 1 0 0 0-1 1v7"/></svg>
+        </button>
+      </div>
+    ` : '';
     item.innerHTML = `
       <div class="session-item-main">
         <span class="session-item-title" title="${escapeHtml(s.title || 'Untitled')}">${escapeHtml(s.title || 'Untitled')}</span>
@@ -6811,12 +7417,19 @@
       </div>
       ${claudeIdRow}
       ${codexIdRow}
+      ${agyIdRow}
     `;
 
     item.addEventListener('click', (e) => {
       const target = e.target;
-      // Codex 那枚按钮为了复用定位/显隐样式也挂了 .session-item-claude-id-copy，
-      // 所以必须先判它：调换顺序会让 Codex 会话去复制空的 claudeSessionId。
+      // Codex / Antigravity 按钮复用 .session-item-claude-id-copy 样式，需先于 Claude 判定。
+      if (target.classList.contains('session-item-agy-id-copy')) {
+        e.stopPropagation();
+        copyTextToClipboard(agyId).then((ok) => {
+          showToast(ok ? 'Antigravity 会话 ID 已复制' : '复制失败，请手动选中');
+        });
+        return;
+      }
       if (target.classList.contains('session-item-codex-id-copy')) {
         // 只复制，不切会话（copyTextToClipboard 内含非 secure context 的 execCommand 降级）
         e.stopPropagation();
@@ -7684,12 +8297,34 @@
 	      });
 	      return;
 	    }
+	    if (currentAgent === 'agy') {
+	      const options = getAgyModelOptions();
+	      if (options.length === 0) {
+	        appendSystemMessage('暂未获取到 Antigravity 模型列表，请直接输入 /model <模型名> [effort]。');
+	        return;
+	      }
+	      showOptionPicker('选择 Antigravity 模型', options, currentModel || modelCatalog?.agyDefaultModel || '', (value) => {
+	        showOptionPicker('选择思考强度 (effort)', getEffortOptions(), currentEffort || 'default', (eff) => {
+	          send({ type: 'message', text: `/model ${value} ${eff}`, sessionId: currentSessionId, mode: currentMode, agent: currentAgent });
+	        });
+	      });
+	      return;
+	    }
 	    // 先选模型，再选 effort，一次点完两项
 	    showOptionPicker('选择模型', getClaudeModelOptions(), currentModel, (value) => {
 	      showOptionPicker('选择思考强度 (effort)', getEffortOptions(), currentEffort || 'default', (eff) => {
 	        send({ type: 'message', text: `/model ${value} ${eff}`, sessionId: currentSessionId, mode: currentMode, agent: currentAgent });
 	      });
     });
+  }
+
+  function getAgyModelOptions() {
+    const raw = Array.isArray(modelCatalog?.agyModels) ? modelCatalog.agyModels : [];
+    return raw.map((item) => (
+      item && typeof item === 'object'
+        ? { value: item.value, label: item.label || item.value, desc: item.desc || 'Antigravity 模型' }
+        : { value: String(item), label: String(item), desc: 'Antigravity 模型' }
+    ));
   }
 
   // 模型候选：优先用服务端给的列表（settings.json 的 modelPicker 登记项，或网关全量），
@@ -7805,6 +8440,21 @@
       text: rawText,
       attachments: reusableAttachments.map((attachment) => ({ ...attachment })),
     };
+    // 重发同样要带 requestId：服务端忙时回执同一个 id，前端只撤销这次没跑起来
+    // 的请求；否则页面上会留下一个停不掉的假生成态。
+    const requestId = newClientRequestId();
+    activeTurnRequestId = requestId;
+    localPendingRequestId = requestId;
+    localPendingRequestSessionId = currentSessionId || '';
+    activeTurnContext = {
+      requestId,
+      sessionId: currentSessionId,
+      text: rawText,
+      attachments: reusableAttachments.map((attachment) => ({ ...attachment })),
+      mode: currentMode,
+      agent: currentAgent,
+      source: 'resend',
+    };
     send({
       type: 'message',
       text: rawText,
@@ -7812,6 +8462,7 @@
       sessionId: currentSessionId,
       mode: currentMode,
       agent: currentAgent,
+      requestId,
     });
     startGenerating();
   }
@@ -7862,6 +8513,7 @@
     if (/^\/clear\s*$/i.test(text) && currentSessionId && pendingAttachments.length === 0) {
       sessionGoalState.delete(currentSessionId);
       pendingGoalForNewSession = null;
+      pendingGoalRequestId = null;
       updateGoalBar();
     }
 
@@ -7920,7 +8572,29 @@
     scrollToBottom(true);
 
     pendingClaudeRecoveryUi = { sessionId: currentSessionId, text, attachments: attachments.map((attachment) => ({ ...attachment })) };
-    send({ type: 'message', text, attachments, sessionId: currentSessionId, mode: currentMode, agent: currentAgent });
+    // 欢迎页首条消息：登记这次创建请求；session_info 带回同一个 id 时才接收队列与 Goal。
+    let requestId = '';
+    if (!currentSessionId) {
+      requestId = registerPendingCreationRequest(currentAgent, { queueOwned: true });
+      if (pendingGoalForNewSession) pendingGoalRequestId = requestId;
+    } else {
+      // 已有会话也带 requestId：服务端忙时回执同一个 id，前端据此只撤销这次没跑起来的
+      // 请求，不误伤同会话里真正在跑的另一轮。
+      requestId = newClientRequestId();
+    }
+    activeTurnRequestId = requestId;
+    localPendingRequestId = requestId;
+    localPendingRequestSessionId = currentSessionId || '';
+    activeTurnContext = {
+      requestId,
+      sessionId: currentSessionId,
+      text,
+      attachments: attachments.map((attachment) => ({ ...attachment })),
+      mode: currentMode,
+      agent: currentAgent,
+      source: 'composer',
+    };
+    send({ type: 'message', text, attachments, sessionId: currentSessionId, mode: currentMode, agent: currentAgent, requestId: requestId || undefined });
     msgInput.value = '';
     clearComposerDraft();
     pendingAttachments = [];
@@ -8091,6 +8765,8 @@
     newChatDropdown.hidden = true;
     if (currentAgent === 'codex') {
       showImportCodexSessionModal();
+    } else if (currentAgent === 'agy') {
+      showToast('暂不支持导入本地 Antigravity 会话');
     } else {
       showImportSessionModal();
     }
@@ -9154,7 +9830,7 @@
           <div class="settings-field">
             <label>网关</label>
             <select class="settings-select" id="codex-gateway-select" style="width:100%">
-              ${gatewayOptionsHtml(codexGateway)}
+              ${gatewayOptionsHtml(codexGateway, 'codex')}
             </select>
           </div>
           <div class="settings-inline-note">
@@ -9717,14 +10393,18 @@
     document.body.appendChild(overlay);
 
     let settled = false;
+    const close = () => {
+      settled = true;
+      overlay.remove();
+      if (activeClaudeRecovery?.token === msg.recoveryToken) activeClaudeRecovery = null;
+    };
+    activeClaudeRecovery = { token: msg.recoveryToken, close };
     const choose = (action) => {
       if (settled) return;
-      settled = true;
-      // 取消只关闭前端弹窗；服务端 pending 会在 10 分钟后自然失效。
-      if (action !== 'cancel') {
-        send({ type: 'claude_recovery_choice', recoveryToken: msg.recoveryToken, sessionId: msg.sessionId, action });
-      }
-      overlay.remove();
+      // 取消也要告诉服务端：token 是同一会话所有页面共用的，只关本地弹窗
+      // 会让其他页面还能拿这个 token 恢复并发送同一条消息。
+      send({ type: 'claude_recovery_choice', recoveryToken: msg.recoveryToken, sessionId: msg.sessionId, action });
+      close();
       if (action === 'restore_snapshot' || action === 'new_context') {
         startGenerating();
       }
@@ -9735,6 +10415,31 @@
     overlay.querySelector('#cr-new-btn').addEventListener('click', () => choose('new_context'));
     overlay.querySelector('#cr-restore-btn').addEventListener('click', () => choose('restore_snapshot'));
     overlay.addEventListener('click', (e) => { if (e.target === overlay) choose('cancel'); });
+  }
+
+  // 弹窗新建会话：服务端要等默认模型/远端目录准备完才回 session_info。
+  // 这段窗口同样登记为待建请求，用户切页时才会发 detach_view，
+  // 迟到的快照不会把页面再抢回刚创建的会话。
+  function submitNewSessionRequest(config) {
+    const agent = normalizeAgent(config.agent);
+    pendingComposerDraftMigration = { agent };
+    const requestId = registerPendingCreationRequest(agent, { queueOwned: false });
+    const payload = {
+      type: 'new_session',
+      requestId,
+      agent,
+      mode: config.mode,
+      taskMode: config.taskMode,
+      codexGateway: config.codexGateway,
+    };
+    if (config.taskMode === 'remote') {
+      payload.sshHostId = config.sshHostId;
+      payload.remoteCwd = config.remoteCwd;
+    } else {
+      payload.cwd = config.cwd;
+    }
+    send(payload);
+    return requestId;
   }
 
   function showNewSessionModal() {
@@ -9754,19 +10459,12 @@
           <div class="agent-context-card" style="margin-bottom:12px">
             <div class="agent-context-kicker" id="ns-task-label">${escapeHtml(targetLabel)} · 本地任务</div>
           </div>
-          ${targetAgent === 'codex' ? `
           <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px">
             <span style="opacity:0.75;white-space:nowrap;font-size:0.92em">网关</span>
-            <select class="settings-select" id="ns-gateway-select" style="flex:1" title="选择本会话的代理/直连及上游；代理由 CC-Web 自动启动和守护">
-              ${gatewayOptionsHtml(defaultNewSessionGateway(targetAgent))}
+            <select class="settings-select" id="ns-gateway-select" style="flex:1" title="${targetAgent === 'agy' ? '选择 Antigravity 直连网关' : '选择本会话的代理/直连及上游；代理由 CC-Web 自动启动和守护'}">
+              ${gatewayOptionsHtml(defaultNewSessionGateway(targetAgent), targetAgent)}
             </select>
-          </div>` : `
-          <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px">
-            <span style="opacity:0.75;white-space:nowrap;font-size:0.92em">网关</span>
-            <select class="settings-select" id="ns-gateway-select" style="flex:1" title="选择本会话的代理/直连及上游；代理由 CC-Web 自动启动和守护">
-              ${gatewayOptionsHtml(defaultNewSessionGateway(targetAgent))}
-            </select>
-          </div>`}
+          </div>
           <div style="display:flex;gap:8px;margin-bottom:12px">
             <button class="btn-test ns-task-tab active" id="ns-tab-local" style="flex:1;padding:6px 12px">本地任务</button>
             <button class="btn-test ns-task-tab" id="ns-tab-remote" style="flex:1;padding:6px 12px">远程任务</button>
@@ -9973,7 +10671,13 @@
         pendingComposerDraftMigration = { agent: targetAgent };
         close();
         saveRecentCwd(cwd);
-        send({ type: 'new_session', cwd, agent: targetAgent, mode: currentMode, taskMode: 'local', codexGateway: normalizeGateway(overlay.querySelector('#ns-gateway-select')?.value || defaultNewSessionGateway(targetAgent)) });
+        submitNewSessionRequest({
+          agent: targetAgent,
+          mode: currentMode,
+          taskMode: 'local',
+          cwd,
+          codexGateway: normalizeGatewayForAgent(targetAgent, overlay.querySelector('#ns-gateway-select')?.value || defaultNewSessionGateway(targetAgent)),
+        });
       } else {
         // Remote task
         if (!selectedHostId) {
@@ -9983,7 +10687,14 @@
         const remoteCwd = remoteView.querySelector('#ns-remote-cwd')?.value?.trim() || '';
         pendingComposerDraftMigration = { agent: targetAgent };
         close();
-        send({ type: 'new_session', agent: targetAgent, mode: currentMode, taskMode: 'remote', sshHostId: selectedHostId, remoteCwd, codexGateway: normalizeGateway(overlay.querySelector('#ns-gateway-select')?.value || defaultNewSessionGateway(targetAgent)) });
+        submitNewSessionRequest({
+          agent: targetAgent,
+          mode: currentMode,
+          taskMode: 'remote',
+          sshHostId: selectedHostId,
+          remoteCwd,
+          codexGateway: normalizeGatewayForAgent(targetAgent, overlay.querySelector('#ns-gateway-select')?.value || defaultNewSessionGateway(targetAgent)),
+        });
       }
     });
   }

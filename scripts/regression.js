@@ -58,6 +58,7 @@ const REPO_DIR = path.resolve(__dirname, '..');
 const SERVER_PATH = path.join(REPO_DIR, 'server.js');
 const MOCK_CLAUDE = path.join(REPO_DIR, 'scripts', 'mock-claude.js');
 const MOCK_CODEX = path.join(REPO_DIR, 'scripts', 'mock-codex.js');
+const MOCK_AGY = path.join(REPO_DIR, 'scripts', 'mock-agy.js');
 const { createAgentRuntime } = require(path.join(REPO_DIR, 'lib', 'agent-runtime.js'));
 const {
   mergeCodexHistoryByUserTurn,
@@ -82,7 +83,9 @@ const {
 } = require(path.join(REPO_DIR, 'lib', 'gateway-env.js'));
 const {
   normalizeGateway,
+  normalizeGatewayForAgent,
   gatewayParts,
+  CLI_DEFAULT_GATEWAY,
   DEFAULT_NEW_SESSION_GATEWAYS,
   defaultNewSessionGateway,
 } = require(path.join(REPO_DIR, 'lib', 'gateway-routing.js'));
@@ -801,6 +804,8 @@ function testGatewayRouting() {
     'New Claude sessions must default to direct llmproxy');
   assert(defaultNewSessionGateway('codex') === 'proxy-llmproxy',
     'New Codex sessions must default to proxy llmproxy');
+  assert(defaultNewSessionGateway('agy') === '',
+    'New Antigravity sessions must default to the CLI default (empty gateway)');
 
   const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
   const start = appSource.indexOf('  const DEFAULT_NEW_SESSION_GATEWAYS');
@@ -809,8 +814,8 @@ function testGatewayRouting() {
   const browserDefaults = new Function(`${appSource.slice(start, end)}\nreturn DEFAULT_NEW_SESSION_GATEWAYS;`)();
   assert(JSON.stringify(browserDefaults) === JSON.stringify(DEFAULT_NEW_SESSION_GATEWAYS),
     'Browser and server new-session gateway defaults must stay aligned');
-  assert((appSource.match(/gatewayOptionsHtml\(defaultNewSessionGateway\(targetAgent\)\)/g) || []).length === 2,
-    'Both new-session gateway selects must use the agent-specific default');
+  assert((appSource.match(/gatewayOptionsHtml\(defaultNewSessionGateway\(targetAgent\),\s*targetAgent\)/g) || []).length === 1,
+    'New-session gateway select must use the agent-specific default and filter');
   console.log('Gateway routing checks passed.');
 }
 
@@ -2127,6 +2132,8 @@ async function main() {
   // cache_creation = 200k tokens ≥ 默认 200k 窗口的 80%），导入后发消息应先 /compact 再重放
   createFakeClaudeHistory(homeDir, {
     sessionId: 'claude-usage-import-test',
+    // mock CLI 的 compact boundary 按 cwd 推导 transcript 路径；目录名必须与 cwd
+    // 一致，否则 boundary 写进另一个文件，服务端读不到、运行中护栏会反复中止重放。
     projectDirName: claudeUsageFixtureCwd.replace(/\//g, '-'),
     prompt: 'Claude usage import prompt',
     answer: 'Claude usage import answer',
@@ -3173,6 +3180,20 @@ async function main() {
 
   // 新建会话的 cwd 展开 ~ 并校验存在性（字面量波浪号会被误报成「找不到 CLI」）
   await testSessionCwdValidation();
+
+  // Antigravity (agy) 三态集成端到端回归
+  await testAntigravityIntegration();
+  await testAntigravityReviewFixes();
+  await testAntigravityReviewRound2Fixes();
+  await testPendingRunAndModelSwitchChecks();
+  await testReviewRound5Checks();
+  await testReviewRound6Checks();
+  await testReviewRound7Checks();
+  await testReviewRound8Checks();
+  await testReviewRound9Checks();
+  await testReviewRound10Checks();
+  await testReviewRound11Checks();
+  await testReviewRound12Checks();
 }
 
 // Pure-function tests for client IP resolution (Goal 3).
@@ -5034,6 +5055,5897 @@ async function testClaudeAutoCompactWindow() {
   console.log('Claude auto-compact window injection and recovery metadata checks passed.');
 }
 
+async function testAntigravityIntegration() {
+  assert(defaultNewSessionGateway('agy') === '', 'agy default gateway must be the CLI default (empty)');
+  assert(normalizeGatewayForAgent('agy', 'proxy-apirouter') === 'direct-apirouter', 'agy proxy gateway must normalize to direct');
+  const agyTurnStats = createTurnStats({
+    agent: 'agy',
+    usage: { input_tokens: 5000, cached_input_tokens: 4000, output_tokens: 250 },
+    durationMs: 2000,
+    durationSource: 'agy_turn_duration',
+    usageSource: 'agy_result',
+  });
+  assert(agyTurnStats && agyTurnStats.cacheHitRate === 0.8, `agy cacheHitRate mismatch: ${agyTurnStats?.cacheHitRate}`);
+  assert(agyTurnStats && agyTurnStats.outputTokensPerSecond === 125, `agy outputTokensPerSecond mismatch: ${agyTurnStats?.outputTokensPerSecond}`);
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-'));
+  const configDir = path.join(tempRoot, 'config');
+  const sessionsDir = path.join(tempRoot, 'sessions');
+  const logsDir = path.join(tempRoot, 'logs');
+  const homeDir = path.join(tempRoot, 'home');
+  const workDir = path.join(tempRoot, 'work');
+  for (const dir of [configDir, sessionsDir, logsDir, homeDir, workDir]) mkdirp(dir);
+
+  const adminSettingsPath = path.join(tempRoot, 'admin_settings.json');
+  fs.writeFileSync(adminSettingsPath, JSON.stringify({
+    models: {
+      list: [
+        { modelId: 'gemini-4-hydrogen-medium' },
+        { modelId: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)' },
+      ],
+    },
+  }));
+
+  const password = 'AgyTestPassword!123';
+  const port = await getFreePort();
+
+  await withServer({
+    PORT: String(port),
+    CC_WEB_PASSWORD: password,
+    CC_WEB_CONFIG_DIR: configDir,
+    CC_WEB_SESSIONS_DIR: sessionsDir,
+    CC_WEB_LOGS_DIR: logsDir,
+    HOME: homeDir,
+    CLAUDE_PATH: MOCK_CLAUDE,
+    CODEX_PATH: MOCK_CODEX,
+    AGY_PATH: MOCK_AGY,
+    CC_WEB_AGY_ADMIN_SETTINGS_PATH: adminSettingsPath,
+    LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+    LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+    APIROUTER_BASE_URL: 'https://apirouter.mock.local/v1',
+    APIROUTER_API_KEY: 'sk-mock-apirouter',
+  }, async () => {
+    const { ws, messages, token } = await connectWs(port, password);
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
+
+    ws.send(JSON.stringify({ type: 'list_models' }));
+    const modelOpts = await nextMessage(messages, ws, (msg) => msg.type === 'model_options');
+    assert(Array.isArray(modelOpts.agyModels) && modelOpts.agyModels.length === 2, 'model_options must include agyModels');
+    assert(modelOpts.agyDefaultModel === 'gemini-4-hydrogen-medium', 'agyDefaultModel must match admin_settings first model');
+
+    // Requesting proxy-apirouter for agy must normalize to direct-apirouter.
+    ws.send(JSON.stringify({ type: 'new_session', cwd: workDir, agent: 'agy', mode: 'plan', codexGateway: 'proxy-apirouter' }));
+    const created = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'agy');
+    const sessionId = created.sessionId;
+    assert(created.codexGateway === 'direct-apirouter', `agy proxy gateway should normalize to direct-apirouter, got ${created.codexGateway}`);
+    assert(created.model === 'gemini-4-hydrogen-medium', `unexpected agy default model: ${created.model}`);
+
+    // Turn 1: initial message with tool execution & usage (including normal mention of "context window")
+    ws.send(JSON.stringify({ type: 'message', text: 'explain context window usage', sessionId, mode: 'plan', agent: 'agy' }));
+    const toolStart = await nextMessage(messages, ws, (msg) => msg.type === 'tool_start');
+    assert(toolStart.toolUseId === 'agy_step_1' && toolStart.name === 'run_command', 'agy tool_start must use agy_step_<index>');
+    assert(toolStart.kind === 'command_execution' && toolStart.meta?.subtitle === 'pwd',
+      `agy run_command tool_start must carry command_execution kind and subtitle (got ${JSON.stringify(toolStart)})`);
+    const toolEnd = await nextMessage(messages, ws, (msg) => msg.type === 'tool_end' && msg.toolUseId === 'agy_step_1');
+    assert(/mock-agy-cwd/.test(toolEnd.result || ''), 'agy tool_end must carry command output');
+    const turnStatsMsg = await nextMessage(messages, ws, (msg) => msg.type === 'turn_stats' && msg.sessionId === sessionId);
+    assert(turnStatsMsg.stats && turnStatsMsg.stats.cacheHitRate === 0.8, `turnStats cacheHitRate must be 0.8 (got ${turnStatsMsg.stats?.cacheHitRate})`);
+    assert(turnStatsMsg.stats.outputTokensPerSecond === 125, `turnStats speed must be 125 tok/s (got ${turnStatsMsg.stats?.outputTokensPerSecond})`);
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
+
+    const afterTurn1 = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sessionId}.json`), 'utf8'));
+    assert(afterTurn1.agyConversationId && afterTurn1.agyConversationId.startsWith('agy-'), 'agyConversationId must be persisted');
+    assert(afterTurn1.lastTurnStats && afterTurn1.lastTurnStats.cacheHitRate === 0.8, 'Normal agy reply mentioning "context window" must still persist lastTurnStats');
+    assert(Array.isArray(afterTurn1.agyCountedRunIds) && afterTurn1.agyCountedRunIds.length === 1, 'agyCountedRunIds must record counted runId');
+    assert(afterTurn1.totalUsage.inputTokens === 5000 && afterTurn1.totalUsage.cachedInputTokens === 4000 && afterTurn1.totalUsage.outputTokens === 250,
+      `unexpected agy totalUsage: ${JSON.stringify(afterTurn1.totalUsage)}`);
+    assert(afterTurn1.messages.some((m) => m.role === 'assistant'
+      && /resume=false/.test(m.content)
+      && /gw=https:\/\/apirouter\.mock\.local\b/.test(m.content)),
+      'Turn 1 must run without resume and strip /v1 from AGY_LLM_GATEWAY_URL');
+
+    // Switch model + effort via /model (unknown model warns yet allows, known model is quiet)
+    ws.send(JSON.stringify({ type: 'message', text: '/model custom-agy-preview medium', sessionId, mode: 'plan', agent: 'agy' }));
+    const unknownWarn = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /不在当前 Antigravity 可用列表/.test(msg.message || ''));
+    assert(unknownWarn, 'agy /model should warn when model is not in catalog');
+    const customChanged = await nextMessage(messages, ws, (msg) => msg.type === 'model_changed' && msg.model === 'custom-agy-preview');
+    assert(customChanged.effort === 'medium', 'agy /model should still apply unknown model with effort');
+
+    ws.send(JSON.stringify({ type: 'message', text: '/model gemini-4-carbon-high xhigh', sessionId, mode: 'plan', agent: 'agy' }));
+    const modelChanged = await nextMessage(messages, ws, (msg) => msg.type === 'model_changed' && msg.model === 'gemini-4-carbon-high');
+    assert(modelChanged.model === 'gemini-4-carbon-high' && modelChanged.effort === 'xhigh', 'agy /model should update model and effort');
+
+    // Saving Claude model config must NOT touch agy sessions.
+    const modelCfgProbe = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sessionId}.json`), 'utf8'));
+    assert(modelCfgProbe.model === 'gemini-4-carbon-high', 'agy model must remain intact before model_config test');
+
+    // /compact must be intercepted without spawning agy
+    const logBeforeCompact = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8');
+    const spawnCountBefore = logBeforeCompact.split('\n').filter((l) => l.includes('"event":"process_spawn"')).length;
+    ws.send(JSON.stringify({ type: 'message', text: '/compact', sessionId, mode: 'plan', agent: 'agy' }));
+    const compactTip = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /暂不支持手动/.test(msg.message || ''));
+    assert(compactTip, 'agy /compact must return unsupported system_message');
+    await sleep(150);
+    const logAfterCompact = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8');
+    const spawnCountAfter = logAfterCompact.split('\n').filter((l) => l.includes('"event":"process_spawn"')).length;
+    assert(spawnCountAfter === spawnCountBefore, 'agy /compact must not spawn child process');
+
+    // /cost must report Token counts
+    ws.send(JSON.stringify({ type: 'message', text: '/cost', sessionId, mode: 'plan', agent: 'agy' }));
+    const costMsg = await nextMessage(messages, ws, (msg) => msg.type === 'system_message' && /累计 Token/.test(msg.message || ''));
+    assert(/输入 5000/.test(costMsg.message), `unexpected /cost output: ${costMsg.message}`);
+
+    // Turn 2 with image attachment: must carry --conversation, --add-dir, --model, --effort, and ANTIGRAVITY_USER_SYNC_DISABLED=1
+    const pngBuffer = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+    const attachment = await uploadAttachment(port, token, {
+      filename: 'tiny.png',
+      mime: 'image/png',
+      data: pngBuffer,
+    });
+    assert(attachment?.id, 'attachment upload must succeed for agy');
+
+    ws.send(JSON.stringify({
+      type: 'message',
+      text: 'describe this image',
+      sessionId,
+      mode: 'yolo',
+      agent: 'agy',
+      attachments: [attachment],
+    }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
+    const afterTurn2 = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sessionId}.json`), 'utf8'));
+    const lastAssistant = afterTurn2.messages[afterTurn2.messages.length - 1];
+    assert(/resume=true/.test(lastAssistant.content)
+      && /syncDisabled=1/.test(lastAssistant.content)
+      && /model=gemini-4-carbon-high/.test(lastAssistant.content)
+      && /effort=xhigh/.test(lastAssistant.content)
+      && /addDir=1/.test(lastAssistant.content)
+      && /view_file/.test(lastAssistant.content),
+      `Turn 2 assertions failed on content: ${lastAssistant.content}`);
+    assert(afterTurn2.totalUsage.inputTokens === 10000 && afterTurn2.totalUsage.outputTokens === 500,
+      'Turn 2 must accumulate totalUsage');
+
+    // /goal rewrite check
+    ws.send(JSON.stringify({ type: 'message', text: '/goal finish check', sessionId, mode: 'yolo', agent: 'agy' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
+    const afterGoal = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sessionId}.json`), 'utf8'));
+    assert(/Create and persist a durable goal/.test(afterGoal.messages[afterGoal.messages.length - 1].content),
+      'agy /goal must rewrite prompt instead of sending raw /goal');
+
+    // Context limit failure on agy must NOT trigger auto-compact
+    ws.send(JSON.stringify({ type: 'message', text: 'trigger agy context limit', sessionId, mode: 'yolo', agent: 'agy' }));
+    const ctxErr = await nextMessage(messages, ws, (msg) => msg.type === 'error');
+    assert(/maximum context length/i.test(ctxErr.message || ''), `expected context limit error, got ${ctxErr.message}`);
+    const ctxDone = await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
+    assert(ctxDone.willContinue === false, 'agy context limit failure must not schedule auto-compact');
+
+    ws.close();
+  });
+
+  // Check stdin EPIPE resilience & recovery idempotency & missing catalog default model
+  const epipeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-epipe-'));
+  const epipeCfg = path.join(epipeRoot, 'config');
+  const epipeSessions = path.join(epipeRoot, 'sessions');
+  const epipeLogs = path.join(epipeRoot, 'logs');
+  const epipeHome = path.join(epipeRoot, 'home');
+  const epipeWork = path.join(epipeRoot, 'work');
+  for (const dir of [epipeCfg, epipeSessions, epipeLogs, epipeHome, epipeWork]) mkdirp(dir);
+
+  // Seed a leftover -run directory with an already-counted runId to verify recoverProcesses does not double-count usage
+  const recSessId = crypto.randomUUID();
+  const recRunId = 'run-already-counted-1';
+  fs.writeFileSync(path.join(epipeSessions, `${recSessId}.json`), JSON.stringify({
+    id: recSessId,
+    title: 'Recovery Idempotency',
+    agent: 'agy',
+    created: new Date().toISOString(),
+    updated: new Date().toISOString(),
+    totalUsage: { inputTokens: 5000, cachedInputTokens: 4000, outputTokens: 250 },
+    agyCountedRunIds: [recRunId],
+    messages: [],
+  }));
+  const recRunDir = path.join(epipeSessions, `${recSessId}-run`);
+  mkdirp(recRunDir);
+  fs.writeFileSync(path.join(recRunDir, 'pid'), '999999');
+  fs.writeFileSync(path.join(recRunDir, 'run-id'), recRunId);
+  fs.writeFileSync(path.join(recRunDir, 'output.jsonl'), `${JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: 'agy-rec-1',
+      status: 'SUCCESS',
+      response: 'recovered reply',
+      duration_seconds: 1.0,
+      usage: { input_tokens: 1000, cache_read_tokens: 4000, output_tokens: 250 },
+    },
+  })}\n`);
+
+  const epipePort = await getFreePort();
+  const epipePass = 'AgyEpipe!123';
+  await withServer({
+    PORT: String(epipePort),
+    CC_WEB_PASSWORD: epipePass,
+    CC_WEB_CONFIG_DIR: epipeCfg,
+    CC_WEB_SESSIONS_DIR: epipeSessions,
+    CC_WEB_LOGS_DIR: epipeLogs,
+    HOME: epipeHome,
+    CLAUDE_PATH: MOCK_CLAUDE,
+    CODEX_PATH: MOCK_CODEX,
+    AGY_PATH: '/nonexistent/agy-missing-bin',
+    CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(epipeRoot, 'missing_admin_settings.json'),
+  }, async () => {
+    const recovered = JSON.parse(fs.readFileSync(path.join(epipeSessions, `${recSessId}.json`), 'utf8'));
+    assert(recovered.totalUsage.inputTokens === 5000 && recovered.totalUsage.outputTokens === 250,
+      `recoverProcesses must not double-count already counted agy runId (got ${JSON.stringify(recovered.totalUsage)})`);
+
+    const { ws, messages } = await connectWs(epipePort, epipePass);
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
+    // Requesting list_models for claude must NOT query missing agy CLI or report agyModelsQueried
+    ws.send(JSON.stringify({ type: 'list_models', agent: 'claude' }));
+    const claudeOnlyModels = await nextMessage(messages, ws, (msg) => msg.type === 'model_options');
+    assert(claudeOnlyModels.agyModelsQueried === false && claudeOnlyModels.agyDefaultModel === '',
+      'list_models for claude must skip agy CLI query');
+
+    // When agy catalog is unavailable, new_session must leave model empty rather than hardcoding
+    ws.send(JSON.stringify({ type: 'new_session', cwd: epipeWork, agent: 'agy', mode: 'yolo' }));
+    const emptyModelSession = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'agy');
+    assert(!emptyModelSession.model, `unavailable agy catalog must not hardcode default model, got "${emptyModelSession.model}"`);
+    const savedEmpty = JSON.parse(fs.readFileSync(path.join(epipeSessions, `${emptyModelSession.sessionId}.json`), 'utf8'));
+    assert(savedEmpty.model === '', `persisted agy session model must be empty when catalog unavailable, got "${savedEmpty.model}"`);
+    ws.close();
+  });
+
+  // Separate server with MOCK_AGY_EPIPE=1 to verify early child exit on stdin pipe does not crash server
+  const epipePort2 = await getFreePort();
+  await withServer({
+    PORT: String(epipePort2),
+    CC_WEB_PASSWORD: epipePass,
+    CC_WEB_CONFIG_DIR: epipeCfg,
+    CC_WEB_SESSIONS_DIR: epipeSessions,
+    CC_WEB_LOGS_DIR: epipeLogs,
+    HOME: epipeHome,
+    CLAUDE_PATH: MOCK_CLAUDE,
+    CODEX_PATH: MOCK_CODEX,
+    AGY_PATH: MOCK_AGY,
+    MOCK_AGY_EPIPE: '1',
+    CC_WEB_AGY_ADMIN_SETTINGS_PATH: adminSettingsPath,
+    LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+    LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+  }, async () => {
+    const { ws, messages } = await connectWs(epipePort2, epipePass);
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
+    ws.send(JSON.stringify({ type: 'message', text: 'early exit stdin test', agent: 'agy', mode: 'yolo' }));
+    const errMsg = await nextMessage(messages, ws, (msg) => msg.type === 'error');
+    assert(/Antigravity|early exit|退出码 2/.test(errMsg.message || ''), `expected error message on early agy exit, got ${errMsg.message}`);
+    await nextMessage(messages, ws, (msg) => msg.type === 'done');
+    // Server must remain alive and responsive after stdin EPIPE
+    ws.send(JSON.stringify({ type: 'list_sessions' }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
+    ws.close();
+  });
+
+  fs.rmSync(epipeRoot, { recursive: true, force: true });
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+  console.log('Antigravity integration checks passed.');
+}
+
+async function testAntigravityReviewFixes() {
+  // 1. Explicit agy gateway missing credentials must fail instead of falling back.
+  {
+    const makeRuntime = ({ gatewayEnv, fallbackEnv }) => createAgentRuntime({
+      processEnv: { HOME: os.tmpdir() },
+      CLAUDE_PATH: '',
+      CODEX_PATH: '',
+      AGY_PATH: MOCK_AGY,
+      MODEL_MAP: {},
+      loadModelConfig: () => ({}),
+      applyCustomTemplateToSettings: () => {},
+      loadCodexConfig: () => ({}),
+      prepareCodexCustomRuntime: () => null,
+      resolveCodexGatewayEnv: (upstream) => gatewayEnv[upstream] || { baseUrl: '', apiKey: '' },
+      resolveAnthropicGateway: () => ({ baseUrl: '', authToken: '' }),
+      resolveAgyDefaultGateway: () => fallbackEnv || { baseUrl: '', apiKey: '' },
+      codexProxyBaseUrl: () => '',
+      gatewayParts,
+      wsSend: () => {},
+      truncateObj: (x) => x,
+      sanitizeToolInput: (_, x) => x,
+      isInjectedClaudeUserEntry: () => false,
+      loadSession: () => null,
+      saveSession: () => {},
+      setRuntimeSessionId: () => {},
+      clearRuntimeSessionId: () => {},
+      getRuntimeSessionId: () => null,
+    });
+
+    const fallbackAvailable = { baseUrl: 'https://fallback.unit.test', apiKey: 'sk-unit-fallback' };
+    for (const upstream of ['llmproxy', 'apirouter']) {
+      const gwName = `direct-${upstream}`;
+      const missingKey = makeRuntime({
+        gatewayEnv: { [upstream]: { baseUrl: `https://${upstream}.unit.test/v1`, apiKey: '' } },
+        fallbackEnv: fallbackAvailable,
+      }).buildAgySpawnSpec({ agent: 'agy', codexGateway: gwName });
+      assert(missingKey.error && missingKey.error.includes(upstream),
+        `${gwName} missing apiKey must return error even when fallback is configured`);
+
+      const missingUrl = makeRuntime({
+        gatewayEnv: { [upstream]: { baseUrl: '', apiKey: `sk-unit-${upstream}` } },
+        fallbackEnv: fallbackAvailable,
+      }).buildAgySpawnSpec({ agent: 'agy', codexGateway: gwName });
+      assert(missingUrl.error && missingUrl.error.includes(upstream),
+        `${gwName} missing baseUrl must return error even when fallback is configured`);
+
+      const okSpec = makeRuntime({
+        gatewayEnv: { [upstream]: { baseUrl: `https://${upstream}.unit.test/v1`, apiKey: `sk-unit-${upstream}` } },
+        fallbackEnv: fallbackAvailable,
+      }).buildAgySpawnSpec({ agent: 'agy', codexGateway: gwName });
+      assert(!okSpec.error, `${gwName} with full credentials must succeed`);
+      assert(okSpec.env.AGY_LLM_GATEWAY_URL === `https://${upstream}.unit.test`,
+        `${gwName} must strip /v1 from AGY_LLM_GATEWAY_URL`);
+      assert(okSpec.env.AGY_LLM_GATEWAY_API_KEY === `sk-unit-${upstream}`,
+        `${gwName} must inject matching API key`);
+      assert(okSpec.env.AGY_LLM_GATEWAY_WIRE_PROTOCOL === 'openai',
+        `${gwName} must set openai wire protocol`);
+    }
+
+    const implicitFallback = makeRuntime({
+      gatewayEnv: {},
+      fallbackEnv: fallbackAvailable,
+    }).buildAgySpawnSpec({ agent: 'agy', codexGateway: '' });
+    assert(!implicitFallback.error && implicitFallback.env.AGY_LLM_GATEWAY_URL === 'https://fallback.unit.test',
+      'Empty session gateway may use resolveAgyDefaultGateway fallback');
+
+    const implicitCliDefault = makeRuntime({
+      gatewayEnv: {},
+      fallbackEnv: { baseUrl: '', apiKey: '' },
+    }).buildAgySpawnSpec({ agent: 'agy', codexGateway: '' });
+    assert(!implicitCliDefault.error && !implicitCliDefault.env.AGY_LLM_GATEWAY_URL,
+      'Empty session gateway without fallback must defer to CLI default without error');
+  }
+
+  // 2. Frontend model_options out-of-order merge & empty agy gateway overview label.
+  {
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+    const caseStart = appSource.indexOf("case 'model_options': {");
+    const caseEnd = appSource.indexOf('case \'resume_generating\':', caseStart);
+    assert(caseStart >= 0 && caseEnd > caseStart, 'Could not locate case model_options in public/app.js');
+    const caseBody = appSource
+      .slice(caseStart, caseEnd)
+      .replace("case 'model_options': {", '')
+      .replace(/break;\s*\}\s*$/, '');
+
+    const applyModelOptions = new Function(
+      'state',
+      'msg',
+      'updateModelBadge',
+      'renderSessionOverview',
+      `let { modelCatalog, agyModelsQueried, sessionOverviewOpen } = state;
+       ${caseBody}
+       return { modelCatalog, agyModelsQueried };`,
+    );
+
+    let state = { modelCatalog: null, agyModelsQueried: false, sessionOverviewOpen: false };
+    state = {
+      ...state,
+      ...applyModelOptions(state, {
+        models: ['claude-sonnet-4-6'],
+        codexModels: [{ value: 'gpt-5.4', label: 'gpt-5.4' }],
+        agyModels: [{ value: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen' }],
+        agyDefaultModel: 'gemini-4-hydrogen-medium',
+        agyModelsQueried: true,
+      }, () => {}, () => {}),
+    };
+    assert(state.agyModelsQueried === true && state.modelCatalog.agyModels.length === 1,
+      'First queried model_options must populate agyModels');
+
+    // Out-of-order unqueried response arrives afterwards with empty agyModels
+    state = {
+      ...state,
+      ...applyModelOptions(state, {
+        models: ['claude-opus-4-6'],
+        codexModels: [{ value: 'gpt-5.4', label: 'gpt-5.4' }],
+        agyModels: [],
+        agyDefaultModel: '',
+        agyModelsQueried: false,
+      }, () => {}, () => {}),
+    };
+    assert(state.agyModelsQueried === true, 'agyModelsQueried must stay true');
+    assert(state.modelCatalog.agyModels.length === 1 && state.modelCatalog.agyModels[0].value === 'gemini-4-hydrogen-medium',
+      'Unqueried model_options must not wipe already queried agyModels');
+    assert(state.modelCatalog.agyDefaultModel === 'gemini-4-hydrogen-medium',
+      'Unqueried model_options must preserve agyDefaultModel');
+    assert(state.modelCatalog.models[0] === 'claude-opus-4-6',
+      'Merged model_options must keep fresh non-agy catalog fields');
+
+    const gwStart = appSource.indexOf('function getSessionOverviewGateway(session) {');
+    const gwEnd = appSource.indexOf('function getSessionOverviewModel(session) {', gwStart);
+    assert(gwStart >= 0 && gwEnd > gwStart, 'Could not locate getSessionOverviewGateway in public/app.js');
+    const getGatewayFn = new Function(
+      'normalizeAgent',
+      'normalizeGatewayForAgent',
+      'GATEWAY_LABELS',
+      'currentClaudeMode',
+      'codexConfigCache',
+      `${appSource.slice(gwStart, gwEnd)}\nreturn getSessionOverviewGateway;`,
+    )(
+      (a) => (a === 'codex' || a === 'agy' ? a : 'claude'),
+      normalizeGatewayForAgent,
+      {
+        'proxy-apirouter': '代理走 apirouter',
+        'proxy-llmproxy': '代理走 llmproxy',
+        'direct-apirouter': '直连 apirouter',
+        'direct-llmproxy': '直连 llmproxy',
+      },
+      'local',
+      { gateway: 'proxy-apirouter' },
+    );
+    const emptyAgyOverview = getGatewayFn({ agent: 'agy', codexGateway: '' });
+    assert(emptyAgyOverview.label === 'CLI / 默认配置',
+      `Empty agy session overview gateway must show CLI / 默认配置, got ${emptyAgyOverview.label}`);
+    const explicitAgyOverview = getGatewayFn({ agent: 'agy', codexGateway: 'direct-llmproxy' });
+    assert(explicitAgyOverview.label === '直连 llmproxy',
+      `Explicit agy session overview gateway must show 直连 llmproxy, got ${explicitAgyOverview.label}`);
+  }
+
+  // 3. Async new_session stale view guards under slow `agy models`
+  const makeSlowClaudeScript = (dir) => {
+    const p = path.join(dir, 'slow-claude.js');
+    fs.writeFileSync(p, `#!/usr/bin/env node
+const crypto = require('crypto');
+let sid = crypto.randomUUID();
+const write = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.resume();
+process.stdin.on('end', () => {
+  write({ type: 'system', session_id: sid });
+  setTimeout(() => write({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text: 'STREAM_PART_1' }] } }), 40);
+  setTimeout(() => write({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text: 'STREAM_PART_2' }] } }), 700);
+  setTimeout(() => write({ type: 'result', session_id: sid, total_cost_usd: 0 }), 900);
+});
+`);
+    fs.chmodSync(p, 0o755);
+    return p;
+  };
+
+  // 3a. Switching back to a streaming session during slow new_session must not hijack view or detach stream
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-stale-load-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    const slowClaude = makeSlowClaudeScript(root);
+    const port = await getFreePort();
+    const pass = 'AgyStaleLoad!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: slowClaude,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '450',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+        LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+        LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'claude', mode: 'yolo' }));
+        const claudeInfo = await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.agent === 'claude');
+        const claudeSid = claudeInfo.sessionId;
+
+        ws.send(JSON.stringify({ type: 'message', text: 'slow stream', sessionId: claudeSid, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(messages, ws, (m) => m.type === 'text_delta' && /STREAM_PART_1/.test(m.text || ''));
+
+        const idxBeforeSlowNew = messages.length;
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'agy', mode: 'yolo' }));
+        await sleep(60);
+        ws.send(JSON.stringify({ type: 'load_session', sessionId: claudeSid }));
+        await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.sessionId === claudeSid);
+
+        // Claude stream must stay attached and finish normally
+        await nextMessage(messages, ws, (m) => m.type === 'text_delta' && /STREAM_PART_2/.test(m.text || ''));
+        await nextMessage(messages, ws, (m) => m.type === 'done' && m.sessionId === claudeSid);
+        await sleep(150);
+
+        const afterMsgs = messages.slice(idxBeforeSlowNew);
+        assert(!afterMsgs.some((m) => m.type === 'session_info' && m.agent === 'agy'),
+          'Stale agy new_session must not emit session_info after user switched back to Claude session');
+        const listsWithAgy = afterMsgs.filter((m) => m.type === 'session_list'
+          && Array.isArray(m.sessions) && m.sessions.some((s) => s.agent === 'agy'));
+        assert(listsWithAgy.length > 0, 'Stale agy new_session must still save session and refresh session_list');
+        const savedFiles = fs.readdirSync(sess).filter((f) => f.endsWith('.json'));
+        assert(savedFiles.length === 2, `Expected 2 persisted sessions, got ${savedFiles.length}`);
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 3b. detach_view / auto-new message / close during slow new_session
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-stale-detach-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    const port = await getFreePort();
+    const pass = 'AgyStaleDetach!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '450',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+        LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+        LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+
+        const idxDetach = messages.length;
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'agy', mode: 'yolo' }));
+        await sleep(50);
+        ws.send(JSON.stringify({ type: 'detach_view' }));
+        await nextMessage(messages, ws, (m) => m.type === 'session_list'
+          && Array.isArray(m.sessions) && m.sessions.some((s) => s.agent === 'agy'));
+        await sleep(100);
+        assert(!messages.slice(idxDetach).some((m) => m.type === 'session_info' && m.agent === 'agy'),
+          'detach_view must prevent stale new_session from emitting session_info');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 3c. Rapid consecutive new_session / auto-created message supersedes older slow new_session
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-stale-seq-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    const port = await getFreePort();
+    const pass = 'AgyStaleSeq!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '450',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+        LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+        LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+
+        const idxStart = messages.length;
+        // Slow agy new_session followed immediately by auto-created claude message (no sessionId)
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'agy', mode: 'yolo' }));
+        await sleep(50);
+        ws.send(JSON.stringify({ type: 'message', text: 'claude auto session wins', agent: 'claude', mode: 'yolo' }));
+        const claudeInfo = await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.agent === 'claude');
+        await nextMessage(messages, ws, (m) => m.type === 'done' && m.sessionId === claudeInfo.sessionId);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list'
+          && Array.isArray(m.sessions) && m.sessions.some((s) => s.agent === 'agy'));
+        await sleep(100);
+
+        const slice = messages.slice(idxStart);
+        assert(!slice.some((m) => m.type === 'session_info' && m.agent === 'agy'),
+          'Superseded slow agy new_session must not override subsequent auto-created message session');
+        assert(fs.readdirSync(sess).filter((f) => f.endsWith('.json')).length === 2,
+          'Both superseded agy session and auto-created claude session must be saved');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 3c2. Consecutive new_session calls & genuine uncached slow-query ws close
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-consecutive-close-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    const port = await getFreePort();
+    const pass = 'AgyConsecutiveClose!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '450',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+        LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+        LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+      }, async () => {
+        // First uncached slow agy new_session closes mid-flight before agy models resolves
+        const connClose = await connectWs(port, pass);
+        await nextMessage(connClose.messages, connClose.ws, (m) => m.type === 'session_list');
+        connClose.ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'agy', mode: 'yolo' }));
+        await sleep(60);
+        connClose.ws.close();
+        await sleep(550);
+
+        const observer = await connectWs(port, pass);
+        const listAfterClose = await nextMessage(observer.messages, observer.ws, (m) => m.type === 'session_list');
+        assert(listAfterClose.sessions.some((s) => s.agent === 'agy'),
+          'Uncached slow new_session whose ws closed mid-flight must still persist and keep server healthy');
+        observer.ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 3c3. Consecutive new_session calls on uncached server: #2 must win over #1
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-consecutive-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    const port = await getFreePort();
+    const pass = 'AgyConsecutive!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '450',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+        LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+        LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+
+        const idxConsec = messages.length;
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'agy', mode: 'yolo' }));
+        await sleep(30);
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'claude', mode: 'yolo' }));
+        const secondInfo = await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.agent === 'claude');
+        await nextMessage(messages, ws, (m) => m.type === 'session_list'
+          && Array.isArray(m.sessions) && m.sessions.some((s) => s.agent === 'agy'));
+        await sleep(100);
+        const agyInfos = messages.slice(idxConsec).filter((m) => m.type === 'session_info' && m.agent === 'agy');
+        assert(agyInfos.length === 0 && secondInfo.agent === 'claude',
+          'Second new_session must win the view over earlier consecutive new_session');
+        assert(fs.readdirSync(sess).filter((f) => f.endsWith('.json')).length === 2,
+          'Both consecutive sessions must be persisted on disk');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 3d. Remote new_session switched away during slow agy models still initializes in background without hijacking view
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-stale-remote-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    fs.writeFileSync(path.join(cfg, 'dev.json'), JSON.stringify({
+      ssh: {
+        hosts: [{
+          id: 'mock-host',
+          name: 'Mock Host',
+          host: '127.0.0.1',
+          port: 22,
+          user: 'tester',
+          authType: 'key',
+          identityFile: '~/.ssh/id_test',
+        }],
+      },
+    }));
+    const port = await getFreePort();
+    const pass = 'AgyStaleRemote!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '450',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+        LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+        LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'claude', mode: 'yolo' }));
+        const baseSession = await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.agent === 'claude');
+
+        const idxBeforeRemote = messages.length;
+        ws.send(JSON.stringify({
+          type: 'new_session',
+          agent: 'agy',
+          mode: 'yolo',
+          taskMode: 'remote',
+          sshHostId: 'mock-host',
+          remoteCwd: '/opt/remote-work',
+        }));
+        await sleep(50);
+        ws.send(JSON.stringify({ type: 'load_session', sessionId: baseSession.sessionId }));
+        await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.sessionId === baseSession.sessionId);
+
+        const listMsg = await nextMessage(messages, ws, (m) => m.type === 'session_list'
+          && Array.isArray(m.sessions) && m.sessions.some((s) => s.agent === 'agy'));
+        const remoteAgyMeta = listMsg.sessions.find((s) => s.agent === 'agy');
+        // Wait for background remote init spawn & completion
+        await sleep(900);
+
+        const slice = messages.slice(idxBeforeRemote);
+        assert(!slice.some((m) => m.type === 'session_info' && m.agent === 'agy'),
+          'Stale remote new_session must not hijack current view');
+        assert(!slice.some((m) => m.type === 'text_delta' || m.type === 'tool_start'),
+          'Background remote init of stale session must not stream into currently viewed session');
+
+        const logLines = fs.readFileSync(path.join(logs, 'process.log'), 'utf8').split('\n').filter(Boolean);
+        assert(logLines.some((l) => l.includes('"event":"process_spawn"') && l.includes('"agent":"agy"')),
+          'Stale remote new_session must still trigger remote initialization spawn in background');
+        const savedRemote = JSON.parse(fs.readFileSync(path.join(sess, `${remoteAgyMeta.id}.json`), 'utf8'));
+        assert(Array.isArray(savedRemote.messages) && savedRemote.messages.some((m) => m.role === 'assistant'),
+          'Background remote initialization must persist assistant response on disk');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 3e. Auto-created agy message switched away during slow agy models runs in background without hijacking view
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-auto-msg-stale-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    const port = await getFreePort();
+    const pass = 'AgyAutoMsgStale!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '450',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+        LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+        LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'claude', mode: 'yolo' }));
+        const baseSession = await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.agent === 'claude');
+
+        const idxBeforeAuto = messages.length;
+        ws.send(JSON.stringify({ type: 'message', text: 'auto agy background check', agent: 'agy', mode: 'yolo' }));
+        await sleep(50);
+        ws.send(JSON.stringify({ type: 'load_session', sessionId: baseSession.sessionId }));
+        await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.sessionId === baseSession.sessionId);
+
+        const listMsg = await nextMessage(messages, ws, (m) => m.type === 'session_list'
+          && Array.isArray(m.sessions) && m.sessions.some((s) => s.agent === 'agy'));
+        const autoAgyMeta = listMsg.sessions.find((s) => s.agent === 'agy');
+        await sleep(900);
+
+        const slice = messages.slice(idxBeforeAuto);
+        assert(!slice.some((m) => m.type === 'session_info' && m.agent === 'agy'),
+          'Stale auto-created agy message must not emit session_info after switching away');
+        assert(!slice.some((m) => m.type === 'text_delta' || m.type === 'tool_start'),
+          'Stale auto-created agy message must not stream into currently viewed session');
+        const savedAuto = JSON.parse(fs.readFileSync(path.join(sess, `${autoAgyMeta.id}.json`), 'utf8'));
+        assert(Array.isArray(savedAuto.messages) && savedAuto.messages.some((m) => m.role === 'assistant'),
+          'Stale auto-created agy message must still complete in background');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 3f. Background /loop run during in-flight slow agy new_session must not cancel the new_session viewSeq
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-loop-viewseq-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    const port = await getFreePort();
+    const pass = 'AgyLoopViewSeq!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '1300',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+        LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+        LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'claude', mode: 'yolo' }));
+        const claudeSession = await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.agent === 'claude');
+        ws.send(JSON.stringify({ type: 'message', text: '/loop 1s loop-heartbeat', sessionId: claudeSession.sessionId, agent: 'claude' }));
+        await nextMessage(messages, ws, (m) => m.type === 'system_message' && /已设置 \/loop/.test(m.message || ''));
+
+        await sleep(400);
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'agy', mode: 'yolo' }));
+        // Loop fires ~600ms into the 1300ms agy models delay; new_session must still acquire the view!
+        const agyInfo = await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.agent === 'agy', 4000);
+        assert(agyInfo && agyInfo.agent === 'agy',
+          'Background loop firing during slow new_session must not invalidate new_session viewSeq');
+
+        // Clean up loop before closing
+        ws.send(JSON.stringify({ type: 'message', text: '/loop off', sessionId: claudeSession.sessionId, agent: 'claude' }));
+        await nextMessage(messages, ws, (m) => m.type === 'system_message' && /已停止/.test(m.message || ''));
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  console.log('Antigravity review fix checks passed.');
+}
+
+// 第二轮 review 修复回归：
+//   C1 迟到的目录查询不得覆盖已完成的轮次、model_changed 必须带 sessionId
+//   C2 欢迎页首条消息在等默认模型期间必须能被 abort，且不能拉起 CLI
+//   C3 CLI / 默认配置哨兵（agy 空网关）与非 agy 拒绝
+//   C4 `agy models` 子进程不得继承 CC_WEB_PASSWORD
+//   S1 纯空白 delta 必须原样进入 segments
+//   S2 normalizeSession 必须把 agyCountedRunIds 落成 []
+async function testAntigravityReviewRound2Fixes() {
+  const makeReviewRuntime = () => createAgentRuntime({
+    processEnv: {
+      HOME: os.tmpdir(),
+      CC_WEB_PASSWORD: 'unit-secret-password',
+      CLAUDECODE: '1',
+      CLAUDE_CODE: '1',
+      PATH: '/usr/bin',
+    },
+    CLAUDE_PATH: '',
+    CODEX_PATH: '',
+    AGY_PATH: MOCK_AGY,
+    MODEL_MAP: {},
+    loadModelConfig: () => ({}),
+    applyCustomTemplateToSettings: () => {},
+    loadCodexConfig: () => ({}),
+    prepareCodexCustomRuntime: () => ({ mode: 'local' }),
+    resolveCodexGatewayEnv: () => ({ baseUrl: 'https://unit.test/v1', apiKey: 'sk-unit' }),
+    resolveAnthropicGateway: () => ({ baseUrl: '', authToken: '' }),
+    resolveAgyDefaultGateway: () => ({ baseUrl: '', apiKey: '' }),
+    codexProxyBaseUrl: () => '',
+    gatewayParts,
+    wsSend: () => {},
+    truncateObj: (x) => x,
+    sanitizeToolInput: (_, x) => x,
+    isInjectedClaudeUserEntry: () => false,
+    loadSession: () => null,
+    saveSession: () => {},
+    setRuntimeSessionId: () => {},
+    clearRuntimeSessionId: () => {},
+    getRuntimeSessionId: () => null,
+  });
+
+  // 1. CLI / 默认配置哨兵与 agy 默认值
+  {
+    assert(CLI_DEFAULT_GATEWAY === 'cli-default', 'CLI default gateway sentinel must be cli-default');
+    assert(defaultNewSessionGateway('agy') === '', 'agy new-session default must be the empty CLI-default value');
+    assert(normalizeGatewayForAgent('agy', CLI_DEFAULT_GATEWAY) === '',
+      'agy cli-default must normalize to the empty persisted value');
+    assert(normalizeGatewayForAgent('agy', '') === '', 'agy empty gateway must stay empty');
+    assert(normalizeGatewayForAgent('agy', 'proxy-llmproxy') === 'direct-llmproxy',
+      'agy proxy gateway must normalize to its direct route');
+    assert(normalizeGatewayForAgent('agy', 'direct-apirouter') === 'direct-apirouter',
+      'agy explicit direct gateway must survive normalization');
+  }
+
+  // 2. 子进程环境清理（C4）
+  {
+    const runtime = makeReviewRuntime();
+    const baseEnv = {
+      HOME: os.tmpdir(),
+      CC_WEB_PASSWORD: 'unit-secret-password',
+      CLAUDECODE: '1',
+      CLAUDE_CODE: '1',
+      PATH: '/usr/bin',
+    };
+    const cleanEnv = runtime.sanitizeAgentChildEnv(baseEnv);
+    assert(!Object.prototype.hasOwnProperty.call(cleanEnv, 'CC_WEB_PASSWORD'),
+      'sanitizeAgentChildEnv must delete CC_WEB_PASSWORD');
+    assert(!Object.prototype.hasOwnProperty.call(cleanEnv, 'CLAUDECODE')
+      && !Object.prototype.hasOwnProperty.call(cleanEnv, 'CLAUDE_CODE'),
+      'sanitizeAgentChildEnv must delete Claude Code session markers');
+    assert(cleanEnv.CC_WEB_SESSION === '1', 'sanitizeAgentChildEnv must set CC_WEB_SESSION');
+    assert(cleanEnv.PATH === '/usr/bin', 'sanitizeAgentChildEnv must keep unrelated env');
+    assert(baseEnv.CC_WEB_PASSWORD === 'unit-secret-password',
+      'sanitizeAgentChildEnv must not mutate the caller env');
+
+    const agySpec = runtime.buildAgySpawnSpec({ agent: 'agy', codexGateway: '', model: 'gemini-unit' });
+    assert(!agySpec.error, `buildAgySpawnSpec must not error for CLI-default gateway: ${agySpec.error}`);
+    assert(!Object.prototype.hasOwnProperty.call(agySpec.env, 'CC_WEB_PASSWORD'),
+      'buildAgySpawnSpec must reuse sanitizeAgentChildEnv');
+    assert(agySpec.env.CC_WEB_SESSION === '1', 'buildAgySpawnSpec must mark CC_WEB_SESSION');
+
+    const codexSpec = runtime.buildCodexSpawnSpec({ agent: 'codex', codexGateway: 'direct-apirouter', model: 'gpt-unit' });
+    assert(!codexSpec.error, `buildCodexSpawnSpec must not error in unit env: ${codexSpec.error}`);
+    assert(!Object.prototype.hasOwnProperty.call(codexSpec.env, 'CC_WEB_PASSWORD'),
+      'buildCodexSpawnSpec must reuse sanitizeAgentChildEnv');
+  }
+
+  // 3. S1：纯空白 delta 必须原样落进 fullText 与 segments
+  {
+    const runtime = makeReviewRuntime();
+    const entry = { agent: 'agy', ws: null, fullText: '', toolCalls: [], segments: [], lastError: null, recoveryReplay: true };
+    for (const delta of ['One', ' ', 'two', '\n\n', 'Three']) {
+      runtime.processAgyEvent(entry, {
+        event: 'step_update',
+        step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: delta },
+      }, 'session');
+    }
+    assert(entry.fullText === 'One two\n\nThree', `agy fullText must keep whitespace deltas, got ${JSON.stringify(entry.fullText)}`);
+    const textSegments = entry.segments.filter((segment) => segment.type === 'text');
+    assert(entry.segments.length === 1 && textSegments.length === 1,
+      `whitespace deltas must stay in one text segment, got ${JSON.stringify(entry.segments)}`);
+    assert(textSegments[0].content === 'One two\n\nThree',
+      `agy segments must preserve whitespace, got ${JSON.stringify(textSegments[0].content)}`);
+  }
+
+  // 4. 前端：C1 model_changed 按 sessionId 归属 / C3 agy 才有 CLI 默认选项
+  {
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+
+    const caseStart = appSource.indexOf("case 'model_changed': {");
+    const caseEnd = appSource.indexOf("case 'effort_changed':", caseStart);
+    assert(caseStart >= 0 && caseEnd > caseStart, 'Could not locate case model_changed in public/app.js');
+    const caseBody = appSource
+      .slice(caseStart, caseEnd)
+      .replace("case 'model_changed': {", '')
+      .replace(/break;\s*\}\s*$/, '');
+    const applyModelChanged = new Function(
+      'state',
+      'msg',
+      'updateCachedSession',
+      'syncSessionOverviewMetadata',
+      'updateModelBadge',
+      `let { currentSessionId, currentModel, currentEffort } = state;
+       ${caseBody}
+       return { currentSessionId, currentModel, currentEffort };`,
+    );
+
+    const cacheWrites = [];
+    let badgeUpdates = 0;
+    const updateCachedSession = (sessionId, mutator) => {
+      const snapshot = { model: '', effort: '' };
+      mutator(snapshot);
+      cacheWrites.push({ sessionId, ...snapshot });
+    };
+    const overviewWrites = [];
+    const syncSessionOverviewMetadata = (sessionId, metadata) => overviewWrites.push({ sessionId, ...metadata });
+
+    const stateA = { currentSessionId: 'session-a', currentModel: 'old-model', currentEffort: '' };
+    const afterOther = applyModelChanged(stateA, { model: 'new-model', effort: 'high', sessionId: 'session-b' },
+      updateCachedSession, syncSessionOverviewMetadata, () => { badgeUpdates += 1; });
+    assert(cacheWrites.length === 1 && cacheWrites[0].sessionId === 'session-b'
+      && cacheWrites[0].model === 'new-model' && cacheWrites[0].effort === 'high',
+      'Delayed model_changed must update its own session cache');
+    assert(overviewWrites.length === 1 && overviewWrites[0].sessionId === 'session-b',
+      'Delayed model_changed must update its own overview metadata');
+    assert(afterOther.currentModel === 'old-model' && badgeUpdates === 0,
+      'model_changed addressed to another session must not touch the visible model badge');
+
+    const afterCurrent = applyModelChanged(stateA, { model: 'new-model', effort: 'high', sessionId: 'session-a' },
+      updateCachedSession, syncSessionOverviewMetadata, () => { badgeUpdates += 1; });
+    assert(afterCurrent.currentModel === 'new-model' && afterCurrent.currentEffort === 'high' && badgeUpdates === 1,
+      'model_changed for the current session must update the badge');
+
+    // 空 sessionId 表示 /model 是在欢迎页执行的：即便当前已经打开别的会话，
+    // 这条回执也不该改它的徽标（第四轮 review P2）。
+    const afterWelcome = applyModelChanged(stateA, { model: 'welcome-model', sessionId: '' },
+      updateCachedSession, syncSessionOverviewMetadata, () => { badgeUpdates += 1; });
+    assert(afterWelcome.currentModel === 'old-model' && badgeUpdates === 1 && cacheWrites.length === 2,
+      'model_changed without sessionId must not touch an open session badge');
+
+    const optionsStart = appSource.indexOf('  function gatewayOptionsHtml(selected, agent = currentAgent) {');
+    const optionsEnd = appSource.indexOf('  let currentSessionRunning = false;', optionsStart);
+    assert(optionsStart >= 0 && optionsEnd > optionsStart, 'Could not locate gatewayOptionsHtml in public/app.js');
+    const normStart = appSource.indexOf('  function normalizeGatewayForAgent(agent, value) {');
+    const normEnd = appSource.indexOf('  function gatewayOptionsHtml(', normStart);
+    assert(normStart >= 0 && normEnd > normStart, 'Could not locate normalizeGatewayForAgent in public/app.js');
+    const uiNormalizeAgent = (a) => (a === 'codex' || a === 'agy' ? a : 'claude');
+    const uiNormalizeGateway = (value) => {
+      const raw = String(value || '').trim();
+      return ['proxy-apirouter', 'proxy-llmproxy', 'direct-apirouter', 'direct-llmproxy'].includes(raw)
+        ? raw
+        : 'direct-apirouter';
+    };
+    const uiNormalizeGatewayForAgent = new Function(
+      'normalizeAgent',
+      'normalizeGateway',
+      'CLI_DEFAULT_GATEWAY',
+      `${appSource.slice(normStart, normEnd)}\nreturn normalizeGatewayForAgent;`,
+    )(uiNormalizeAgent, uiNormalizeGateway, CLI_DEFAULT_GATEWAY);
+    const gatewayOptionsHtml = new Function(
+      'normalizeAgent',
+      'normalizeGatewayForAgent',
+      'GATEWAY_OPTIONS',
+      'CLI_DEFAULT_GATEWAY',
+      `${appSource.slice(optionsStart, optionsEnd)}\nreturn gatewayOptionsHtml;`,
+    )(
+      uiNormalizeAgent,
+      uiNormalizeGatewayForAgent,
+      [
+        ['proxy-apirouter', '代理走 apirouter'],
+        ['proxy-llmproxy', '代理走 llmproxy'],
+        ['direct-apirouter', '直连 apirouter'],
+        ['direct-llmproxy', '直连 llmproxy'],
+      ],
+      CLI_DEFAULT_GATEWAY,
+    );
+    const agyOptions = gatewayOptionsHtml('', 'agy');
+    assert(agyOptions.includes(`value="${CLI_DEFAULT_GATEWAY}" selected`) && agyOptions.includes('CLI / 默认配置'),
+      `agy gateway options must offer CLI / 默认配置 by default, got ${agyOptions}`);
+    assert(!agyOptions.includes('proxy-'), 'agy gateway options must not offer proxy routes');
+    const codexOptions = gatewayOptionsHtml('', 'codex');
+    assert(!codexOptions.includes(CLI_DEFAULT_GATEWAY),
+      'Non-agy gateway options must not offer the CLI default sentinel');
+  }
+
+  // 5. C1 + C3 + C4 + S2：慢目录查询下的 /model、CLI 默认切换与目录查询环境
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-review2-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    const probePath = path.join(root, 'agy-models-env-probe.txt');
+    const presetId = 'agy-review2-preset';
+    fs.writeFileSync(path.join(sess, `${presetId}.json`), JSON.stringify({
+      id: presetId,
+      title: 'Agy review round 2',
+      titleSource: 'prompt',
+      created: '2026-11-30T00:00:00.000Z',
+      updated: '2026-11-30T00:00:00.000Z',
+      agent: 'agy',
+      model: 'gemini-4-hydrogen-medium',
+      codexGateway: '',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: work,
+    }, null, 2));
+
+    const port = await getFreePort();
+    const pass = 'AgyReviewRound2!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        // 目录查询故意放慢：修复前 /model 会 await 它，回来时整份写回旧 session
+        MOCK_AGY_MODELS_DELAY_MS: '1200',
+        MOCK_AGY_MODELS_ENV_PROBE: probePath,
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        ws.send(JSON.stringify({ type: 'load_session', sessionId: presetId }));
+        await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.sessionId === presetId);
+
+        // S2：预置文件没有 agyCountedRunIds，任意一次保存都必须补成 []
+        ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId: presetId, gateway: 'direct-llmproxy' }));
+        const firstGateway = await nextMessage(messages, ws, (m) => m.type === 'session_gateway' && m.sessionId === presetId);
+        assert(firstGateway.codexGateway === 'direct-llmproxy',
+          `agy must accept an explicit gateway, got ${JSON.stringify(firstGateway.codexGateway)}`);
+        // C3：切回 CLI / 默认配置必须落成空字符串
+        ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId: presetId, gateway: CLI_DEFAULT_GATEWAY }));
+        const secondGateway = await nextMessage(messages, ws, (m) => m.type === 'session_gateway' && m.sessionId === presetId);
+        assert(secondGateway.codexGateway === '',
+          `agy must be able to switch back to CLI / 默认配置, got ${JSON.stringify(secondGateway.codexGateway)}`);
+        const afterGatewaySave = JSON.parse(fs.readFileSync(path.join(sess, `${presetId}.json`), 'utf8'));
+        assert(Array.isArray(afterGatewaySave.agyCountedRunIds) && afterGatewaySave.agyCountedRunIds.length === 0,
+          'normalizeSession must persist agyCountedRunIds as [] when the field is missing');
+
+        // C1：/model 立即生效，紧接着的一轮不能被迟到的目录查询覆盖
+        ws.send(JSON.stringify({ type: 'message', text: '/model gemini-4-carbon-high high', sessionId: presetId, mode: 'yolo', agent: 'agy' }));
+        const changed = await nextMessage(messages, ws, (m) => m.type === 'model_changed' && m.model === 'gemini-4-carbon-high');
+        assert(changed.sessionId === presetId,
+          `model_changed must carry its own sessionId, got ${JSON.stringify(changed.sessionId)}`);
+        assert(changed.effort === 'high', `model_changed effort mismatch: ${JSON.stringify(changed.effort)}`);
+
+        ws.send(JSON.stringify({ type: 'message', text: 'turn after model switch', sessionId: presetId, mode: 'yolo', agent: 'agy' }));
+        await nextMessage(messages, ws, (m) => m.type === 'text_delta' && /turn after model switch/.test(m.text || ''), 20000);
+        await nextMessage(messages, ws, (m) => m.type === 'done' && m.sessionId === presetId, 20000);
+        // 熬过目录查询延迟，确认没有迟到的整份写回
+        await sleep(1600);
+        const savedSession = JSON.parse(fs.readFileSync(path.join(sess, `${presetId}.json`), 'utf8'));
+        assert(savedSession.model === 'gemini-4-carbon-high' && savedSession.effort === 'high',
+          `model/effort must survive a late catalog query (model=${savedSession.model}, effort=${savedSession.effort})`);
+        assert(savedSession.messages.some((m) => m.role === 'assistant' && /turn after model switch/.test(m.content || '')),
+          'A late /model write must not overwrite the finished turn');
+        assert(savedSession.messages.some((m) => m.role === 'assistant' && /model=gemini-4-carbon-high/.test(m.content || '')),
+          'agy spawn must use the newly switched model');
+
+        // C4：`agy models` 子进程必须复用同一套环境清理
+        ws.send(JSON.stringify({ type: 'list_models' }));
+        await nextMessage(messages, ws, (m) => m.type === 'model_options', 20000);
+        await waitForFile(probePath, 5000);
+        assert(fs.readFileSync(probePath, 'utf8') === 'absent',
+          'agy models execFile must not inherit CC_WEB_PASSWORD');
+
+        // C3：非 agy 会话不能切到 CLI / 默认配置
+        ws.send(JSON.stringify({ type: 'new_session', cwd: work, agent: 'claude', mode: 'yolo' }));
+        const claudeInfo = await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.agent === 'claude');
+        ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId: claudeInfo.sessionId, gateway: CLI_DEFAULT_GATEWAY }));
+        await nextMessage(messages, ws, (m) => m.type === 'error' && /只有 Antigravity/.test(m.message || ''), 10000);
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 6. C2：欢迎页首条消息在等默认模型期间 abort 必须生效且不拉起 CLI
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-pending-abort-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const work = path.join(root, 'work');
+    for (const d of [cfg, sess, logs, home, work]) mkdirp(d);
+    const logPath = path.join(logs, 'process.log');
+    const readSpawnCount = () => (fs.existsSync(logPath)
+      ? fs.readFileSync(logPath, 'utf8').split('\n').filter((line) => line.includes('"event":"process_spawn"')).length
+      : 0);
+
+    const port = await getFreePort();
+    const pass = 'AgyPendingAbort!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '1200',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        const spawnCountBefore = readSpawnCount();
+        const idxStart = messages.length;
+
+        ws.send(JSON.stringify({ type: 'message', text: 'welcome message aborted before spawn', agent: 'agy', mode: 'yolo' }));
+        await sleep(250);
+        ws.send(JSON.stringify({ type: 'abort' }));
+        const doneMsg = await nextMessage(messages, ws, (m) => m.type === 'done', 10000);
+        assert(doneMsg.sessionId === '' && doneMsg.willContinue === false,
+          `Aborted pending run must finish with an empty done, got ${JSON.stringify(doneMsg)}`);
+        const slice = messages.slice(idxStart);
+        assert(!slice.some((m) => m.type === 'session_info'),
+          'Aborted first message must not create a session');
+        assert(!slice.some((m) => m.type === 'text_delta' || m.type === 'tool_start' || m.type === 'tool_end'),
+          'Aborted pending run must not stream any output');
+        await sleep(300);
+        assert(readSpawnCount() === spawnCountBefore,
+          'Aborted pending run must never spawn the CLI');
+        assert(fs.readdirSync(sess).filter((f) => f.endsWith('.json')).length === 0,
+          'Aborted first message must not persist a session');
+
+        // 服务仍然健康：随后的首条消息正常完成
+        ws.send(JSON.stringify({ type: 'message', text: 'after abort works', agent: 'agy', mode: 'yolo' }));
+        const afterDone = await nextMessage(messages, ws, (m) => m.type === 'done' && m.sessionId, 20000);
+        assert(afterDone.sessionId, 'Server must stay healthy after a cancelled pending run');
+        const createdSession = JSON.parse(fs.readFileSync(path.join(sess, `${afterDone.sessionId}.json`), 'utf8'));
+        assert(createdSession.messages.some((m) => m.role === 'assistant' && /after abort works/.test(m.content || '')),
+          'Message after a cancelled pending run must complete normally');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  console.log('Antigravity review round 2 checks passed.');
+}
+
+// 第三轮 review 修复回归：
+//   P1-1 abort 后同一 ws 又发新请求，旧请求已记下的取消不能被新 token 遮掉
+//   P1-2 取消回包只回给仍停留在发起请求视图的 ws；前端 done 按会话归属
+//   P2-1 Claude /model 等目录期间网关被切换，必须按新网关重新校验
+//   P2-2 Claude /model 等目录期间目标会话被删除，不能回成功
+async function testPendingRunAndModelSwitchChecks() {
+  const normalizeAgentForTest = (agent) => (agent === 'codex' || agent === 'agy' ? agent : 'claude');
+  // 从 app.js 抽出真实的 case 'done' 处理器，供单元用例与服务端 e2e 回包共用。
+  const loadDoneHandler = () => {
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+    const doneStart = appSource.indexOf("case 'done':");
+    const doneEnd = appSource.indexOf("case 'system_message': {", doneStart);
+    const clearStart = appSource.indexOf('function clearPendingCreationRequestsForAgent');
+    const clearEnd = appSource.indexOf('function takePendingGoalForSession', clearStart);
+    assert(doneStart >= 0 && doneEnd > doneStart && clearStart >= 0 && clearEnd > clearStart,
+      'Could not locate case done in public/app.js');
+    return new Function(
+      'state',
+      'msg',
+      'normalizeAgent',
+      'finishGenerating',
+      'tryDispatchQueuedMessage',
+      'updateGoalBar',
+      'pauseMessageQueueForSession',
+      'invalidateSessionCache',
+      'openSession',
+      `let currentSessionId = state.currentSessionId;\nlet currentAgent = state.currentAgent;
+let activeTurnRequestId = state.activeTurnRequestId || '';
+let activeTurnContext = state.activeTurnContext || null;
+let pendingGoalForNewSession = state.pendingGoalForNewSession || null;
+let pendingGoalRequestId = state.pendingGoalRequestId || null;
+const pendingCreationRequests = state.pendingCreationRequests || new Map();
+const welcomeQueueRequestByAgent = state.welcomeQueueRequestByAgent || new Map();
+${appSource.slice(clearStart, clearEnd)}
+switch (msg.type) {\n${appSource.slice(doneStart, doneEnd)}\n}
+return { pendingGoalForNewSession, pendingGoalRequestId, pendingCreationRequests, welcomeQueueRequestByAgent };`,
+    );
+  };
+
+  // 1. P1-1：abort 后立刻发新请求（Map 里的 token 被替换），旧请求仍须取消
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-pending-replace-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const logPath = path.join(logs, 'process.log');
+    const readSpawnCount = () => (fs.existsSync(logPath)
+      ? fs.readFileSync(logPath, 'utf8').split('\n').filter((line) => line.includes('"event":"process_spawn"')).length
+      : 0);
+
+    const port = await getFreePort();
+    const pass = 'PendingReplace!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '1200',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        const spawnsBefore = readSpawnCount();
+
+        ws.send(JSON.stringify({ type: 'message', text: 'old request must stay cancelled', agent: 'agy', mode: 'yolo' }));
+        await sleep(250);
+        ws.send(JSON.stringify({ type: 'abort' }));
+        // 不等旧请求收尾就发新请求：pendingRuns 里的 token 被替换
+        ws.send(JSON.stringify({ type: 'message', text: 'new request must win', agent: 'agy', mode: 'yolo' }));
+
+        const doneMsg = await nextMessage(messages, ws, (m) => m.type === 'done' && m.sessionId, 20000);
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${doneMsg.sessionId}.json`), 'utf8'));
+        assert(saved.messages.some((m) => m.role === 'assistant' && /new request must win/.test(m.content || '')),
+          'The request sent after abort must complete normally');
+        assert(!JSON.stringify(messages).includes('old request must stay cancelled')
+          && !JSON.stringify(saved.messages).includes('old request must stay cancelled'),
+          'A request cancelled before its replacement must never reach the CLI');
+        assert(readSpawnCount() - spawnsBefore === 1,
+          `Only the surviving request may spawn the CLI, got ${readSpawnCount() - spawnsBefore} spawns`);
+        assert(fs.readdirSync(sess).filter((f) => f.endsWith('.json')).length === 1,
+          'A request cancelled before its replacement must not create its own session');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 2. P1-2：abort 后切走视图，取消回包不能发到新页面
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-pending-viewswitch-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const logPath = path.join(logs, 'process.log');
+    const readSpawnCount = () => (fs.existsSync(logPath)
+      ? fs.readFileSync(logPath, 'utf8').split('\n').filter((line) => line.includes('"event":"process_spawn"')).length
+      : 0);
+
+    const port = await getFreePort();
+    const pass = 'PendingViewSwitch!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '1200',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        const spawnsBefore = readSpawnCount();
+
+        ws.send(JSON.stringify({ type: 'message', text: 'pending request on welcome view', agent: 'agy', mode: 'yolo' }));
+        await sleep(250);
+        ws.send(JSON.stringify({ type: 'abort' }));
+        // 立刻切到新会话：视图序号前进，旧请求已不可能再回包
+        ws.send(JSON.stringify({ type: 'new_session', cwd: home, agent: 'agy', mode: 'yolo' }));
+        const info = await nextMessage(messages, ws, (m) => m.type === 'session_info');
+        await sleep(1400);
+        assert(!messages.some((m) => m.type === 'done'),
+          'A cancelled pending run must not send a stale done after the view switched');
+        assert(readSpawnCount() === spawnsBefore,
+          'A cancelled pending run must not spawn after the view switched');
+
+        // 新视图仍然可用
+        ws.send(JSON.stringify({ type: 'message', text: 'new view still works', sessionId: info.sessionId, agent: 'agy', mode: 'yolo' }));
+        await nextMessage(messages, ws, (m) => m.type === 'done' && m.sessionId === info.sessionId, 20000);
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 3. 前端：done 按会话归属收尾（真实欢迎页的 currentSessionId 是 null）
+  {
+    const runDone = loadDoneHandler();
+    const calls = [];
+    const finishGenerating = (sessionId) => calls.push(['finish', sessionId]);
+    const tryDispatchQueuedMessage = (sessionId) => calls.push(['dispatch', sessionId]);
+    const run = (state, msg) => {
+      calls.length = 0;
+      runDone(state, msg, normalizeAgentForTest, finishGenerating, tryDispatchQueuedMessage,
+        () => {}, () => {}, () => {}, () => {});
+      return calls.slice();
+    };
+
+    let result = run({ currentSessionId: 'session-b', currentAgent: 'claude' }, { type: 'done', sessionId: 'session-a' });
+    assert(result.length === 0, 'done for another session must not finish the current view');
+
+    result = run({ currentSessionId: 'session-b', currentAgent: 'claude' }, { type: 'done', sessionId: 'session-b' });
+    assert(result.length === 2 && result[0][0] === 'finish' && result[0][1] === 'session-b' && result[1][0] === 'dispatch',
+      'done for the current session must finish and dispatch for that session');
+
+    // 真实欢迎页：currentSessionId 在 resetChatView 里被置成 null，而不是 ''
+    result = run({ currentSessionId: null, currentAgent: 'agy' }, { type: 'done', sessionId: '', agent: 'agy' });
+    assert(result.length === 2 && result[0][0] === 'finish' && result[0][1] === '' && result[1][0] === 'dispatch',
+      'done for the real welcome view must restore the send button');
+
+    // 切到另一 Agent 的欢迎页时前端不发 detach_view，旧 Agent 的取消回包会照样到达
+    result = run({ currentSessionId: null, currentAgent: 'claude' }, { type: 'done', sessionId: '', agent: 'agy' });
+    assert(result.length === 0, 'done from another agent welcome page must not finish the current welcome view');
+
+    // 旧服务端不带 agent 时，空 sessionId 仍按欢迎页收尾
+    result = run({ currentSessionId: null, currentAgent: 'claude' }, { type: 'done', sessionId: '' });
+    assert(result.length === 2, 'done without agent must still finish the welcome view');
+
+    result = run({ currentSessionId: 'session-b', currentAgent: 'claude' }, { type: 'done', sessionId: '', agent: 'claude' });
+    assert(result.length === 0, 'done without a session must not finish a real session view');
+
+    // P2/S5：欢迎页请求在会话落成前被取消，已取消的 Goal 不能留给下一次新会话
+    const goalBarUpdates = [];
+    const runWithGoal = (state, msg) => {
+      calls.length = 0;
+      goalBarUpdates.length = 0;
+      return runDone(
+        state,
+        msg,
+        normalizeAgentForTest,
+        (sessionId) => calls.push(['finish', sessionId]),
+        (sessionId) => calls.push(['dispatch', sessionId]),
+        () => goalBarUpdates.push('update'),
+        () => {}, () => {}, () => {},
+      );
+    };
+
+    // 带 requestId：只清这次请求，并清掉绑定在它上面的 Goal
+    let pendingCreationRequests = new Map([
+      ['new-1', { agent: 'agy', queueOwned: true }],
+      ['new-2', { agent: 'agy', queueOwned: false }],
+    ]);
+    let goalOutcome = runWithGoal(
+      {
+        currentSessionId: null,
+        currentAgent: 'agy',
+        pendingGoalForNewSession: { active: true },
+        pendingGoalRequestId: 'new-1',
+        pendingCreationRequests,
+      },
+      { type: 'done', sessionId: '', agent: 'agy', requestId: 'new-1' },
+    );
+    assert(goalOutcome.pendingGoalForNewSession === null && goalOutcome.pendingGoalRequestId === null,
+      'Cancelling the owning welcome-page request must drop its goal state');
+    assert(!goalOutcome.pendingCreationRequests.has('new-1'),
+      'The cancelled request must be removed from the pending creations');
+    assert(goalOutcome.pendingCreationRequests.has('new-2'),
+      'Another pending creation request must survive a cancelled request');
+    assert(goalBarUpdates.length === 1, 'Clearing the cancelled goal must refresh the goal bar');
+
+    // requestId 不匹配：只消费该请求，Goal 留给自己的请求
+    pendingCreationRequests = new Map([
+      ['new-1', { agent: 'agy', queueOwned: true }],
+      ['new-2', { agent: 'agy', queueOwned: false }],
+    ]);
+    goalOutcome = runWithGoal(
+      {
+        currentSessionId: null,
+        currentAgent: 'agy',
+        pendingGoalForNewSession: { active: true },
+        pendingGoalRequestId: 'new-1',
+        pendingCreationRequests,
+      },
+      { type: 'done', sessionId: '', agent: 'agy', requestId: 'new-2' },
+    );
+    assert(goalOutcome.pendingGoalForNewSession !== null && goalOutcome.pendingGoalRequestId === 'new-1',
+      'A done for another creation request must not clear the goal');
+    assert(!goalOutcome.pendingCreationRequests.has('new-2') && goalOutcome.pendingCreationRequests.has('new-1'),
+      'A done for another creation request must only consume that request');
+    assert(goalBarUpdates.length === 0, 'Keeping the goal must not refresh the goal bar');
+
+    // 旧版回执没有 requestId：按 Agent 兜底，只清该 Agent 的待建请求
+    pendingCreationRequests = new Map([
+      ['new-1', { agent: 'agy', queueOwned: true }],
+      ['new-c', { agent: 'claude', queueOwned: true }],
+    ]);
+    goalOutcome = runWithGoal(
+      {
+        currentSessionId: null,
+        currentAgent: 'agy',
+        pendingGoalForNewSession: { active: true },
+        pendingGoalRequestId: 'new-1',
+        pendingCreationRequests,
+      },
+      { type: 'done', sessionId: '', agent: 'agy' },
+    );
+    assert(goalOutcome.pendingGoalForNewSession === null,
+      'A legacy cancelled done must still drop the welcome-page goal');
+    assert(!goalOutcome.pendingCreationRequests.has('new-1') && goalOutcome.pendingCreationRequests.has('new-c'),
+      'The legacy fallback must only clear the pending creations of that agent');
+    assert(goalBarUpdates.length === 1, 'The legacy fallback must refresh the goal bar');
+
+    goalOutcome = runWithGoal(
+      { currentSessionId: 'session-b', currentAgent: 'claude', pendingGoalForNewSession: { active: true } },
+      { type: 'done', sessionId: 'session-b', agent: 'claude' },
+    );
+    assert(goalOutcome.pendingGoalForNewSession !== null,
+      'A done for a real session must not clear a welcome-page goal state');
+
+    goalOutcome = runWithGoal(
+      { currentSessionId: null, currentAgent: 'claude', pendingGoalForNewSession: { active: true } },
+      { type: 'done', sessionId: '', agent: 'agy' },
+    );
+    assert(goalOutcome.pendingGoalForNewSession !== null,
+      'A stale done from another agent welcome page must not clear the current goal state');
+  }
+
+  // 4. P1：AGY 欢迎页点停止，服务端回 done('' + agent)，前端按欢迎页收尾
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-agy-welcome-abort-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const logPath = path.join(logs, 'process.log');
+    const readSpawnCount = () => (fs.existsSync(logPath)
+      ? fs.readFileSync(logPath, 'utf8').split('\n').filter((line) => line.includes('"event":"process_spawn"')).length
+      : 0);
+
+    const port = await getFreePort();
+    const pass = 'AgyWelcomeAbort!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '1200',
+        CC_WEB_AGY_ADMIN_SETTINGS_PATH: path.join(root, 'missing_admin_settings.json'),
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        const spawnsBefore = readSpawnCount();
+
+        ws.send(JSON.stringify({ type: 'message', text: 'stop on agy welcome', agent: 'agy', mode: 'yolo' }));
+        await sleep(250);
+        ws.send(JSON.stringify({ type: 'abort' }));
+
+        const done = await nextMessage(messages, ws, (m) => m.type === 'done', 15000);
+        assert(done.sessionId === '',
+          `A cancelled welcome-page run must report an empty sessionId (got ${JSON.stringify(done.sessionId)})`);
+        assert(done.agent === 'agy', 'The cancelled welcome-page done must name the agent');
+        assert(done.willContinue === false, 'The cancelled welcome-page done must not continue');
+        assert(!messages.some((m) => m.type === 'error'), 'Stopping before launch must not surface an error');
+        assert(readSpawnCount() === spawnsBefore, 'A cancelled welcome-page run must not spawn the CLI');
+        assert(fs.readdirSync(sess).filter((f) => f.endsWith('.json')).length === 0,
+          'A request cancelled before session creation must not create a session file');
+
+        // 用刚收到的真实回包跑一遍前端处理器：欢迎页的生成态必须收尾
+        const runDone = loadDoneHandler();
+        const calls = [];
+        runDone(
+          { currentSessionId: null, currentAgent: 'agy' },
+          done,
+          normalizeAgentForTest,
+          (sessionId) => calls.push(['finish', sessionId]),
+          (sessionId) => calls.push(['dispatch', sessionId]),
+          undefined,
+          () => {},
+          () => {},
+          () => {},
+        );
+        assert(calls.length === 2 && calls[0][0] === 'finish' && calls[0][1] === '',
+          'The real done receipt must restore the send button on the welcome page');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 5. P2：/model 在旧网关被拒，但等待期间切到的新网关支持该模型，应按新网关成功
+  {
+    const startModelServer = (models, delayMs) => new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        if (!req.url.startsWith('/v1/models')) {
+          res.statusCode = 404;
+          res.end('{}');
+          return;
+        }
+        setTimeout(() => {
+          if (res.destroyed || res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: models.map((id) => ({ id })) }));
+        }, delayMs);
+      });
+      server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+    });
+
+    const apirouterServer = await startModelServer(['claude-shared-model'], 1200);
+    const llmproxyServer = await startModelServer(['claude-shared-model', 'claude-only-llmproxy'], 300);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-model-gateway-accept-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const presetId = 'claude-gateway-accept';
+    fs.writeFileSync(path.join(sess, `${presetId}.json`), JSON.stringify({
+      id: presetId,
+      title: 'Gateway switch makes the model valid',
+      titleSource: 'prompt',
+      created: '2026-11-30T00:00:00.000Z',
+      updated: '2026-11-30T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-shared-model',
+      codexGateway: 'direct-apirouter',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+    }, null, 2));
+
+    const port = await getFreePort();
+    const pass = 'ModelGatewayAccept!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${apirouterServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${llmproxyServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        ws.send(JSON.stringify({ type: 'load_session', sessionId: presetId }));
+        await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.sessionId === presetId);
+
+        ws.send(JSON.stringify({ type: 'message', text: '/model claude-only-llmproxy', sessionId: presetId, agent: 'claude', mode: 'yolo' }));
+        // 目录查询还在等 apirouter（该模型不在其中）：切到 llmproxy（该模型可用）
+        await sleep(150);
+        ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId: presetId, gateway: 'direct-llmproxy' }));
+        const gatewayReceipt = await nextMessage(messages, ws, (m) => m.type === 'session_gateway' && m.sessionId === presetId);
+        assert(gatewayReceipt.codexGateway === 'direct-llmproxy', 'Gateway switch must land before the model check returns');
+        assert(!messages.some((m) => m.type === 'model_changed'),
+          'The old gateway must not report a model switch before the recheck');
+
+        const changed = await nextMessage(messages, ws,
+          (m) => m.type === 'model_changed' && m.sessionId === presetId, 15000);
+        assert(changed.model === 'claude-only-llmproxy', 'The model must switch once the current gateway supports it');
+        assert(changed.agent === 'claude', 'model_changed must name the agent');
+        assert(!messages.some((m) => m.type === 'system_message' && /不在当前路由/.test(m.message || '')),
+          'A rejection from the old gateway must not be reported after the gateway changed');
+        const savedSession = JSON.parse(fs.readFileSync(path.join(sess, `${presetId}.json`), 'utf8'));
+        assert(savedSession.model === 'claude-only-llmproxy' && savedSession.codexGateway === 'direct-llmproxy',
+          `Session must keep the new model and gateway (model=${savedSession.model}, gateway=${savedSession.codexGateway})`);
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      apirouterServer.server.close();
+      llmproxyServer.server.close();
+    }
+  }
+
+  // 6. P2：用户点停止时，迟到的模型校验失败不能把页面切成“任务出错”
+  {
+    const started = http.createServer((req, res) => {
+      if (!req.url.startsWith('/v1/models')) {
+        res.statusCode = 404;
+        res.end('{}');
+        return;
+      }
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'claude-shared-model' }] }));
+      }, 1200);
+    });
+    await new Promise((resolve) => started.listen(0, '127.0.0.1', resolve));
+    const modelPort = started.address().port;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-stop-during-model-check-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const logPath = path.join(logs, 'process.log');
+    const readSpawnCount = () => (fs.existsSync(logPath)
+      ? fs.readFileSync(logPath, 'utf8').split('\n').filter((line) => line.includes('"event":"process_spawn"')).length
+      : 0);
+
+    const presetId = 'claude-stop-during-check';
+    fs.writeFileSync(path.join(sess, `${presetId}.json`), JSON.stringify({
+      id: presetId,
+      title: 'Stop during model validation',
+      titleSource: 'prompt',
+      created: '2026-11-30T00:00:00.000Z',
+      updated: '2026-11-30T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-missing-model',
+      codexGateway: 'direct-apirouter',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+    }, null, 2));
+
+    const port = await getFreePort();
+    const pass = 'StopDuringModel!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelPort}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelPort}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        ws.send(JSON.stringify({ type: 'load_session', sessionId: presetId }));
+        await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.sessionId === presetId);
+        const spawnsBefore = readSpawnCount();
+
+        ws.send(JSON.stringify({ type: 'message', text: 'must be stopped during the model check', sessionId: presetId, agent: 'claude', mode: 'yolo' }));
+        await sleep(200);
+        ws.send(JSON.stringify({ type: 'abort' }));
+
+        const done = await nextMessage(messages, ws, (m) => m.type === 'done', 15000);
+        assert(done.sessionId === presetId, 'The cancelled run must finish with its session id');
+        assert(!messages.some((m) => m.type === 'error'),
+          'A user abort must take precedence over a late model validation failure');
+        assert(readSpawnCount() === spawnsBefore, 'A cancelled run must not spawn the CLI');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      started.close();
+    }
+  }
+
+  // 7. 前端：欢迎页发出的 /model、/effort 回执不能改到已打开的其他会话徽标
+  {
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+    const modelStart = appSource.indexOf("case 'model_changed': {");
+    const modelEnd = appSource.indexOf("case 'model_options': {", modelStart);
+    assert(modelStart >= 0 && modelEnd > modelStart, 'Could not locate case model_changed in public/app.js');
+    const runModelChange = new Function(
+      'state',
+      'msg',
+      'normalizeAgent',
+      'updateCachedSession',
+      'syncSessionOverviewMetadata',
+      'updateModelBadge',
+      `let currentSessionId = state.currentSessionId;
+let currentAgent = state.currentAgent;
+let currentModel = state.currentModel || '';
+let currentEffort = state.currentEffort || '';
+switch (msg.type) {
+${appSource.slice(modelStart, modelEnd)}
+}
+return { currentModel, currentEffort };`,
+    );
+    const cachedUpdates = [];
+    const updateCachedSession = (sessionId) => cachedUpdates.push(sessionId);
+    const syncSessionOverviewMetadata = () => {};
+    const updateModelBadge = () => {};
+    const run = (state, msg) => {
+      cachedUpdates.length = 0;
+      return runModelChange(state, msg, normalizeAgentForTest, updateCachedSession, syncSessionOverviewMetadata, updateModelBadge);
+    };
+
+    // /model 在 Claude 欢迎页执行，目录查询期间打开了会话 A
+    let result = run(
+      { currentSessionId: 'session-a', currentAgent: 'claude', currentModel: 'opus', currentEffort: 'low' },
+      { type: 'model_changed', model: 'claude-x', effort: 'high', sessionId: '', agent: 'claude' },
+    );
+    assert(result.currentModel === 'opus' && result.currentEffort === 'low',
+      'A welcome-page model reply must not touch another session badge');
+    assert(cachedUpdates.length === 0, 'A welcome-page model reply must not update another session cache');
+
+    // 仍停在同一个 Agent 的欢迎页：正常更新徽标
+    result = run(
+      { currentSessionId: null, currentAgent: 'claude' },
+      { type: 'model_changed', model: 'claude-x', effort: 'high', sessionId: '', agent: 'claude' },
+    );
+    assert(result.currentModel === 'claude-x' && result.currentEffort === 'high',
+      'A welcome-page model reply must update the same-agent welcome badge');
+
+    // 已切到另一个 Agent 的欢迎页：不更新
+    result = run(
+      { currentSessionId: null, currentAgent: 'agy', currentModel: 'agy-model' },
+      { type: 'model_changed', model: 'claude-x', sessionId: '', agent: 'claude' },
+    );
+    assert(result.currentModel === 'agy-model' && result.currentEffort === '',
+      'A welcome-page model reply must not update another agent welcome badge');
+
+    // /effort 与 /model 同口径
+    result = run(
+      { currentSessionId: 'session-a', currentAgent: 'claude', currentEffort: 'low' },
+      { type: 'effort_changed', effort: 'high', sessionId: '', agent: 'claude' },
+    );
+    assert(result.currentEffort === 'low' && cachedUpdates.length === 0,
+      'A welcome-page effort reply must not touch another session');
+
+    // 真实会话的回执仍然生效
+    result = run(
+      { currentSessionId: 'session-a', currentAgent: 'claude' },
+      { type: 'model_changed', model: 'claude-y', sessionId: 'session-a', agent: 'claude' },
+    );
+    assert(result.currentModel === 'claude-y' && cachedUpdates.length === 1 && cachedUpdates[0] === 'session-a',
+      'A model reply for the open session must still update its badge and cache');
+  }
+
+  // 8. P2-1：/model 等待目录期间切网关，必须按新网关重新校验
+  {
+    const startModelServer = (models, delayMs) => new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        if (!req.url.startsWith('/v1/models')) {
+          res.statusCode = 404;
+          res.end('{}');
+          return;
+        }
+        setTimeout(() => {
+          if (res.destroyed || res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: models.map((id) => ({ id })) }));
+        }, delayMs);
+      });
+      server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+    });
+
+    const llmproxyServer = await startModelServer(['claude-shared-model', 'claude-only-llmproxy'], 1200);
+    const apirouterServer = await startModelServer(['claude-shared-model'], 300);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-model-gateway-swap-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const presetId = 'claude-gateway-swap';
+    fs.writeFileSync(path.join(sess, `${presetId}.json`), JSON.stringify({
+      id: presetId,
+      title: 'Gateway swap during model check',
+      titleSource: 'prompt',
+      created: '2026-11-30T00:00:00.000Z',
+      updated: '2026-11-30T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-shared-model',
+      codexGateway: 'direct-llmproxy',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+    }, null, 2));
+
+    const port = await getFreePort();
+    const pass = 'ModelGatewaySwap!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${apirouterServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${llmproxyServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        ws.send(JSON.stringify({ type: 'load_session', sessionId: presetId }));
+        await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.sessionId === presetId);
+
+        ws.send(JSON.stringify({ type: 'message', text: '/model claude-only-llmproxy', sessionId: presetId, agent: 'claude', mode: 'yolo' }));
+        // 目录查询还在等：把会话网关切到 apirouter（该模型不在其中）
+        await sleep(150);
+        ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId: presetId, gateway: 'direct-apirouter' }));
+        const gatewayReceipt = await nextMessage(messages, ws, (m) => m.type === 'session_gateway' && m.sessionId === presetId);
+        assert(gatewayReceipt.codexGateway === 'direct-apirouter', 'Gateway switch must land before the model check returns');
+
+        const rejected = await nextMessage(messages, ws,
+          (m) => m.type === 'system_message' && /不在当前路由/.test(m.message || ''), 15000);
+        assert(/claude-only-llmproxy/.test(rejected.message), 'Rejection must name the requested model');
+        assert(!messages.some((m) => m.type === 'model_changed' && m.sessionId === presetId),
+          'A model validated against the old gateway must not be reported as switched');
+        const savedSession = JSON.parse(fs.readFileSync(path.join(sess, `${presetId}.json`), 'utf8'));
+        assert(savedSession.model === 'claude-shared-model' && savedSession.codexGateway === 'direct-apirouter',
+          `Session must keep its model and the new gateway (model=${savedSession.model}, gateway=${savedSession.codexGateway})`);
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      llmproxyServer.server.close();
+      apirouterServer.server.close();
+    }
+  }
+
+  // 9. P2-2：/model 等待目录期间目标会话被删除，不能回成功
+  {
+    const started = http.createServer((req, res) => {
+      if (!req.url.startsWith('/v1/models')) {
+        res.statusCode = 404;
+        res.end('{}');
+        return;
+      }
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'claude-slow-check' }] }));
+      }, 1200);
+    });
+    await new Promise((resolve) => started.listen(0, '127.0.0.1', resolve));
+    const modelPort = started.address().port;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-model-deleted-target-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+
+    const port = await getFreePort();
+    const pass = 'ModelDeletedTarget!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelPort}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelPort}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        ws.send(JSON.stringify({ type: 'new_session', cwd: home, agent: 'claude', mode: 'yolo' }));
+        const info = await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.agent === 'claude');
+
+        ws.send(JSON.stringify({ type: 'message', text: '/model claude-slow-check', sessionId: info.sessionId, agent: 'claude', mode: 'yolo' }));
+        await sleep(150);
+        ws.send(JSON.stringify({ type: 'delete_session', sessionId: info.sessionId }));
+        await nextMessage(messages, ws,
+          (m) => m.type === 'system_message' && /目标会话已不存在/.test(m.message || ''), 15000);
+        assert(!messages.some((m) => m.type === 'model_changed'),
+          'A deleted target session must not receive a model_changed success');
+        assert(!messages.some((m) => m.type === 'system_message' && /模型已切换为/.test(m.message || '')),
+          'A deleted target session must not report a successful model switch');
+        assert(!fs.existsSync(path.join(sess, `${info.sessionId}.json`)), 'Deleted session must stay deleted');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      started.close();
+    }
+  }
+
+  console.log('Pending run and model switch review checks passed.');
+}
+
+// 第五轮 review 回归：
+//   1. /loop 到点时手动消息还在等模型目录 → 必须跳过；abort 后手动消息不得启动
+//   2. 标签 A 的迟到取消只清理自己登记的压缩状态，不能抹掉标签 B 的压缩重放
+//   3. 切网关等待校验期间新增的历史不能被旧快照覆盖；期间删除的会话不能写回
+//   4. 欢迎页队列按 Agent 分开，只有登记过的待建会话才接收
+//   5. 真实导航入口（切 Agent 欢迎页 / 打开缓存会话）在有待建请求时发 detach_view
+async function testReviewRound5Checks() {
+  const normalizeAgentForTest = (agent) => (agent === 'codex' || agent === 'agy' ? agent : 'claude');
+  const startModelServer = (models, delayMs) => new Promise((resolve) => {
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+      if (!req.url.startsWith('/v1/models')) {
+        res.statusCode = 404;
+        res.end('{}');
+        return;
+      }
+      // 用例靠它确认“某个请求已经进入等待模型目录的窗口”，
+      // 而不是靠固定 sleep 猜时序。
+      requests += 1;
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: models.map((id) => ({ id })) }));
+      }, delayMs);
+    });
+    server.listen(0, '127.0.0.1', () => resolve({
+      server,
+      port: server.address().port,
+      getRequests: () => requests,
+    }));
+  });
+  const writeClaudePreset = (sessionsDir, id, fields = {}) => {
+    fs.writeFileSync(path.join(sessionsDir, `${id}.json`), JSON.stringify({
+      id,
+      title: id,
+      titleSource: 'prompt',
+      created: '2026-11-30T00:00:00.000Z',
+      updated: '2026-11-30T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-shared-model',
+      codexGateway: 'direct-apirouter',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      ...fields,
+    }, null, 2));
+  };
+  const makeSpawnCounter = (logPath) => () => (fs.existsSync(logPath)
+    ? fs.readFileSync(logPath, 'utf8').split('\n').filter((line) => line.includes('"event":"process_spawn"')).length
+    : 0);
+
+  // 1. P1：手动消息等待 Claude 模型目录时 /loop 到点；旧代码只查 activeProcesses，
+  //    会启动 loop 并覆盖同一 WS 的待启动 token，abort 只取消 loop，手动消息照样启动。
+  {
+    const modelServer = await startModelServer(['claude-shared-model'], 4000);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-loop-vs-pending-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const readSpawnCount = makeSpawnCounter(path.join(logs, 'process.log'));
+    const sessionId = 'claude-loop-vs-pending';
+    writeClaudePreset(sess, sessionId, { cwd: home });
+
+    const port = await getFreePort();
+    const pass = 'LoopVsPending!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(messages, ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        const spawnsBefore = readSpawnCount();
+
+        ws.send(JSON.stringify({ type: 'message', text: '/loop 1s loop tick', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(messages, ws, (m) => m.type === 'system_message' && /已设置 \/loop/.test(m.message || ''));
+        ws.send(JSON.stringify({ type: 'message', text: 'manual message must wait for the model catalog', sessionId, agent: 'claude', mode: 'yolo' }));
+        // 手动消息要等模型目录 4s；/loop 在 1s 后到点，必须视为会话仍在忙
+        const skipped = await nextMessage(messages, ws,
+          (m) => m.type === 'system_message' && /已跳过本轮/.test(m.message || ''), 8000);
+        assert(/当前任务仍在运行/.test(skipped.message || ''), 'The loop must report that the session is still busy');
+        ws.send(JSON.stringify({ type: 'abort' }));
+        ws.send(JSON.stringify({ type: 'message', text: '/loop off', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(messages, ws,
+          (m) => m.type === 'system_message' && /已停止当前会话的 \/loop/.test(m.message || ''));
+
+        const done = await nextMessage(messages, ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 15000);
+        assert(done.willContinue === false, 'A cancelled manual run must finish without continuation');
+        assert(!messages.some((m) => m.type === 'system_message' && /正在执行周期提示/.test(m.message || '')),
+          'The loop must not start while a manual run is still waiting for the model catalog');
+        assert(readSpawnCount() - spawnsBefore === 0,
+          'Neither the skipped loop nor the cancelled manual message may spawn the CLI');
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(!saved.messages.some((m) => m.role === 'user' && /manual message must wait/.test(m.content || '')),
+          'A manual message cancelled during the model check must stay out of history');
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      modelServer.server.close();
+    }
+  }
+
+  // 2. P1：标签 A 的迟到取消按会话 ID 删压缩状态，会抹掉标签 B 在同一会话刚写入的
+  //    预防压缩重放；取消只能清理本次请求拥有的那份。
+  {
+    const apirouterServer = await startModelServer(['claude-shared-model'], 2500);
+    const llmproxyServer = await startModelServer(['claude-shared-model'], 600);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-compact-owner-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    const projectCwd = path.join(root, 'project');
+    for (const d of [cfg, sess, logs, home, projectCwd]) mkdirp(d);
+    const readSpawnCount = makeSpawnCounter(path.join(logs, 'process.log'));
+    const transcriptId = 'claude-compact-owner-transcript';
+    createFakeClaudeHistory(home, {
+      sessionId: transcriptId,
+      projectDirName: 'tmp-project-compact-owner',
+      prompt: 'High water prompt',
+      answer: 'High water answer',
+      cwd: projectCwd,
+      usage: { input_tokens: 150000, cache_read_input_tokens: 40000, cache_creation_input_tokens: 10000, output_tokens: 500 },
+    });
+    const sessionId = 'claude-compact-owner';
+    writeClaudePreset(sess, sessionId, { cwd: projectCwd, claudeSessionId: transcriptId });
+
+    const port = await getFreePort();
+    const pass = 'CompactOwner!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        // 本用例只验证压缩状态归属：高水位 fixture 会让运行中水位护栏也介入，
+        // 而 mock 的 compact boundary 不写回同一份 fixture，水位不会下降。
+        CC_WEB_MIDRUN_GUARD: '0',
+        MOCK_CLAUDE_COMPACT_DELAY_MS: '3000',
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${apirouterServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${llmproxyServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const tabA = await connectWs(port, pass);
+        await nextMessage(tabA.messages, tabA.ws, (m) => m.type === 'session_list');
+        tabA.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tabA.messages, tabA.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+
+        const tabB = await connectWs(port, pass);
+        await nextMessage(tabB.messages, tabB.ws, (m) => m.type === 'session_list');
+        tabB.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tabB.messages, tabB.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        const spawnsBefore = readSpawnCount();
+
+        // A 的消息卡在 apirouter 模型目录（2.5s）；B 把会话切到 llmproxy（600ms 校验）
+        tabA.ws.send(JSON.stringify({ type: 'message', text: 'late cancelled message from tab A', sessionId, agent: 'claude', mode: 'yolo' }));
+        await sleep(100);
+        tabB.ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId, gateway: 'direct-llmproxy' }));
+        await nextMessage(tabB.messages, tabB.ws, (m) => m.type === 'session_gateway' && m.sessionId === sessionId);
+        // A 点停止：取消在 A 自己的模型校验返回之前落地
+        tabA.ws.send(JSON.stringify({ type: 'abort' }));
+        // B 发消息触发预防压缩（4s）；A 的迟到检查点约在 2.5s 返回
+        tabB.ws.send(JSON.stringify({ type: 'message', text: 'compact owner replay prompt', sessionId, agent: 'claude', mode: 'yolo' }));
+
+        const doneA = await nextMessage(tabA.messages, tabA.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 15000);
+        assert(doneA.willContinue === false, 'The cancelled tab A run must finish without continuation');
+        const replay = await nextMessage(tabB.messages, tabB.ws,
+          (m) => m.type === 'text_delta' && /compact owner replay prompt/.test(m.text || ''), 20000);
+        assert(/compact owner replay prompt/.test(replay.text || ''),
+          'Tab B original message must be replayed after its preemptive compact');
+        await nextMessage(tabB.messages, tabB.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId && m.willContinue === false, 20000);
+
+        assert(readSpawnCount() - spawnsBefore === 2,
+          `Tab B must spawn compact + replay exactly twice (got ${readSpawnCount() - spawnsBefore})`);
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        const replayedUserCount = saved.messages
+          .filter((m) => m.role === 'user' && m.content === 'compact owner replay prompt').length;
+        assert(replayedUserCount === 1,
+          `The replayed message must be recorded exactly once (got ${replayedUserCount})`);
+        assert(!saved.messages.some((m) => m.role === 'user' && /late cancelled message from tab A/.test(m.content || '')),
+          "Tab A's cancelled message must stay out of history");
+        tabA.ws.close();
+        tabB.ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      apirouterServer.server.close();
+      llmproxyServer.server.close();
+    }
+  }
+
+  // 3. P1（基线遗留）：切网关等待校验期间，另一个标签页新增的历史不能被旧快照覆盖；
+  //    等待期间被删除的会话不能被写回。
+  {
+    const apirouterServer = await startModelServer(['claude-shared-model'], 150);
+    const llmproxyServer = await startModelServer(['claude-shared-model'], 1500);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-gateway-writeback-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const sessionAdd = 'claude-gateway-reload';
+    const sessionDel = 'claude-gateway-deleted';
+    writeClaudePreset(sess, sessionAdd, { cwd: home });
+    writeClaudePreset(sess, sessionDel, { cwd: home });
+
+    const port = await getFreePort();
+    const pass = 'GatewayWriteback!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${apirouterServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${llmproxyServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const switcher = await connectWs(port, pass);
+        await nextMessage(switcher.messages, switcher.ws, (m) => m.type === 'session_list');
+        const writer = await connectWs(port, pass);
+        await nextMessage(writer.messages, writer.ws, (m) => m.type === 'session_list');
+
+        switcher.ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId: sessionAdd, gateway: 'direct-llmproxy' }));
+        switcher.ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId: sessionDel, gateway: 'direct-llmproxy' }));
+
+        // 校验在途（1.5s）：另一个标签页给 add 追加一轮历史，并删除 del
+        await sleep(200);
+        writer.ws.send(JSON.stringify({ type: 'message', text: 'history written during gateway switch', sessionId: sessionAdd, agent: 'claude', mode: 'yolo' }));
+        writer.ws.send(JSON.stringify({ type: 'delete_session', sessionId: sessionDel }));
+        await nextMessage(writer.messages, writer.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionAdd, 15000);
+
+        const addReceipt = await nextMessage(switcher.messages, switcher.ws,
+          (m) => m.type === 'session_gateway' && m.sessionId === sessionAdd, 15000);
+        assert(addReceipt.codexGateway === 'direct-llmproxy', 'The gateway switch must still land');
+        await nextMessage(switcher.messages, switcher.ws,
+          (m) => m.type === 'error' && /会话已被删除/.test(m.message || ''), 15000);
+
+        const savedAdd = JSON.parse(fs.readFileSync(path.join(sess, `${sessionAdd}.json`), 'utf8'));
+        assert(savedAdd.codexGateway === 'direct-llmproxy', 'The saved session must carry the new gateway');
+        assert(savedAdd.messages.some((m) => m.role === 'user' && m.content === 'history written during gateway switch'),
+          'Gateway writeback must keep history appended while the model check was in flight');
+        assert(savedAdd.messages.some((m) => m.role === 'assistant' && /history written during gateway switch/.test(m.content || '')),
+          'Gateway writeback must keep the assistant reply appended during the check');
+        assert(!fs.existsSync(path.join(sess, `${sessionDel}.json`)),
+          'A session deleted during the gateway check must not be written back');
+        switcher.ws.close();
+        writer.ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      apirouterServer.server.close();
+      llmproxyServer.server.close();
+    }
+  }
+
+  // 4. S3：欢迎页队列绑定到发起它的创建请求，另一个创建请求（同 Agent 弹窗、
+  //    另一个 Agent、打开历史会话）都不能接走。
+  {
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+    const helperStart = appSource.indexOf('function nextCreationRequestId');
+    const helperEnd = appSource.indexOf('function queuePreview', helperStart);
+    const migrateStart = appSource.indexOf('function migratePendingMessageQueue');
+    const migrateEnd = appSource.indexOf('function pauseActiveMessageQueue', migrateStart);
+    assert(helperStart >= 0 && helperEnd > helperStart && migrateStart >= 0 && migrateEnd > migrateStart,
+      'Could not locate welcome queue helpers in public/app.js');
+    const makeQueueRuntime = new Function('state', 'normalizeAgent',
+      "const PENDING_NEW_SESSION_QUEUE = '__pending_new_session__';\n"
+      + 'let currentSessionId = state.currentSessionId;\n'
+      + 'let currentAgent = state.currentAgent;\n'
+      + 'const messageQueues = state.messageQueues;\n'
+      + 'const pausedMessageQueues = state.pausedMessageQueues;\n'
+      + 'const pendingCreationRequests = state.pendingCreationRequests;\n'
+      + 'const welcomeQueueRequestByAgent = state.welcomeQueueRequestByAgent || new Map();\n'
+      + 'let pendingGoalForNewSession = state.pendingGoalForNewSession || null;\n'
+      + 'let pendingGoalRequestId = state.pendingGoalRequestId || null;\n'
+      + 'let creationRequestSeq = 0;\n'
+      + `${appSource.slice(helperStart, helperEnd)}\n`
+      + `${appSource.slice(migrateStart, migrateEnd)}\n`
+      + 'return { getPendingNewSessionQueueKey, getActiveMessageQueueKey, migratePendingMessageQueue, '
+      + 'registerPendingCreationRequest, takePendingGoalForSession };');
+
+    const messageQueues = new Map();
+    const pausedMessageQueues = new Map();
+    const pendingCreationRequests = new Map();
+    const runtime = makeQueueRuntime({
+      currentAgent: 'agy',
+      currentSessionId: null,
+      messageQueues,
+      pausedMessageQueues,
+      pendingCreationRequests,
+    }, normalizeAgentForTest);
+
+    assert(runtime.getPendingNewSessionQueueKey('agy') === '__pending_new_session__:agy',
+      'Each agent welcome page must own a separate queue key');
+    assert(runtime.getActiveMessageQueueKey() === '__pending_new_session__:agy',
+      'The welcome page must read the queue of its own agent');
+    // 队列条目带发起请求的 id：迁移只取自己请求排下的那条。
+    const welcomeRequestId = runtime.registerPendingCreationRequest('agy', { queueOwned: true });
+    const modalRequestId = runtime.registerPendingCreationRequest('agy', { queueOwned: false });
+    messageQueues.set('__pending_new_session__:agy', [{ text: 'agy welcome draft', requestId: welcomeRequestId }]);
+
+    // 同一 Agent 的另一个创建请求（弹窗新建）不能接手欢迎页队列
+    runtime.migratePendingMessageQueue('agy-modal', 'agy', modalRequestId);
+    assert(!messageQueues.has('agy-modal'), 'Another creation request must not take over the welcome queue');
+    assert((messageQueues.get('__pending_new_session__:agy') || []).length === 1,
+      'The original welcome queue must stay with its owning request');
+    assert(!pendingCreationRequests.has(modalRequestId),
+      'A fulfilled creation request must be consumed by its own session_info');
+    assert(pendingCreationRequests.has(welcomeRequestId),
+      'Another request completing must leave the owning request pending');
+
+    // 另一个 Agent 的新会话只接自己的队列
+    const claudeRequestId = runtime.registerPendingCreationRequest('claude', { queueOwned: true });
+    messageQueues.set('__pending_new_session__:claude', [{ text: 'claude welcome draft', requestId: claudeRequestId }]);
+    runtime.migratePendingMessageQueue('claude-new', 'claude', claudeRequestId);
+    assert(messageQueues.get('claude-new')?.[0]?.text === 'claude welcome draft',
+      'A new session must receive the queue of its own agent');
+    assert((messageQueues.get('__pending_new_session__:agy') || []).length === 1,
+      "Another agent's new session must not touch the agy queue");
+
+    // 未登记的请求 id（打开历史会话）不接收欢迎页队列
+    runtime.migratePendingMessageQueue('agy-history', 'agy', 'new-history-open');
+    assert(!messageQueues.has('agy-history'), 'Opening a cached history session must not take over the welcome queue');
+
+    // 发起请求自己的 session_info 才迁移队列（含暂停状态）
+    pausedMessageQueues.set('__pending_new_session__:agy', '等待会话创建');
+    runtime.migratePendingMessageQueue('agy-new', 'agy', welcomeRequestId);
+    assert(!messageQueues.has('__pending_new_session__:agy'), 'The welcome queue must move to the created session');
+    assert(messageQueues.get('agy-new')?.[0]?.text === 'agy welcome draft', 'The moved queue must keep its items');
+    assert(pausedMessageQueues.get('agy-new') === '等待会话创建', 'The paused state must move with the queue');
+    assert(!pendingCreationRequests.has(welcomeRequestId), 'Migrating the queue must consume the owning request');
+  }
+
+  // 5. S4 / S5 / Standards：从弹窗提交开始（不再手工预填待建标记），再走
+  //    「切 Agent 欢迎页」与「打开强缓存会话」两种真实导航；迟到的 session_info
+  //    不能抢回页面，切页时也要把该请求的 /goal 一起收尾。
+  {
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+    const helperStart = appSource.indexOf('function nextCreationRequestId');
+    const helperEnd = appSource.indexOf('function queuePreview', helperStart);
+    const syncStart = appSource.indexOf('function syncViewForAgent');
+    const syncEnd = appSource.indexOf('function getSessionLoadLabel', syncStart);
+    const cachedStart = appSource.indexOf('function showCachedSession');
+    const cachedEnd = appSource.indexOf('function openSession(', cachedStart);
+    const submitStart = appSource.indexOf('function submitNewSessionRequest');
+    const submitEnd = appSource.indexOf('function showNewSessionModal', submitStart);
+    assert(helperStart >= 0 && helperEnd > helperStart
+      && syncStart >= 0 && syncEnd > syncStart
+      && cachedStart >= 0 && cachedEnd > cachedStart
+      && submitStart >= 0 && submitEnd > submitStart,
+      'Could not locate navigation handlers in public/app.js');
+    const makeViewRuntime = new Function(
+      'state',
+      'normalizeAgent',
+      'saveComposerDraft',
+      'setCurrentAgent',
+      'renderSessionList',
+      'getSessionMeta',
+      'highlightActiveSession',
+      'resetChatView',
+      'getLastSessionForAgent',
+      'openSession',
+      'send',
+      'buildCachedSessionSnapshot',
+      'clearSessionLoading',
+      'touchSessionCache',
+      'applySessionSnapshot',
+      "const PENDING_NEW_SESSION_QUEUE = '__pending_new_session__';\n"
+      + 'let currentSessionId = state.currentSessionId;\n'
+      + 'let currentAgent = state.currentAgent;\n'
+      + 'let isGenerating = state.isGenerating;\n'
+      + 'const messageQueues = state.messageQueues || new Map();\n'
+      + 'const pausedMessageQueues = state.pausedMessageQueues || new Map();\n'
+      + 'const pendingCreationRequests = state.pendingCreationRequests;\n'
+      + 'const welcomeQueueRequestByAgent = state.welcomeQueueRequestByAgent || new Map();\n'
+      + 'let pendingGoalForNewSession = state.pendingGoalForNewSession || null;\n'
+      + 'let pendingGoalRequestId = state.pendingGoalRequestId || null;\n'
+      + 'let pendingComposerDraftMigration = null;\n'
+      + 'let creationRequestSeq = 0;\n'
+      + `${appSource.slice(helperStart, helperEnd)}\n`
+      + `${appSource.slice(syncStart, syncEnd)}\n`
+      + `${appSource.slice(cachedStart, cachedEnd)}\n`
+      + `${appSource.slice(submitStart, submitEnd)}\n`
+      + 'return {\n'
+      + '  syncViewForAgent, showCachedSession, submitNewSessionRequest, registerPendingCreationRequest,\n'
+      + '  takePendingGoalForSession,\n'
+      + '  armPendingGoal(goal) { pendingGoalForNewSession = goal; },\n'
+      + '  adoptPendingGoalRequest(requestId) { if (pendingGoalForNewSession) pendingGoalRequestId = requestId; },\n'
+      + '  snapshot: () => ({\n'
+      + '    pendingCount: pendingCreationRequests.size,\n'
+      + '    goal: pendingGoalForNewSession,\n'
+      + '    goalRequestId: pendingGoalRequestId,\n'
+      + '    draft: pendingComposerDraftMigration,\n'
+      + '  }),\n'
+      + '};',
+    );
+
+    const makeRuntime = (state, sessionMetas = {}) => {
+      const sent = [];
+      const runtime = makeViewRuntime(
+        state,
+        normalizeAgentForTest,
+        () => {},
+        () => {},
+        () => {},
+        (sessionId) => sessionMetas[sessionId] || null,
+        () => {},
+        () => {},
+        () => '',
+        () => {},
+        (msg) => sent.push(msg),
+        (sessionId) => ({ sessionId, messages: [] }),
+        () => {},
+        () => {},
+        () => {},
+      );
+      return { runtime, sent };
+    };
+    // 与 sendMessage 在欢迎页发首条消息时相同的两步：登记请求 → 把 Goal 绑到该请求。
+    const sendWelcomePrompt = (runtime, goal = null) => {
+      if (goal) runtime.armPendingGoal(goal);
+      const requestId = runtime.registerPendingCreationRequest('agy', { queueOwned: true });
+      runtime.adoptPendingGoalRequest(requestId);
+      return requestId;
+    };
+    const makeState = (extra = {}) => ({
+      currentSessionId: null,
+      currentAgent: 'agy',
+      isGenerating: false,
+      pendingCreationRequests: new Map(),
+      messageQueues: new Map(),
+      pausedMessageQueues: new Map(),
+      ...extra,
+    });
+
+    // A. 弹窗提交：requestId 随 new_session 发出，并登记为待建请求（不接管队列）
+    let state = makeState();
+    let { runtime, sent } = makeRuntime(state);
+    const modalRequestId = runtime.submitNewSessionRequest({
+      agent: 'agy',
+      mode: 'yolo',
+      taskMode: 'local',
+      cwd: '/tmp/agy-project',
+      codexGateway: 'direct-apirouter',
+    });
+    const newSessionMsg = sent.find((m) => m.type === 'new_session');
+    assert(newSessionMsg && newSessionMsg.requestId === modalRequestId,
+      'The modal submission must register a creation request id and send it');
+    assert(state.pendingCreationRequests.get(modalRequestId)?.queueOwned === false,
+      'The modal request must not own the welcome page queue');
+    assert(state.pendingCreationRequests.get(modalRequestId)?.agent === 'agy',
+      'The modal request must remember its agent');
+
+    // B. 导航一：切到另一个 Agent 的欢迎页必须摘挂载并清空待建请求
+    runtime.syncViewForAgent('claude', { preserveCurrent: false, loadLast: false });
+    assert(sent.some((m) => m.type === 'detach_view'),
+      'Switching away after the modal submission must detach the old view');
+    assert(runtime.snapshot().pendingCount === 0,
+      'Switching agents must clear the pending creation requests');
+
+    // C. 导航二：直接打开强缓存会话同样要摘挂载
+    state = makeState();
+    ({ runtime, sent } = makeRuntime(state));
+    runtime.submitNewSessionRequest({
+      agent: 'agy',
+      mode: 'yolo',
+      taskMode: 'local',
+      cwd: '/tmp/agy-project',
+      codexGateway: 'direct-apirouter',
+    });
+    assert(runtime.showCachedSession('cached-1') === true, 'A cached session must be shown');
+    assert(sent.some((m) => m.type === 'detach_view'),
+      'Opening a cached session after the modal submission must detach the old view');
+    assert(runtime.snapshot().pendingCount === 0,
+      'Opening a cached session must clear the pending creation requests');
+
+    // D. 没有待建请求的空闲欢迎页切页不发 detach_view（避免误伤）
+    state = makeState();
+    ({ runtime, sent } = makeRuntime(state));
+    runtime.syncViewForAgent('claude', { preserveCurrent: false, loadLast: false });
+    assert(!sent.some((m) => m.type === 'detach_view'),
+      'Switching between idle welcome pages must not send detach_view');
+
+    // E. S5：切页要把被取消的 Goal 一起收尾
+    state = makeState();
+    ({ runtime, sent } = makeRuntime(state));
+    sendWelcomePrompt(runtime, { active: true, prompt: 'cancelled agy goal' });
+    assert(runtime.snapshot().goalRequestId === [...state.pendingCreationRequests.keys()][0],
+      'The cancelled goal must be bound to the request that will send it');
+    runtime.syncViewForAgent('claude', { preserveCurrent: false, loadLast: false });
+    assert(sent.some((m) => m.type === 'detach_view'), 'Leaving the page must detach the pending view');
+    assert(runtime.snapshot().goal === null && runtime.snapshot().goalRequestId === null,
+      'Leaving the page must also drop the cancelled goal');
+
+    // F. S5：Goal 只向发起它的创建请求迁移
+    state = makeState();
+    ({ runtime, sent } = makeRuntime(state));
+    const goalRequestId = sendWelcomePrompt(runtime, { active: true, prompt: 'owning goal' });
+    const otherRequestId = runtime.registerPendingCreationRequest('agy', { queueOwned: false });
+    assert(runtime.takePendingGoalForSession('session-other', otherRequestId) === null,
+      'Another creation request must not take over the goal');
+    assert(runtime.snapshot().goal?.prompt === 'owning goal',
+      'The goal must stay with its own request');
+    const takenGoal = runtime.takePendingGoalForSession('session-own', goalRequestId);
+    assert(takenGoal?.prompt === 'owning goal', 'The owning request must receive its goal');
+    assert(runtime.snapshot().goal === null && runtime.snapshot().goalRequestId === null,
+      'Transferring the goal must clear the pending alias');
+  }
+
+  console.log('Review round 5 checks passed.');
+}
+
+async function testReviewRound6Checks() {
+  const startModelServer = (models, delayMs) => new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      if (!req.url.startsWith('/v1/models')) {
+        res.statusCode = 404;
+        res.end('{}');
+        return;
+      }
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: models.map((id) => ({ id })) }));
+      }, delayMs);
+    });
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+  const writeClaudePreset = (sessionsDir, id, fields = {}) => {
+    fs.writeFileSync(path.join(sessionsDir, `${id}.json`), JSON.stringify({
+      id,
+      title: id,
+      titleSource: 'prompt',
+      created: '2026-12-01T00:00:00.000Z',
+      updated: '2026-12-01T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-shared-model',
+      codexGateway: 'direct-apirouter',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      ...fields,
+    }, null, 2));
+  };
+  const makeSpawnCounter = (logPath) => () => (fs.existsSync(logPath)
+    ? fs.readFileSync(logPath, 'utf8').split('\n').filter((line) => line.includes('"event":"process_spawn"')).length
+    : 0);
+
+  // 1. S1：切网关校验在途时，另一个标签页把模型改成只在原网关可用的模型。
+  //    旧代码拿“旧模型在目标网关通过”的结论直接写回最新会话，保存了
+  //    “新模型 + 不支持它的目标网关”，下一条普通消息会被路由校验拒绝。
+  {
+    const apirouterServer = await startModelServer(['claude-shared-model', 'claude-apirouter-only'], 100);
+    const llmproxyServer = await startModelServer(['claude-shared-model'], 1500);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-gateway-model-race-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const sessionId = 'claude-gateway-model-race';
+    writeClaudePreset(sess, sessionId, { cwd: home });
+
+    const port = await getFreePort();
+    const pass = 'GatewayModelRace!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${apirouterServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${llmproxyServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const switcher = await connectWs(port, pass);
+        await nextMessage(switcher.messages, switcher.ws, (m) => m.type === 'session_list');
+        const modeler = await connectWs(port, pass);
+        await nextMessage(modeler.messages, modeler.ws, (m) => m.type === 'session_list');
+
+        // 切网关开始校验（llmproxy 1.5s）
+        switcher.ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId, gateway: 'direct-llmproxy' }));
+        await sleep(200);
+        // 等待期间另一个标签页切到只在 APIRouter 可用的模型（校验 0.1s）
+        modeler.ws.send(JSON.stringify({ type: 'message', text: '/model claude-apirouter-only', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(modeler.messages, modeler.ws,
+          (m) => m.type === 'model_changed' && m.model === 'claude-apirouter-only', 15000);
+
+        // 切网关必须按新模型重新校验 llmproxy，并被拒绝
+        const settle = await nextMessage(switcher.messages, switcher.ws,
+          (m) => (m.type === 'error' && m.message) || m.type === 'session_gateway', 20000);
+        assert(settle.type === 'error',
+          `The gateway switch must not save an unvalidated model combination (got ${settle.type})`);
+        assert(/claude-apirouter-only/.test(settle.message || '') && /llmproxy/.test(settle.message || ''),
+          'The rejection must name the model and the target route');
+
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(saved.codexGateway === 'direct-apirouter',
+          `The original gateway must be kept (got ${saved.codexGateway})`);
+        assert(saved.model === 'claude-apirouter-only',
+          `The model changed during the switch must be preserved (got ${saved.model})`);
+        switcher.ws.close();
+        modeler.ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      apirouterServer.server.close();
+      llmproxyServer.server.close();
+    }
+  }
+
+  // 2. S2：/loop 周期提示先进入待启动窗口（等模型目录），手动发送随后到。
+  //    旧代码手动入口只查 activeProcesses，同一会话会叠出第二个进程。
+  {
+    const modelServer = await startModelServer(['claude-shared-model'], 3000);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-loop-then-manual-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const readSpawnCount = makeSpawnCounter(path.join(logs, 'process.log'));
+    const sessionId = 'claude-loop-then-manual';
+    writeClaudePreset(sess, sessionId, { cwd: home });
+
+    const port = await getFreePort();
+    const pass = 'LoopThenManual!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const tabA = await connectWs(port, pass);
+        await nextMessage(tabA.messages, tabA.ws, (m) => m.type === 'session_list');
+        tabA.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tabA.messages, tabA.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        const tabB = await connectWs(port, pass);
+        await nextMessage(tabB.messages, tabB.ws, (m) => m.type === 'session_list');
+        tabB.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tabB.messages, tabB.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        const spawnsBefore = readSpawnCount();
+
+        tabA.ws.send(JSON.stringify({ type: 'message', text: '/loop 1s loop tick while pending', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(tabA.messages, tabA.ws, (m) => m.type === 'system_message' && /已设置 \/loop/.test(m.message || ''));
+        // 1s 后 loop 到点：先发周期提示，再进入待启动（等 3s 模型目录）
+        await nextMessage(tabA.messages, tabA.ws,
+          (m) => m.type === 'system_message' && /正在执行周期提示/.test(m.message || ''), 10000);
+        // 此时手动消息从另一个标签页发到同一会话，必须视为忙
+        tabB.ws.send(JSON.stringify({ type: 'message', text: 'manual message while loop waits for catalog', sessionId, agent: 'claude', mode: 'yolo' }));
+        const busy = await nextMessage(tabB.messages, tabB.ws,
+          (m) => (m.type === 'error' && m.message) || m.type === 'done', 10000);
+        assert(busy.type === 'error' && /正在处理中/.test(busy.message || ''),
+          `A manual send must be rejected while the loop tick is still starting (got ${busy.type}: ${busy.message || ''})`);
+
+        // 取消仍在等待的 loop 轮次并停掉 loop
+        tabA.ws.send(JSON.stringify({ type: 'abort' }));
+        tabA.ws.send(JSON.stringify({ type: 'message', text: '/loop off', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(tabA.messages, tabA.ws,
+          (m) => m.type === 'system_message' && /已停止当前会话的 \/loop/.test(m.message || ''));
+        const done = await nextMessage(tabA.messages, tabA.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 20000);
+        assert(done.willContinue === false, 'The cancelled loop tick must finish without continuation');
+
+        assert(readSpawnCount() - spawnsBefore === 0,
+          `The manual message must not spawn a second CLI (got ${readSpawnCount() - spawnsBefore})`);
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(!saved.messages.some((m) => m.role === 'user' && /manual message while loop waits/.test(m.content || '')),
+          'The rejected manual message must stay out of history');
+        tabA.ws.close();
+        tabB.ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      modelServer.server.close();
+    }
+  }
+
+  console.log('Review round 6 checks passed.');
+}
+
+async function testReviewRound7Checks() {
+  const startModelServer = (models, delayMs) => new Promise((resolve) => {
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+      if (!req.url.startsWith('/v1/models')) {
+        res.statusCode = 404;
+        res.end('{}');
+        return;
+      }
+      requests += 1;
+      setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: models.map((id) => ({ id })) }));
+      }, delayMs);
+    });
+    server.listen(0, '127.0.0.1', () => resolve({
+      server,
+      port: server.address().port,
+      getRequests: () => requests,
+    }));
+  });
+  const makeSpawnCounter = (logPath) => () => (fs.existsSync(logPath)
+    ? fs.readFileSync(logPath, 'utf8').split('\n').filter((line) => line.includes('"event":"process_spawn"')).length
+    : 0);
+  const readSpawnLines = (logPath, sessionIdPrefix) => (fs.existsSync(logPath)
+    ? fs.readFileSync(logPath, 'utf8').trim().split('\n')
+      .filter((line) => line.includes('"event":"process_spawn"') && line.includes(sessionIdPrefix))
+    : []);
+
+  // 1. F1：后台 /loop 到点时没有页面挂载（getSessionSocket 取不到 WS）。
+  //    旧代码 beginPendingRun 无 ws 直接返回 null，占用根本没登记，另一条普通
+  //    消息在等模型目录的窗口里再发一次就会拉起第二个 CLI，两个进程共用
+  //    output.jsonl。这里让模型目录慢 3s，确认等待期间的 /loop off 也保住了。
+  {
+    const modelServer = await startModelServer(['claude-shared-model'], 3000);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-loop-detached-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const readSpawnCount = makeSpawnCounter(path.join(logs, 'process.log'));
+    const sessionId = 'claude-loop-detached';
+    fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
+      id: sessionId,
+      title: 'loop detached',
+      titleSource: 'prompt',
+      created: '2026-12-01T00:00:00.000Z',
+      updated: '2026-12-01T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-shared-model',
+      codexGateway: 'direct-apirouter',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+    }, null, 2));
+
+    const port = await getFreePort();
+    const pass = 'LoopDetached!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const page = await connectWs(port, pass);
+        await nextMessage(page.messages, page.ws, (m) => m.type === 'session_list');
+        page.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(page.messages, page.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        page.ws.send(JSON.stringify({
+          type: 'message', text: '/loop 1s detached loop tick', sessionId, agent: 'claude', mode: 'yolo',
+        }));
+        await nextMessage(page.messages, page.ws, (m) => m.type === 'system_message' && /已设置 \/loop/.test(m.message || ''));
+        // 设置后立刻摘掉页面挂载：1s 后到点的 tick 会在没有页面 WS 的情况下启动，
+        // 覆盖“后台 /loop 没有 getSessionSocket 也要按 sessionId 占用”的分支。
+        page.ws.send(JSON.stringify({ type: 'detach_view' }));
+        const modelRequestsBefore = modelServer.getRequests();
+        await waitForCondition(() => modelServer.getRequests() > modelRequestsBefore,
+          'The detached loop tick must request the model catalog without a page WS', 10000);
+        const spawnsBefore = readSpawnCount();
+
+        const other = await connectWs(port, pass);
+        await nextMessage(other.messages, other.ws, (m) => m.type === 'session_list');
+        other.ws.send(JSON.stringify({
+          type: 'message', text: 'manual message while detached loop waits', sessionId, agent: 'claude', mode: 'yolo',
+        }));
+        const busy = await nextMessage(other.messages, other.ws,
+          (m) => (m.type === 'error' && m.message) || m.type === 'done', 10000);
+        assert(busy.type === 'error' && /正在处理中/.test(busy.message || ''),
+          `A detached loop tick must still hold the session (got ${busy.type}: ${busy.message || ''})`);
+
+        // 等待窗口里停掉 loop：占用收尾时不能把这份更新写回成旧的 loop 配置。
+        other.ws.send(JSON.stringify({ type: 'message', text: '/loop off', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(other.messages, other.ws,
+          (m) => m.type === 'system_message' && /已停止当前会话的 \/loop/.test(m.message || ''));
+
+        await waitForCondition(() => readSpawnCount() - spawnsBefore === 1, 'The detached loop tick must spawn exactly one CLI', 20000);
+        await sleep(1200);
+        assert(readSpawnCount() - spawnsBefore === 1,
+          `The manual message must not spawn a second CLI (got ${readSpawnCount() - spawnsBefore})`);
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(saved.loop === null,
+          `The /loop off issued during the tick must survive the run writeback (got ${JSON.stringify(saved.loop)})`);
+        assert(!saved.messages.some((m) => m.role === 'user' && /manual message while detached loop waits/.test(m.content || '')),
+          'The rejected manual message must stay out of history');
+        page.ws.close();
+        other.ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      modelServer.server.close();
+    }
+  }
+
+  // 2. F2：欢迎页队列按发起请求的 requestId 归属。服务端目录无效的错误回执
+  //    必须带 requestId，前端只清这一次请求；A 正常的 session_info 也要能拿到
+  //    自己排下的 A2，不能落到后来首条消息 B 的会话上。
+  {
+    const normalizeAgentForTest = (agent) => (agent === 'codex' || agent === 'agy' ? agent : 'claude');
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+    const helperStart = appSource.indexOf('function nextCreationRequestId');
+    const helperEnd = appSource.indexOf('function queuePreview', helperStart);
+    const migrateStart = appSource.indexOf('function migratePendingMessageQueue');
+    const migrateEnd = appSource.indexOf('function pauseActiveMessageQueue', migrateStart);
+    assert(helperStart >= 0 && helperEnd > helperStart && migrateStart >= 0 && migrateEnd > migrateStart,
+      'Could not locate welcome queue helpers in public/app.js');
+    const makeQueueRuntime = new Function('state', 'normalizeAgent',
+      "const PENDING_NEW_SESSION_QUEUE = '__pending_new_session__';\n"
+      + 'let currentSessionId = state.currentSessionId;\n'
+      + 'let currentAgent = state.currentAgent;\n'
+      + 'const messageQueues = state.messageQueues;\n'
+      + 'const pausedMessageQueues = state.pausedMessageQueues;\n'
+      + 'const pendingCreationRequests = state.pendingCreationRequests;\n'
+      + 'const welcomeQueueRequestByAgent = state.welcomeQueueRequestByAgent || new Map();\n'
+      + 'let pendingGoalForNewSession = state.pendingGoalForNewSession || null;\n'
+      + 'let pendingGoalRequestId = state.pendingGoalRequestId || null;\n'
+      + 'let creationRequestSeq = 0;\n'
+      + `${appSource.slice(helperStart, helperEnd)}\n`
+      + `${appSource.slice(migrateStart, migrateEnd)}\n`
+      + 'return { getPendingNewSessionQueueKey, migratePendingMessageQueue, registerPendingCreationRequest, '
+      + 'clearPendingCreationRequests };');
+    const messageQueues = new Map();
+    const pausedMessageQueues = new Map();
+    const pendingCreationRequests = new Map();
+    const runtime = makeQueueRuntime({
+      currentAgent: 'agy',
+      currentSessionId: null,
+      messageQueues,
+      pausedMessageQueues,
+      pendingCreationRequests,
+    }, normalizeAgentForTest);
+
+    // 发 A（请求 r1），排 A2，然后切页再回到 AGY 发 B（请求 r3）。
+    const requestA = runtime.registerPendingCreationRequest('agy', { queueOwned: true });
+    messageQueues.set('__pending_new_session__:agy', [{ text: 'A2 queued for A', requestId: requestA }]);
+    runtime.clearPendingCreationRequests();
+    const requestB = runtime.registerPendingCreationRequest('agy', { queueOwned: true });
+
+    // B 的会话先落成：不能接走 r1 排下的 A2。
+    runtime.migratePendingMessageQueue('session-B', 'agy', requestB);
+    assert(!messageQueues.get('session-B'),
+      "The later first message's session must not execute another request's queued prompt");
+    assert((messageQueues.get('__pending_new_session__:agy') || [])[0]?.text === 'A2 queued for A',
+      'The queued prompt must stay on the welcome page until its own session is created');
+
+    // A 的会话落成（页面已切走时请求登记被清过，这里用仍持有条目的场景验证迁移：
+    // 同一 requestId 的条目才随会话走）。
+    const requestA2 = runtime.registerPendingCreationRequest('agy', { queueOwned: true });
+    messageQueues.set('__pending_new_session__:agy', [
+      { text: 'A2 owned again', requestId: requestA2 },
+      { text: 'stale from cleared request', requestId: requestA },
+    ]);
+    runtime.migratePendingMessageQueue('session-A', 'agy', requestA2);
+    assert(messageQueues.get('session-A')?.[0]?.text === 'A2 owned again',
+      'The owning request must receive exactly its own queued prompt');
+    assert((messageQueues.get('session-A') || []).length === 1,
+      'Another request\'s queued prompt must not migrate into this session');
+    assert((messageQueues.get('__pending_new_session__:agy') || [])[0]?.text === 'stale from cleared request',
+      'Items owned by a cleared request must stay on the welcome page');
+  }
+
+  // 3. F2 服务端：目录无效的 new_session 错误必须回带 requestId。
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-badcwd-requestid-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const port = await getFreePort();
+    const pass = 'BadCwdRequestId!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (m) => m.type === 'session_list');
+        ws.send(JSON.stringify({
+          type: 'new_session', agent: 'agy', cwd: path.join(root, 'missing-dir'), mode: 'yolo', requestId: 'new-test-42',
+        }));
+        const err = await nextMessage(messages, ws, (m) => m.type === 'error' && /工作目录不存在/.test(m.message || ''));
+        assert(err.requestId === 'new-test-42',
+          `The cwd rejection must echo the creation request id (got ${err.requestId})`);
+        ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 4. F3：普通消息在等旧网关模型目录期间，另一个标签页已经切了网关并改了
+  //    模型（界面已提示成功）。收尾重读后不能把这三项覆盖回旧值。
+  {
+    const apirouterServer = await startModelServer(['claude-shared-model'], 1500);
+    // 切网关时会话模型仍是 claude-shared-model，目标网关必须也能解析它，
+    // 否则切换本身会被模型校验拒掉，走不到“收尾覆盖”这一段。
+    const llmproxyServer = await startModelServer(['claude-shared-model', 'claude-llm-model'], 100);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-message-snapshot-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const sessionId = 'claude-message-snapshot';
+    fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
+      id: sessionId,
+      title: 'message snapshot',
+      titleSource: 'prompt',
+      created: '2026-12-01T00:00:00.000Z',
+      updated: '2026-12-01T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-shared-model',
+      codexGateway: 'direct-apirouter',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+    }, null, 2));
+
+    const port = await getFreePort();
+    const pass = 'MessageSnapshot!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${apirouterServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${llmproxyServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const sender = await connectWs(port, pass);
+        await nextMessage(sender.messages, sender.ws, (m) => m.type === 'session_list');
+        const switcher = await connectWs(port, pass);
+        await nextMessage(switcher.messages, switcher.ws, (m) => m.type === 'session_list');
+        sender.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(sender.messages, sender.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+
+        // 发送开始等 APIRouter 模型目录（1.5s）。
+        sender.ws.send(JSON.stringify({
+          type: 'message', text: 'prompt sent while catalog loads', sessionId, agent: 'claude', mode: 'yolo',
+        }));
+        await sleep(200);
+        // 等待期间另一个标签页切到 llmproxy（100ms）、改模型、改 effort。
+        switcher.ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId, gateway: 'direct-llmproxy' }));
+        await nextMessage(switcher.messages, switcher.ws,
+          (m) => m.type === 'session_gateway' && m.sessionId === sessionId, 15000);
+        switcher.ws.send(JSON.stringify({ type: 'message', text: '/model claude-llm-model', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(switcher.messages, switcher.ws,
+          (m) => m.type === 'model_changed' && m.model === 'claude-llm-model', 15000);
+        switcher.ws.send(JSON.stringify({ type: 'message', text: '/effort high', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(switcher.messages, switcher.ws,
+          (m) => m.type === 'effort_changed' && m.effort === 'high', 15000);
+
+        const done = await nextMessage(sender.messages, sender.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 20000);
+        assert(done.type === 'done', 'The message must still complete after the switch');
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(saved.codexGateway === 'direct-llmproxy',
+          `The gateway switched during the catalog wait must survive the writeback (got ${saved.codexGateway})`);
+        assert(saved.model === 'claude-llm-model',
+          `The model switched during the catalog wait must survive the writeback (got ${saved.model})`);
+        assert(saved.effort === 'high',
+          `The effort switched during the catalog wait must survive the writeback (got ${saved.effort})`);
+        assert(saved.messages.some((m) => m.role === 'user' && m.content === 'prompt sent while catalog loads'),
+          'The sent prompt must still be persisted');
+        sender.ws.close();
+        switcher.ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      apirouterServer.server.close();
+      llmproxyServer.server.close();
+    }
+  }
+
+  // 5. F4：/compact 在会话占用检查阶段被拒后，不能留下压缩标记去影响下一条
+  //    普通消息的收尾（否则普通消息也会收到「上下文压缩完成」并把成本扣成 0）。
+  {
+    const modelServer = await startModelServer(['claude-shared-model'], 2500);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-compact-rejected-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const readSpawnCount = makeSpawnCounter(path.join(logs, 'process.log'));
+    const sessionId = 'claude-compact-rejected';
+    fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
+      id: sessionId,
+      title: 'compact rejected',
+      titleSource: 'prompt',
+      created: '2026-12-01T00:00:00.000Z',
+      updated: '2026-12-01T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-shared-model',
+      codexGateway: 'direct-apirouter',
+      // /compact 要求会话已建立运行时上下文，所以要预置 claudeSessionId；
+      // 对应的原生 transcript 必须真实存在，否则普通消息会先被缺失预检拦住。
+      claudeSessionId: 'claude-runtime-compact-rejected',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+    }, null, 2));
+    createFakeClaudeHistory(home, {
+      sessionId: 'claude-runtime-compact-rejected',
+      projectDirName: 'tmp-project-compact-rejected',
+      prompt: 'earlier prompt',
+      answer: 'earlier answer',
+      cwd: home,
+    });
+
+    const port = await getFreePort();
+    const pass = 'CompactRejected!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        // 普通轮必须有非零成本，否则观察不到“被拒绝的 /compact 把它扣成 0”。
+        MOCK_CLAUDE_RESULT_COST: '0.001',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const tab = await connectWs(port, pass);
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
+        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        const spawnsBefore = readSpawnCount();
+
+        // 先让一条普通消息占住会话的待启动窗口（模型目录 2.5s）。
+        tab.ws.send(JSON.stringify({
+          type: 'message', text: 'ordinary prompt holding the pending window', sessionId, agent: 'claude', mode: 'yolo',
+        }));
+        await sleep(200);
+        // 此时 /compact 必须被「正在处理中」拒绝，且不留压缩标记。
+        tab.ws.send(JSON.stringify({ type: 'message', text: '/compact', sessionId, agent: 'claude', mode: 'yolo' }));
+        const rejected = await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'system_message' && /正在处理中/.test(m.message || ''), 10000);
+        assert(rejected, 'A /compact issued during the pending window must be rejected');
+
+        const done = await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 20000);
+        assert(done.type === 'done', 'The ordinary message must still complete');
+        // 普通消息的收尾不得按压缩轮处理。
+        await sleep(300);
+        assert(!tab.messages.some((m) => m.type === 'system_message' && /上下文压缩完成/.test(m.message || '')),
+          'A rejected /compact must not turn the ordinary turn into a compact completion');
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(Number(saved.totalCost || 0) > 0,
+          `The ordinary turn must keep its cost (got ${saved.totalCost})`);
+        assert(readSpawnCount() - spawnsBefore === 1,
+          `Only the ordinary message may spawn the CLI (got ${readSpawnCount() - spawnsBefore})`);
+        tab.ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      modelServer.server.close();
+    }
+  }
+
+  // 6. F5：最初模型不支持目标网关，等待期间另一个标签页换成一个两个网关都
+  //    支持的模型。旧代码拿旧模型的失败结论直接返回，合法切换被误拒。
+  {
+    const apirouterServer = await startModelServer(['claude-shared-model'], 100);
+    const llmproxyServer = await startModelServer(['claude-shared-model'], 1500);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-gateway-stale-reject-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const sessionId = 'claude-gateway-stale-reject';
+    fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
+      id: sessionId,
+      title: 'stale reject',
+      titleSource: 'prompt',
+      created: '2026-12-01T00:00:00.000Z',
+      updated: '2026-12-01T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-apirouter-only',
+      codexGateway: 'direct-apirouter',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+    }, null, 2));
+
+    const port = await getFreePort();
+    const pass = 'GatewayStaleReject!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ANTHROPIC_CUSTOM_MODEL_OPTION: '',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${apirouterServer.port}/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${llmproxyServer.port}/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const switcher = await connectWs(port, pass);
+        await nextMessage(switcher.messages, switcher.ws, (m) => m.type === 'session_list');
+        const modeler = await connectWs(port, pass);
+        await nextMessage(modeler.messages, modeler.ws, (m) => m.type === 'session_list');
+
+        // 切网关：llmproxy 校验 1.5s，此时模型 claude-apirouter-only 不在 llmproxy。
+        switcher.ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId, gateway: 'direct-llmproxy' }));
+        await sleep(200);
+        // 等待期间换成两边都有的模型（APIRouter 校验 100ms）。
+        modeler.ws.send(JSON.stringify({ type: 'message', text: '/model claude-shared-model', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(modeler.messages, modeler.ws,
+          (m) => m.type === 'model_changed' && m.model === 'claude-shared-model', 15000);
+
+        const settle = await nextMessage(switcher.messages, switcher.ws,
+          (m) => (m.type === 'error' && m.message) || m.type === 'session_gateway', 20000);
+        assert(settle.type === 'session_gateway',
+          `A switch revalidated against the new model must succeed (got ${settle.type}: ${settle.message || ''})`);
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(saved.codexGateway === 'direct-llmproxy',
+          `The revalidated switch must be saved (got ${saved.codexGateway})`);
+        assert(saved.model === 'claude-shared-model',
+          `The model chosen during the switch must be kept (got ${saved.model})`);
+        switcher.ws.close();
+        modeler.ws.close();
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      apirouterServer.server.close();
+      llmproxyServer.server.close();
+    }
+  }
+
+  // 7. D1：RUNTIME.md 承诺 CLI 启动前停止不留历史。让 Codex 的代理就绪一直
+  //    pending，在待启动窗口内停止：CLI 启动 0 次，历史也不能留下已取消的消息。
+  {
+    const proxyServer = http.createServer((req, res) => {
+      if (req.url !== '/health') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        version: 2,
+        routes: ['/apirouter/v1/responses', '/llmproxy/v1/responses', '/apirouter/v1/messages', '/llmproxy/v1/messages'],
+        upstreams: { apirouter: true, llmproxy: true },
+      }));
+    });
+    await new Promise((resolve, reject) => {
+      proxyServer.once('error', reject);
+      proxyServer.listen(0, '127.0.0.1', resolve);
+    });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-pending-stop-history-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    // 不返回健康响应的假代理：ensureReady 会一直轮询到 startupTimeout，
+    // 给待启动窗口留出稳定的 await 区间（真实场景是代理启动慢）。
+    const fakeProxyPath = path.join(root, 'fake_codex_api_proxy.py');
+    const fakeProxyPidFile = path.join(root, 'fake-proxy.pid');
+    const fakeProxyHitFile = path.join(root, 'fake-proxy.hit');
+    fs.writeFileSync(fakeProxyPath, [
+      'import sys, os, http.server',
+      'args = sys.argv[1:]',
+      'port = int(args[args.index("--port") + 1])',
+      'open(os.environ["FAKE_PROXY_PID_FILE"], "w").write(str(os.getpid()))',
+      'class H(http.server.BaseHTTPRequestHandler):',
+      '    def do_GET(self):',
+      '        open(os.environ["FAKE_PROXY_HIT_FILE"], "w").write(self.path)',
+      '        self.send_response(503)',
+      '        self.end_headers()',
+      '    def log_message(self, *a):',
+      '        pass',
+      'http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()',
+    ].join('\n'));
+    const readSpawnCount = makeSpawnCounter(path.join(logs, 'process.log'));
+    const sessionId = 'codex-pending-stop-history';
+    fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
+      id: sessionId,
+      title: 'codex pending stop',
+      titleSource: 'prompt',
+      created: '2026-12-01T00:00:00.000Z',
+      updated: '2026-12-01T00:00:00.000Z',
+      agent: 'codex',
+      model: 'gpt-5.5',
+      codexGateway: 'direct-apirouter',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+    }, null, 2));
+
+    const port = await getFreePort();
+    const pass = 'PendingStopHistory!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        CC_WEB_CODEX_PROXY_DISABLED: '0',
+        CC_WEB_CODEX_PROXY_PATH: fakeProxyPath,
+        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
+        // 独立端口，避免连到本机已在跑的 codex_api_proxy 而绕过假代理。
+        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
+        FAKE_PROXY_PID_FILE: fakeProxyPidFile,
+        FAKE_PROXY_HIT_FILE: fakeProxyHitFile,
+        APIROUTER_BASE_URL: `http://127.0.0.1:${proxyServer.address().port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${proxyServer.address().port}/llmproxy/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const tab = await connectWs(port, pass);
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
+        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        const spawnsBefore = readSpawnCount();
+
+        // proxy-apirouter 走代理，ensureReady 在待启动窗口里 await。
+        tab.ws.send(JSON.stringify({
+          type: 'set_session_gateway', sessionId, gateway: 'proxy-apirouter',
+        }));
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_gateway' && m.sessionId === sessionId, 15000);
+        tab.ws.send(JSON.stringify({
+          type: 'message', text: 'cancelled before the CLI starts', sessionId, agent: 'codex', mode: 'yolo',
+        }));
+        // 等到假代理真的收到健康检查再停止：固定 sleep 可能停在校验之前，
+        // 断言就变成“没进入待启动窗口也不会启动”，测不出落盘时序。
+        await waitForCondition(() => fs.existsSync(fakeProxyHitFile),
+          'The fake codex proxy must receive a health check before stop', 15000);
+        tab.ws.send(JSON.stringify({ type: 'abort' }));
+        const done = await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && (m.sessionId === sessionId || !m.sessionId), 30000);
+        assert(done.willContinue === false, 'A pending stop must reply willContinue=false');
+        assert(readSpawnCount() - spawnsBefore === 0,
+          `A stop before the CLI starts must not spawn anything (got ${readSpawnCount() - spawnsBefore})`);
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(!saved.messages.some((m) => m.role === 'user' && /cancelled before the CLI starts/.test(m.content || '')),
+          'A cancelled pending turn must not leave its user message in history');
+        tab.ws.close();
+      });
+    } finally {
+      try {
+        const fakePid = Number(fs.readFileSync(fakeProxyPidFile, 'utf8').trim());
+        if (fakePid) process.kill(fakePid, 'SIGKILL');
+      } catch {}
+      fs.rmSync(root, { recursive: true, force: true });
+      proxyServer.close();
+    }
+  }
+
+  // 8. R1：欢迎页首条 Codex 消息在等代理就绪时，session_info 必须标记运行中，
+  //    前端才会保留停止按钮；同一 WS 上被占用检查拒绝的第二条消息不能挤掉
+  //    第一条的取消 token（否则 abort 找不到它，第一条仍会启动 CLI）。
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-pending-first-turn-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const fakeProxyPath = path.join(root, 'fake_codex_api_proxy.py');
+    const fakeProxyPidFile = path.join(root, 'fake-proxy.pid');
+    const fakeProxyHitFile = path.join(root, 'fake-proxy.hit');
+    fs.writeFileSync(fakeProxyPath, [
+      'import sys, os, http.server',
+      'args = sys.argv[1:]',
+      'port = int(args[args.index("--port") + 1])',
+      'open(os.environ["FAKE_PROXY_PID_FILE"], "w").write(str(os.getpid()))',
+      'class H(http.server.BaseHTTPRequestHandler):',
+      '    def do_GET(self):',
+      '        open(os.environ["FAKE_PROXY_HIT_FILE"], "w").write(self.path)',
+      '        self.send_response(503)',
+      '        self.end_headers()',
+      '    def log_message(self, *a):',
+      '        pass',
+      'http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()',
+    ].join('\n'));
+    const readSpawnCount = makeSpawnCounter(path.join(logs, 'process.log'));
+    const port = await getFreePort();
+    const pass = 'PendingFirstTurn!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        CC_WEB_CODEX_PROXY_DISABLED: '0',
+        CC_WEB_CODEX_PROXY_PATH: fakeProxyPath,
+        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
+        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
+        FAKE_PROXY_PID_FILE: fakeProxyPidFile,
+        FAKE_PROXY_HIT_FILE: fakeProxyHitFile,
+        APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const tab = await connectWs(port, pass);
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
+        const requestId = 'first-pending-turn';
+        tab.ws.send(JSON.stringify({
+          type: 'message',
+          text: 'first turn waiting for the proxy',
+          agent: 'codex',
+          mode: 'yolo',
+          codexGateway: 'proxy-apirouter',
+          requestId,
+        }));
+        const info = await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'session_info' && m.requestId === requestId, 20000);
+        assert(info.isRunning === true,
+          'The first pending turn must report isRunning=true so the stop button stays visible');
+        const createdId = info.sessionId;
+        assert(createdId, 'The pending first turn must create a session');
+
+        // 同一 WS 的第二条消息被占用检查拒绝，不能覆盖第一条的取消入口。
+        tab.ws.send(JSON.stringify({
+          type: 'message', text: 'rejected second turn', sessionId: createdId, agent: 'codex', mode: 'yolo',
+        }));
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'error' && /正在处理中/.test(m.message || ''), 10000);
+
+        await waitForCondition(() => fs.existsSync(fakeProxyHitFile),
+          'The first turn must reach the codex proxy readiness check', 15000);
+        tab.ws.send(JSON.stringify({ type: 'abort' }));
+        const done = await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && (m.sessionId === createdId || !m.sessionId), 30000);
+        assert(done.willContinue === false, 'A pending stop must reply willContinue=false');
+        assert(readSpawnCount() === 0, 'The cancelled first turn must not spawn the CLI');
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${createdId}.json`), 'utf8'));
+        assert(!saved.messages.some((m) => m.role === 'user'),
+          'A cancelled pending first turn must not leave its user message in history');
+        tab.ws.close();
+      });
+    } finally {
+      try {
+        const fakePid = Number(fs.readFileSync(fakeProxyPidFile, 'utf8').trim());
+        if (fakePid) process.kill(fakePid, 'SIGKILL');
+      } catch {}
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 9. R1 前端：带 requestId 且 isRunning 的快照保留生成态（停止按钮），
+  //    没有该标记的快照仍然重置。
+  {
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+    const fnStart = appSource.indexOf('function resolveSnapshotGenerating');
+    const fnEnd = appSource.indexOf('function applySessionSnapshot', fnStart);
+    assert(fnStart >= 0 && fnEnd > fnStart, 'Could not locate resolveSnapshotGenerating in public/app.js');
+    const resolveSnapshotGenerating = new Function(
+      `${appSource.slice(fnStart, fnEnd)}; return resolveSnapshotGenerating;`)();
+    const kept = resolveSnapshotGenerating(
+      { sessionId: 'new-session-id', isRunning: true },
+      { keepGenerating: true },
+      { isGenerating: true, currentSessionId: null },
+    );
+    assert(kept.keepGenerating === true && kept.preserveStreaming === false,
+      'A pending first turn snapshot must keep the generating state (stop button visible)');
+    const reset = resolveSnapshotGenerating(
+      { sessionId: 'other-session', isRunning: true },
+      { keepGenerating: false },
+      { isGenerating: true, currentSessionId: null },
+    );
+    assert(reset.keepGenerating === false,
+      'A snapshot without keepGenerating must not keep another request running');
+  }
+
+  console.log('Review round 7 checks passed.');
+}
+
+async function testReviewRound8Checks() {
+  const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+
+  const writeFakeProxy = (root) => {
+    const script = path.join(root, 'fake_codex_api_proxy.py');
+    const pidFile = path.join(root, 'fake-proxy.pid');
+    const hitFile = path.join(root, 'fake-proxy.hit');
+    const okFile = path.join(root, 'fake-proxy.ok');
+    fs.writeFileSync(script, [
+      'import sys, os, json, http.server',
+      'args = sys.argv[1:]',
+      'port = int(args[args.index("--port") + 1])',
+      'open(os.environ["FAKE_PROXY_PID_FILE"], "w").write(str(os.getpid()))',
+      'ok_file = os.environ.get("FAKE_PROXY_OK_FILE", "")',
+      'body = json.dumps({"ok": True, "version": 2, "routes": ["/apirouter/v1/responses", "/llmproxy/v1/responses", "/apirouter/v1/messages", "/llmproxy/v1/messages"], "upstreams": {"apirouter": True, "llmproxy": True}}).encode()',
+      'class H(http.server.BaseHTTPRequestHandler):',
+      '    def do_GET(self):',
+      '        with open(os.environ["FAKE_PROXY_HIT_FILE"], "a") as f:',
+      '            f.write(self.path + "\\n")',
+      '        if ok_file and os.path.exists(ok_file):',
+      '            self.send_response(200)',
+      '            self.send_header("Content-Type", "application/json")',
+      '            self.send_header("Content-Length", str(len(body)))',
+      '            self.end_headers()',
+      '            self.wfile.write(body)',
+      '        else:',
+      '            self.send_response(503)',
+      '            self.end_headers()',
+      '    def log_message(self, *a):',
+      '        pass',
+      'http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()',
+    ].join('\n'));
+    return { script, pidFile, hitFile, okFile };
+  };
+
+  const readProxyHits = (hitFile) => (
+    fs.existsSync(hitFile)
+      ? fs.readFileSync(hitFile, 'utf8').trim().split('\n').filter(Boolean).length
+      : 0
+  );
+
+  const stopFakeProxy = (pidFile) => {
+    try {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      if (pid) process.kill(pid, 'SIGKILL');
+    } catch {}
+  };
+
+  const writeCodexSession = (sess, home, sessionId, gateway) => {
+    fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
+      id: sessionId,
+      title: 'round 8 codex',
+      titleSource: 'prompt',
+      created: '2026-12-02T00:00:00.000Z',
+      updated: '2026-12-02T00:00:00.000Z',
+      agent: 'codex',
+      model: 'gpt-5.5',
+      codexGateway: gateway,
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+    }, null, 2));
+  };
+
+  const readSpawns = (logPath, sessionId) => {
+    if (!fs.existsSync(logPath)) return [];
+    return fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean)
+      .map((line) => {
+        try { return JSON.parse(line); } catch { return null; }
+      })
+      .filter((entry) => entry?.event === 'process_spawn' && entry.sessionId === sessionId.slice(0, 8));
+  };
+
+  // 1. R8-5：输入框已有 3 张图 + 队列项 2 张时取回，必须报错并整条保留；
+  //    2 张 + 2 张（正好 4 张）才允许取回，附件带 reuse 放回输入框。
+  {
+    const start = appSource.indexOf('function reclaimQueuedMessage');
+    const end = appSource.indexOf('function renderMessageQueue', start);
+    assert(start >= 0 && end > start, 'Could not locate reclaimQueuedMessage in public/app.js');
+    const errors = [];
+    const queue = new Map([['queue-key', [{
+      id: 'queued-1',
+      text: 'queued text',
+      attachments: [{ id: 'att-4' }, { id: 'att-5' }],
+    }]]]);
+    const msgInput = { value: '', focus() {} };
+    const api = new Function(
+      'messageQueues', 'pendingAttachments', 'uploadingAttachments', 'appendError', 'msgInput',
+      'renderPendingAttachments', 'cleanupMessageQueue', 'renderMessageQueue', 'autoResize',
+      `${appSource.slice(start, end)}
+return { reclaimQueuedMessage, getAttachments: () => pendingAttachments, setAttachments: (value) => { pendingAttachments = value; } };`,
+    )(queue, [{ id: 'att-1' }, { id: 'att-2' }, { id: 'att-3' }], [],
+      (message) => errors.push(message), msgInput, () => {}, () => {}, () => {}, () => {});
+
+    api.reclaimQueuedMessage('queue-key', 'queued-1');
+    assert(errors.length === 1 && /超过 4 张/.test(errors[0] || ''),
+      'Reclaiming 2 images into a 3-image composer must be rejected');
+    assert((queue.get('queue-key') || []).length === 1,
+      'A rejected reclaim must keep the queued item in the queue');
+    assert(api.getAttachments().length === 3,
+      'A rejected reclaim must not change the composer attachments');
+
+    api.setAttachments([{ id: 'att-1' }, { id: 'att-2' }]);
+    api.reclaimQueuedMessage('queue-key', 'queued-1');
+    assert((queue.get('queue-key') || []).length === 0,
+      'A reclaim that fits the 4-image limit must remove the queued item');
+    const joined = api.getAttachments();
+    assert(joined.length === 4 && joined.slice(2).every((item) => item.reuse === true),
+      'Reclaimed images must join the composer with reuse markers');
+    assert(msgInput.value === 'queued text', 'A reclaimed message text must move back into the composer');
+  }
+
+  // 2. S8-2：turn.started / turn.completed 同批读取时窗口为 0ms，速度必须回退到
+  //    进程时长，而不是算出 0 并让前端显示 `--`。
+  {
+    const serverSource = fs.readFileSync(path.join(REPO_DIR, 'server.js'), 'utf8');
+    const start = serverSource.indexOf('function completedTurnStats');
+    const end = serverSource.indexOf('function firstChangedMessageIndex', start);
+    assert(start >= 0 && end > start, 'Could not locate completedTurnStats in server.js');
+    const { createTurnStats } = require('../lib/turn-stats');
+    const normalizeAgent = (agent) => (
+      agent === 'claude' || agent === 'codex' || agent === 'agy' ? agent : 'claude'
+    );
+    const completedTurnStats = new Function('normalizeAgent', 'createTurnStats',
+      `${serverSource.slice(start, end)}\nreturn completedTurnStats;`)(normalizeAgent, createTurnStats);
+    const stats = completedTurnStats({
+      agent: 'codex',
+      lastUsage: { input_tokens: 8, output_tokens: 120 },
+      startedAtMs: 1000,
+      turnStartedAtMs: 5000,
+      turnEndedAtMs: 5000,
+    }, 5000);
+    assert(stats, 'A completed codex turn with usage must produce turn stats');
+    assert(stats.durationMs === 4000,
+      `A 0ms turn window must fall back to the process window (got ${stats.durationMs})`);
+    assert(stats.durationSource === 'process_wall_time',
+      `The fallback duration source must be process_wall_time (got ${stats.durationSource})`);
+    assert(stats.outputTokensPerSecond > 0,
+      'The fallback duration must yield a measurable token rate instead of 0');
+  }
+
+  // 3. R8-3 / R8-4 前端分支：busy 错误只提示、不结束当前轮；取消/启动失败
+  //    必须丢弃含临时用户气泡的缓存快照。
+  {
+    const busyIndex = appSource.indexOf("if (msg.reason === 'busy') {");
+    assert(busyIndex >= 0, 'The error handler must ignore a busy rejection');
+    const resetIndex = appSource.indexOf('if (msg.resetHistory)', busyIndex);
+    assert(resetIndex > busyIndex,
+      'The busy branch must return before the generic error path clears the running turn');
+    assert(/if \(msg\.cancelled && doneSessionId && !staleCancelledInView\) \{[\s\S]{0,300}invalidateSessionCache\(doneSessionId\)/.test(appSource),
+      'A cancelled turn must invalidate the cached snapshot containing its temporary user bubble');
+    assert(/if \(msg\.resetHistory\) \{[\s\S]{0,2200}invalidateSessionCache\(errorSessionId\)/.test(appSource),
+      'A failed spawn (resetHistory) must invalidate the cached snapshot containing its temporary user bubble');
+  }
+
+  // 4. R8-1 + R8-3：等待代理就绪时重连，新 WS 的列表/快照仍须标运行中并能取消；
+  //    同一 WS 的第二条消息只提示忙，不能挤掉第一条的取消入口。
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round8-reconnect-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const proxy = writeFakeProxy(root);
+    const logPath = path.join(logs, 'process.log');
+    const sessionId = 'round8-reconnect-pending';
+    writeCodexSession(sess, home, sessionId, 'proxy-apirouter');
+    const port = await getFreePort();
+    const pass = 'Round8Reconnect!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        CC_WEB_CODEX_PROXY_DISABLED: '0',
+        CC_WEB_CODEX_PROXY_PATH: proxy.script,
+        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
+        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
+        FAKE_PROXY_PID_FILE: proxy.pidFile,
+        FAKE_PROXY_HIT_FILE: proxy.hitFile,
+        FAKE_PROXY_OK_FILE: proxy.okFile,
+        APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const first = await connectWs(port, pass);
+        await nextMessage(first.messages, first.ws, (m) => m.type === 'session_list');
+        first.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(first.messages, first.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        first.ws.send(JSON.stringify({
+          type: 'message', text: 'pending across reconnect', sessionId, agent: 'codex', mode: 'yolo',
+        }));
+        await waitForCondition(() => fs.existsSync(proxy.hitFile),
+          'The pending turn must reach the codex proxy readiness check', 15000);
+
+        first.ws.send(JSON.stringify({
+          type: 'message', text: 'busy second message', sessionId, agent: 'codex', mode: 'yolo',
+        }));
+        const busy = await nextMessage(first.messages, first.ws,
+          (m) => m.type === 'error' && /正在处理中/.test(m.message || ''), 10000);
+        assert(busy.reason === 'busy',
+          'A second message rejected by the occupancy check must carry reason=busy');
+
+        const second = await connectWs(port, pass);
+        await nextMessage(second.messages, second.ws, (m) => m.type === 'session_list');
+        second.ws.send(JSON.stringify({ type: 'list_sessions' }));
+        await nextMessage(second.messages, second.ws,
+          (m) => m.type === 'session_list' && (m.sessions || []).some((item) => (
+            item.id === sessionId && item.isRunning === true
+          )), 10000);
+        second.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        const info = await nextMessage(second.messages, second.ws,
+          (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        assert(info.isRunning === true,
+          'After reconnecting, a pending session must still report isRunning=true');
+
+        second.ws.send(JSON.stringify({ type: 'abort' }));
+        const done = await nextMessage(first.messages, first.ws,
+          (m) => m.type === 'done' && (m.sessionId === sessionId || !m.sessionId), 30000);
+        assert(done.willContinue === false, 'A pending stop must reply willContinue=false');
+        assert(done.cancelled === true,
+          'A pending stop must mark done as cancelled so the client drops the optimistic bubble');
+        assert(readSpawns(logPath, sessionId).length === 0,
+          'A stop issued from the reconnected page must prevent the pending CLI spawn');
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(!saved.messages.some((m) => m.role === 'user'),
+          'A cancelled pending turn must not leave its user message in history');
+
+        second.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        const settled = await nextMessage(second.messages, second.ws,
+          (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        assert(settled.isRunning === false,
+          'After the pending turn is cancelled the session must report idle again');
+        first.ws.close();
+        second.ws.close();
+      });
+    } finally {
+      stopFakeProxy(proxy.pidFile);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 5. S8-1：走真实的停止按钮回调（不是直接发 abort），并让假代理在取消后
+  //    变为健康，覆盖「就绪校验通过但检查点已取消、仍不得 spawn」的竞态。
+  {
+    const abortStart = appSource.indexOf("abortBtn.addEventListener('click', () => {");
+    const arrowStart = appSource.indexOf('() => {', abortStart);
+    const arrowEnd = appSource.indexOf('\n  });', arrowStart);
+    assert(abortStart >= 0 && arrowStart > abortStart && arrowEnd > arrowStart,
+      'Could not locate the abort button click handler in public/app.js');
+    const clickAbort = new Function('pauseActiveMessageQueue', 'send',
+      appSource.slice(arrowStart + '() => {'.length, arrowEnd));
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round8-abort-button-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const proxy = writeFakeProxy(root);
+    const logPath = path.join(logs, 'process.log');
+    const sessionId = 'round8-abort-button-race';
+    writeCodexSession(sess, home, sessionId, 'proxy-apirouter');
+    const port = await getFreePort();
+    const pass = 'Round8AbortButton!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        CC_WEB_CODEX_PROXY_DISABLED: '0',
+        CC_WEB_CODEX_PROXY_PATH: proxy.script,
+        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
+        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
+        FAKE_PROXY_PID_FILE: proxy.pidFile,
+        FAKE_PROXY_HIT_FILE: proxy.hitFile,
+        FAKE_PROXY_OK_FILE: proxy.okFile,
+        APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const tab = await connectWs(port, pass);
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
+        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        tab.ws.send(JSON.stringify({
+          type: 'message', text: 'abort from the real button', sessionId, agent: 'codex', mode: 'yolo',
+        }));
+        await waitForCondition(() => fs.existsSync(proxy.hitFile),
+          'The pending turn must reach the codex proxy readiness check', 15000);
+        const hitsBeforeAbort = readProxyHits(proxy.hitFile);
+
+        let paused = '';
+        clickAbort((message) => { paused = message; }, (payload) => tab.ws.send(JSON.stringify(payload)));
+        assert(/已停止当前任务/.test(paused),
+          'The abort button must pause the message queue through pauseActiveMessageQueue');
+        fs.writeFileSync(proxy.okFile, '1');
+        await waitForCondition(() => readProxyHits(proxy.hitFile) > hitsBeforeAbort,
+          'The fake proxy must be polled again after it becomes healthy', 15000);
+
+        const done = await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && (m.sessionId === sessionId || !m.sessionId), 30000);
+        assert(done.cancelled === true,
+          'Stopping through the UI must still mark the pending done as cancelled');
+        assert(readSpawns(logPath, sessionId).length === 0,
+          'A healthy readiness check after the cancel checkpoint must not spawn the CLI');
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(!saved.messages.some((m) => m.role === 'user'),
+          'A turn cancelled by the stop button must not leave its user message in history');
+        tab.ws.close();
+      });
+    } finally {
+      stopFakeProxy(proxy.pidFile);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 6. R8-2：自动 /compact 还在飞行中时 /clear，旧的重放标记必须一起清掉；
+  //    清空后发的新消息正常完成，不能再出现清空前提示的重放。
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round8-clear-compact-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const logPath = path.join(logs, 'process.log');
+    const port = await getFreePort();
+    const pass = 'Round8ClearCompact!123';
+    const sessionId = 'round8-clear-compact';
+    const claudeSessionId = 'round8-clear-compact-transcript';
+    const mockStatePath = path.join(os.tmpdir(), `cc-web-mock-claude-${claudeSessionId}.json`);
+    try { fs.unlinkSync(mockStatePath); } catch {}
+    // 自动压缩续跑前会先检查 --resume 指向的原生 transcript；首条消息直接触发
+    // 超限时 mock 不写 transcript，续跑会被恢复弹窗拦截。预置一份让它通过预检。
+    createFakeClaudeHistory(home, {
+      sessionId: claudeSessionId,
+      projectDirName: 'tmp-round8-clear-compact',
+      prompt: 'pre-clear transcript prompt',
+      answer: 'pre-clear transcript answer',
+      cwd: home,
+    });
+    fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
+      id: sessionId,
+      title: 'round 8 clear compact',
+      titleSource: 'prompt',
+      created: '2026-12-02T00:00:00.000Z',
+      updated: '2026-12-02T00:00:00.000Z',
+      agent: 'claude',
+      model: 'claude-sonnet-5-5',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+      claudeSessionId,
+    }, null, 2));
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        // 让自动 /compact 停留在飞行中，给 /clear 留出稳定的时间窗口。
+        MOCK_CLAUDE_COMPACT_DELAY_MS: '5000',
+      }, async () => {
+        const tab = await connectWs(port, pass);
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
+        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'session_info' && m.sessionId === sessionId, 20000);
+        tab.ws.send(JSON.stringify({
+          type: 'message',
+          text: 'trigger claude context limit',
+          sessionId,
+          agent: 'claude',
+          mode: 'yolo',
+        }));
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'system_message' && /自动执行 \/compact/.test(m.message || ''), 20000);
+        await waitForCondition(() => readSpawns(logPath, sessionId).length >= 2,
+          'The auto compact process must be spawned and still in flight', 20000);
+
+        tab.ws.send(JSON.stringify({
+          type: 'message', text: '/clear', sessionId, agent: 'claude', mode: 'yolo',
+        }));
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'session_info' && m.sessionId === sessionId
+            && Array.isArray(m.messages) && m.messages.length === 0, 20000);
+
+        tab.ws.send(JSON.stringify({
+          type: 'message', text: 'fresh prompt after clear', sessionId, agent: 'claude', mode: 'yolo',
+        }));
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'text_delta' && /fresh prompt after clear/.test(m.text || ''), 20000);
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 30000);
+        await sleep(600);
+
+        assert(!tab.messages.some((m) => (
+          m.type === 'text_delta' && /trigger claude context limit/.test(m.text || '')
+        )), '/clear must drop the pre-clear prompt waiting to be replayed');
+        assert(!tab.messages.some((m) => (
+          m.type === 'system_message' && /已自动按压缩计划继续执行/.test(m.message || '')
+        )), '/clear must not let the old auto-compact chain resume after the clear');
+        assert(readSpawns(logPath, sessionId).length === 3,
+          `After /clear only the new message may spawn (expected fail+compact+new = 3, got ${readSpawns(logPath, sessionId).length})`);
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        const userTexts = (saved.messages || []).filter((m) => m.role === 'user').map((m) => m.content);
+        assert(userTexts.length === 1 && userTexts[0] === 'fresh prompt after clear',
+          `The cleared session must only contain the new user message (got ${JSON.stringify(userTexts)})`);
+        tab.ws.close();
+      });
+    } finally {
+      try { fs.unlinkSync(mockStatePath); } catch {}
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 7. R8-6：等待旧代理就绪期间切换网关，本轮仍按提交时的网关校验和启动，
+  //    磁盘上保留新选择；下一次请求才使用新网关。
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round8-gateway-snapshot-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const proxy = writeFakeProxy(root);
+    const logPath = path.join(logs, 'process.log');
+    const sessionId = 'round8-gateway-snapshot';
+    writeCodexSession(sess, home, sessionId, 'proxy-apirouter');
+    const port = await getFreePort();
+    const pass = 'Round8GatewaySnapshot!123';
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: cfg,
+        CC_WEB_SESSIONS_DIR: sess,
+        CC_WEB_LOGS_DIR: logs,
+        HOME: home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        CC_WEB_CODEX_PROXY_DISABLED: '0',
+        CC_WEB_CODEX_PROXY_PATH: proxy.script,
+        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
+        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
+        FAKE_PROXY_PID_FILE: proxy.pidFile,
+        FAKE_PROXY_HIT_FILE: proxy.hitFile,
+        FAKE_PROXY_OK_FILE: proxy.okFile,
+        APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
+        APIROUTER_API_KEY: 'sk-api-unit',
+        // 新网关的 base URL 带唯一标记，用来断言本轮没有误用它。
+        LLMPROXY_BASE_URL: 'http://127.0.0.1:9/new-gateway-marker/v1',
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const tab = await connectWs(port, pass);
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
+        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        tab.ws.send(JSON.stringify({
+          type: 'message', text: 'gateway fixed before readiness', sessionId, agent: 'codex', mode: 'yolo',
+        }));
+        await waitForCondition(() => fs.existsSync(proxy.hitFile),
+          'The pending turn must reach the old gateway readiness check', 15000);
+
+        tab.ws.send(JSON.stringify({
+          type: 'set_session_gateway', sessionId, gateway: 'direct-llmproxy',
+        }));
+        const switched = await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'session_gateway' && m.sessionId === sessionId, 15000);
+        assert(switched.codexGateway === 'direct-llmproxy',
+          'The gateway switch made while pending must be saved for the next request');
+
+        fs.writeFileSync(proxy.okFile, '1');
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 30000);
+
+        const spawns = readSpawns(logPath, sessionId);
+        assert(spawns.length === 1,
+          `The pending turn must spawn exactly once (got ${spawns.length})`);
+        const args = String(spawns[0].args || '');
+        assert(args.includes('/apirouter/v1'),
+          `The in-flight turn must keep the gateway chosen at submit time (args: ${args})`);
+        assert(!args.includes('new-gateway-marker'),
+          `A gateway switched during readiness must not affect the current turn (args: ${args})`);
+        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
+        assert(saved.codexGateway === 'direct-llmproxy',
+          `The new gateway choice must stay persisted on disk (got ${saved.codexGateway})`);
+        tab.ws.close();
+      });
+    } finally {
+      stopFakeProxy(proxy.pidFile);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  console.log('Review round 8 checks passed.');
+}
+
+async function testReviewRound9Checks() {
+  const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+
+  const writeFakeProxy = (root) => {
+    const script = path.join(root, 'fake_codex_api_proxy.py');
+    const pidFile = path.join(root, 'fake-proxy.pid');
+    const hitFile = path.join(root, 'fake-proxy.hit');
+    const okFile = path.join(root, 'fake-proxy.ok');
+    fs.writeFileSync(script, [
+      'import sys, os, json, http.server',
+      'args = sys.argv[1:]',
+      'port = int(args[args.index("--port") + 1])',
+      'open(os.environ["FAKE_PROXY_PID_FILE"], "w").write(str(os.getpid()))',
+      'ok_file = os.environ.get("FAKE_PROXY_OK_FILE", "")',
+      'body = json.dumps({"ok": True, "version": 2, "routes": ["/apirouter/v1/responses", "/llmproxy/v1/responses", "/apirouter/v1/messages", "/llmproxy/v1/messages"], "upstreams": {"apirouter": True, "llmproxy": True}}).encode()',
+      'class H(http.server.BaseHTTPRequestHandler):',
+      '    def do_GET(self):',
+      '        with open(os.environ["FAKE_PROXY_HIT_FILE"], "a") as f:',
+      '            f.write(self.path + "\\n")',
+      '        ok_file = os.environ.get("FAKE_PROXY_OK_FILE", "")',
+      '        if ok_file and os.path.exists(ok_file):',
+      '            self.send_response(200)',
+      '            self.send_header("Content-Type", "application/json")',
+      '            self.send_header("Content-Length", str(len(body)))',
+      '            self.end_headers()',
+      '            self.wfile.write(body)',
+      '        else:',
+      '            self.send_response(503)',
+      '            self.end_headers()',
+      '    def log_message(self, *a):',
+      '        pass',
+      'http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()',
+    ].join('\n'));
+    return { script, pidFile, hitFile, okFile };
+  };
+
+  const readProxyHits = (hitFile) => (
+    fs.existsSync(hitFile)
+      ? fs.readFileSync(hitFile, 'utf8').trim().split('\n').filter(Boolean).length
+      : 0
+  );
+
+  const stopFakeProxy = (pidFile) => {
+    try {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      if (pid) process.kill(pid, 'SIGKILL');
+    } catch {}
+  };
+
+  const writeSession = (sess, home, sessionId, fields) => {
+    // fields.gateway 只用来填真实的会话字段 codexGateway；不能把 gateway 这个
+    // 不存在的键也写进会话文件，否则用例同时写了两份路由来源。
+    const { gateway, ...rest } = fields;
+    fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
+      id: sessionId,
+      title: `round 9 ${fields.agent}`,
+      titleSource: 'prompt',
+      created: '2026-12-02T00:00:00.000Z',
+      updated: '2026-12-02T00:00:00.000Z',
+      model: fields.agent === 'codex' ? 'gpt-5.5' : 'claude-model-one',
+      codexGateway: gateway,
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: home,
+      ...rest,
+    }, null, 2));
+  };
+
+  const readSpawns = (logPath, sessionId) => {
+    if (!fs.existsSync(logPath)) return [];
+    return fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean)
+      .map((line) => {
+        try { return JSON.parse(line); } catch { return null; }
+      })
+      .filter((entry) => entry?.event === 'process_spawn' && entry.sessionId === sessionId.slice(0, 8));
+  };
+
+  const readSavedSession = (sess, sessionId) => (
+    JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'))
+  );
+
+  const startProxyServer = async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round9-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    const proxy = writeFakeProxy(root);
+    const port = await getFreePort();
+    return {
+      root, cfg, sess, logs, home, proxy, port, logPath: path.join(logs, 'process.log'),
+    };
+  };
+
+  const proxyEnv = async (proxy) => ({
+    CC_WEB_CODEX_PROXY_DISABLED: '0',
+    CC_WEB_CODEX_PROXY_PATH: proxy.script,
+    CC_WEB_PYTHON_PATH: '/usr/bin/python3',
+    CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
+    FAKE_PROXY_PID_FILE: proxy.pidFile,
+    FAKE_PROXY_HIT_FILE: proxy.hitFile,
+    FAKE_PROXY_OK_FILE: proxy.okFile,
+    APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
+    APIROUTER_API_KEY: 'sk-api-unit',
+    LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
+    LLMPROXY_API_KEY: 'sk-llm-unit',
+  });
+
+  // 1. R9-6：上传中的图片同样占 4 张上限。2 张已就绪 + 1 张上传中时取回 2 张
+  //    必须报错并保留队列项；上传完成后也不会出现界面 5 张、服务端只发 4 张。
+  {
+    const start = appSource.indexOf('function reclaimQueuedMessage');
+    const end = appSource.indexOf('function renderMessageQueue', start);
+    assert(start >= 0 && end > start, 'Could not locate reclaimQueuedMessage in public/app.js');
+    const errors = [];
+    const queue = new Map([['uploading-key', [{
+      id: 'queued-uploading-1',
+      text: 'queued uploading text',
+      attachments: [{ id: 'att-4' }, { id: 'att-5' }],
+    }]]]);
+    const msgInput = { value: '', focus() {} };
+    const api = new Function(
+      'messageQueues', 'pendingAttachments', 'uploadingAttachments', 'appendError', 'msgInput',
+      'renderPendingAttachments', 'cleanupMessageQueue', 'renderMessageQueue', 'autoResize',
+      `${appSource.slice(start, end)}
+return { reclaimQueuedMessage, getAttachments: () => pendingAttachments };`,
+    )(queue, [{ id: 'att-1' }, { id: 'att-2' }], [{ id: 'att-uploading' }],
+      (message) => errors.push(message), msgInput, () => {}, () => {}, () => {}, () => {});
+
+    api.reclaimQueuedMessage('uploading-key', 'queued-uploading-1');
+    assert(errors.length === 1 && /超过 4 张/.test(errors[0] || ''),
+      'Reclaiming 2 images while 1 is still uploading must be rejected');
+    assert((queue.get('uploading-key') || []).length === 1,
+      'A reclaim rejected because of an in-flight upload must keep the queued item');
+    assert(api.getAttachments().length === 2,
+      'A rejected reclaim must not change the ready attachments');
+  }
+
+  // 2. S9-2：有 usage 但缺轮次开始/结束时间时，不能把 Number(null)=0 当成起点；
+  //    4 秒的进程必须记录 4000ms 并给出正常速度。
+  {
+    const serverSource = fs.readFileSync(path.join(REPO_DIR, 'server.js'), 'utf8');
+    const start = serverSource.indexOf('function completedTurnStats');
+    const end = serverSource.indexOf('function firstChangedMessageIndex', start);
+    assert(start >= 0 && end > start, 'Could not locate completedTurnStats in server.js');
+    const { createTurnStats } = require('../lib/turn-stats');
+    const normalizeAgent = (agent) => (
+      agent === 'claude' || agent === 'codex' || agent === 'agy' ? agent : 'claude'
+    );
+    const completedTurnStats = new Function('normalizeAgent', 'createTurnStats',
+      `${serverSource.slice(start, end)}\nreturn completedTurnStats;`)(normalizeAgent, createTurnStats);
+    const stats = completedTurnStats({
+      agent: 'codex',
+      lastUsage: { input_tokens: 9, output_tokens: 160 },
+      startedAtMs: 1000,
+      turnStartedAtMs: null,
+      turnEndedAtMs: null,
+    }, 5000);
+    assert(stats, 'A completed turn with usage must still produce stats without turn timestamps');
+    assert(stats.durationMs === 4000,
+      `Missing turn timestamps must fall back to the 4s process window (got ${stats.durationMs})`);
+    assert(stats.durationSource === 'process_wall_time',
+      `Missing turn timestamps must use process_wall_time (got ${stats.durationSource})`);
+    assert(stats.outputTokensPerSecond > 0,
+      'A 4s process window must yield a measurable token rate instead of a 1970-based value');
+  }
+
+  // 3. R9-1 / R9-5：前端必须用待启动快照拉起生成态，并让 busy 回执按 requestId
+  //    只撤销被拒的那次请求；停止按钮与草稿都不能被同一会话里正在跑的另一轮带走。
+  {
+    assert(/if \(msg\.isRunning === true && !isGenerating\) startGenerating\(\);/.test(appSource),
+      'A pending session snapshot must start the generating state on an idle page');
+    const sendIndex = appSource.indexOf("} else {\n      // 已有会话也带 requestId");
+    assert(sendIndex >= 0,
+      'A message for an existing session must generate a requestId');
+    assert(/activeTurnRequestId = requestId;/.test(appSource),
+      'Sending a message must bind the current turn requestId');
+    assert(/const requestId = newClientRequestId\(\);\s*\n\s*activeTurnRequestId = requestId;/.test(appSource),
+      'Dispatching a queued message must also bind a requestId');
+    assert(/if \(rejectedRequestId[\s\S]{0,220}rejectedRequestId === activeTurnRequestId \|\| rejectedRequestId === localPendingRequestId\)/.test(appSource),
+      'A busy rejection must only be consumed by the request that produced it');
+    assert(/if \(msg\.reason === 'busy'\) \{[\s\S]{0,2600}invalidateSessionCache\(msg\.sessionId\)[\s\S]{0,240}openSession\(msg\.sessionId, \{ forceSync: true, blocking: false \}\)/.test(appSource),
+      'A busy rejection for this turn must drop the optimistic bubble by invalidating and reloading');
+    const finishStart = appSource.indexOf('function finishGenerating');
+    const finishEnd = appSource.indexOf('function scheduleRender', finishStart);
+    assert(/activeTurnRequestId = '';/.test(appSource.slice(finishStart, finishEnd)),
+      'finishGenerating must clear the active turn requestId');
+  }
+
+  // 慢速模型目录：Claude 的网关/模型校验会 await 这份目录，用来制造可控的
+  // 「请求已占用会话、CLI 尚未启动」窗口，比依赖代理 10 秒启动超时稳定。
+  const startSlowModelServer = async (delayMs) => {
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      requests.push(req.url);
+      setTimeout(() => {
+        if (res.destroyed) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'claude-model-one' }, { id: 'claude-model-two' }] }));
+      }, delayMs);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return {
+      port: server.address().port,
+      requests,
+      close: () => new Promise((resolve) => server.close(resolve)),
+    };
+  };
+
+  // 4. R9-2：同一 WS 从待启动的 A 切到同样待启动的 B，在 B 点停止只能取消 B；
+  //    A 在窗口结束后仍须正常启动。
+  {
+    const env = await startProxyServer();
+    const modelServer = await startSlowModelServer(4000);
+    const sessionA = 'r9aborta-pending-session';
+    const sessionB = 'r9abortb-pending-session';
+    writeSession(env.sess, env.home, sessionA, { agent: 'claude', gateway: 'direct-apirouter' });
+    writeSession(env.sess, env.home, sessionB, { agent: 'claude', gateway: 'direct-apirouter' });
+    const pass = 'Round9PendingAbort!123';
+    try {
+      await withServer({
+        PORT: String(env.port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        // S10-1 / S11-1：两个页面各自提交 A、B；A 的页面再切到 B 后点停止，
+        // 用来验证停止归属按“当前挂载会话”而不是“该 WS 上残留的旧 token”。
+        const tabA = await connectWs(env.port, pass);
+        await nextMessage(tabA.messages, tabA.ws, (m) => m.type === 'session_list');
+        tabA.ws.send(JSON.stringify({ type: 'load_session', sessionId: sessionA }));
+        await nextMessage(tabA.messages, tabA.ws, (m) => m.type === 'session_info' && m.sessionId === sessionA);
+        tabA.ws.send(JSON.stringify({ type: 'message', text: 'pending A', sessionId: sessionA, agent: 'claude', mode: 'yolo' }));
+        await sleep(300);
+
+        const tabB = await connectWs(env.port, pass);
+        await nextMessage(tabB.messages, tabB.ws, (m) => m.type === 'session_list');
+        tabB.ws.send(JSON.stringify({ type: 'load_session', sessionId: sessionB }));
+        await nextMessage(tabB.messages, tabB.ws, (m) => m.type === 'session_info' && m.sessionId === sessionB);
+        tabB.ws.send(JSON.stringify({ type: 'message', text: 'pending B', sessionId: sessionB, agent: 'claude', mode: 'yolo' }));
+        await sleep(300);
+
+        // A 的页面切到 B：WS 上还留着 A 的待启动 token，但当前挂载会话是 B。
+        tabA.ws.send(JSON.stringify({ type: 'load_session', sessionId: sessionB }));
+        const tabASwitch = await nextMessage(tabA.messages, tabA.ws,
+          (m) => m.type === 'session_info' && m.sessionId === sessionB);
+        assert(tabASwitch.isRunning === true,
+          'Switching to the pending session must keep the stop button available');
+        tabA.ws.send(JSON.stringify({ type: 'abort' }));
+        const doneB = await nextMessage(tabA.messages, tabA.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionB, 30000);
+        assert(doneB.cancelled === true,
+          'Stopping from a page switched to B must cancel B, not the stale token of A');
+        const doneBOnTabB = await nextMessage(tabB.messages, tabB.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionB, 30000);
+        assert(doneBOnTabB.cancelled === true,
+          'Every page mounted on B must receive the cancelled terminal state');
+
+        // A 启动时页面正停在 B，本轮输出不会回填到当前页；用 spawn 与落盘历史
+        // 判断它没有被 B 的停止连带取消。
+        await waitForCondition(() => {
+          if (readSpawns(env.logPath, sessionA).length !== 1) return false;
+          try {
+            return readSavedSession(env.sess, sessionA).messages.some((m) => m.role === 'assistant');
+          } catch { return false; }
+        }, 'Session A must still spawn and finish after B is cancelled', 30000);
+        const savedA = readSavedSession(env.sess, sessionA);
+        assert(savedA.messages.some((m) => m.role === 'user' && m.content === 'pending A'),
+          'Stopping B must not cancel the pending request of session A');
+        const spawnA = readSpawns(env.logPath, sessionA);
+        const spawnB = readSpawns(env.logPath, sessionB);
+        assert(spawnA.length === 1,
+          `Session A must still spawn after B is cancelled (got ${spawnA.length})`);
+        assert(spawnB.length === 0,
+          `Session B must not spawn after its stop (got ${spawnB.length})`);
+        assert(!tabB.messages.some((m) => m.type === 'done' && m.sessionId === sessionB && !m.cancelled),
+          'Session B must not end with a normal done after being cancelled');
+        tabA.ws.close();
+        tabB.ws.close();
+      });
+    } finally {
+      await modelServer.close();
+      stopFakeProxy(env.proxy.pidFile);
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  // 5. R9-3 / R9-4：断开后在新页面打开待启动会话，既要看到该轮用户消息，
+  //    又要能收到取消终态；另一轮不取消时，重连页面要能继续收到回答且消息不重复。
+  {
+    const env = await startProxyServer();
+    const modelServer = await startSlowModelServer(5000);
+    const cancelSess = 'round9-cancel-reconnect';
+    const proceedSess = 'round9-proceed-reconnect';
+    writeSession(env.sess, env.home, cancelSess, { agent: 'claude', gateway: 'direct-apirouter' });
+    writeSession(env.sess, env.home, proceedSess, { agent: 'claude', gateway: 'direct-llmproxy' });
+    const pass = 'Round9Reconnect!123';
+    // S10-1：断线后的停止走真实按钮回调，不再由测试直接发 abort。
+    const abortStart = appSource.indexOf("abortBtn.addEventListener('click', () => {");
+    const arrowStart = appSource.indexOf('() => {', abortStart);
+    const arrowEnd = appSource.indexOf('\n  });', arrowStart);
+    assert(abortStart >= 0 && arrowStart > abortStart && arrowEnd > arrowStart,
+      'Could not locate the abort button click handler in public/app.js');
+    const clickAbort = new Function('pauseActiveMessageQueue', 'send',
+      appSource.slice(arrowStart + '() => {'.length, arrowEnd));
+    try {
+      await withServer({
+        PORT: String(env.port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/llmproxy/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const first = await connectWs(env.port, pass);
+        await nextMessage(first.messages, first.ws, (m) => m.type === 'session_list');
+        first.ws.send(JSON.stringify({ type: 'load_session', sessionId: cancelSess }));
+        await nextMessage(first.messages, first.ws, (m) => m.type === 'session_info' && m.sessionId === cancelSess);
+        first.ws.send(JSON.stringify({ type: 'message', text: 'pending cancel across reconnect', sessionId: cancelSess, agent: 'claude', mode: 'yolo' }));
+        await sleep(300);
+        first.ws.close();
+
+        const second = await connectWs(env.port, pass);
+        await nextMessage(second.messages, second.ws, (m) => m.type === 'session_list');
+        second.ws.send(JSON.stringify({ type: 'load_session', sessionId: cancelSess }));
+        const cancelInfo = await nextMessage(second.messages, second.ws,
+          (m) => m.type === 'session_info' && m.sessionId === cancelSess);
+        assert(cancelInfo.isRunning === true,
+          'A reconnected page must still see the pending session as running');
+        assert((cancelInfo.messages || []).some((m) => m.role === 'user' && m.content === 'pending cancel across reconnect'),
+          'A reconnected page must receive the user message of the in-flight turn');
+        clickAbort(() => {}, (payload) => second.ws.send(JSON.stringify(payload)));
+        const cancelDone = await nextMessage(second.messages, second.ws,
+          (m) => m.type === 'done' && m.sessionId === cancelSess, 30000);
+        assert(cancelDone.cancelled === true,
+          'The reconnected page must receive the cancelled terminal state');
+        assert(readSpawns(env.logPath, cancelSess).length === 0,
+          'A cancel issued from the reconnected page must prevent the CLI spawn');
+
+        second.ws.send(JSON.stringify({ type: 'load_session', sessionId: proceedSess }));
+        await nextMessage(second.messages, second.ws, (m) => m.type === 'session_info' && m.sessionId === proceedSess);
+        second.ws.send(JSON.stringify({ type: 'message', text: 'pending proceed across reconnect', sessionId: proceedSess, agent: 'claude', mode: 'yolo' }));
+        await sleep(300);
+        second.ws.close();
+
+        const third = await connectWs(env.port, pass);
+        await nextMessage(third.messages, third.ws, (m) => m.type === 'session_list');
+        third.ws.send(JSON.stringify({ type: 'load_session', sessionId: proceedSess }));
+        const proceedInfo = await nextMessage(third.messages, third.ws,
+          (m) => m.type === 'session_info' && m.sessionId === proceedSess);
+        assert((proceedInfo.messages || []).some((m) => m.role === 'user' && m.content === 'pending proceed across reconnect'),
+          'A page reconnected while the turn is pending must see the user message');
+
+        await nextMessage(third.messages, third.ws,
+          (m) => m.type === 'done' && m.sessionId === proceedSess, 30000);
+        assert(readSpawns(env.logPath, proceedSess).length === 1,
+          'The proceeding turn must spawn once after the model check resolves');
+        const saved = readSavedSession(env.sess, proceedSess);
+        const users = (saved.messages || []).filter((m) => m.role === 'user');
+        assert(users.length === 1 && users[0].content === 'pending proceed across reconnect',
+          `The persisted history must contain exactly one copy of the user message (got ${JSON.stringify(users.map((m) => m.content))})`);
+        third.ws.close();
+      });
+    } finally {
+      await modelServer.close();
+      stopFakeProxy(env.proxy.pidFile);
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  // 6. R9-7：Claude 等旧代理期间通过 /model 切到新模型并切网关，本轮仍须按
+  //    提交时的网关和模型启动；磁盘保留新选择，供下一轮使用。
+  {
+    const env = await startProxyServer();
+    const sessionId = 'round9-claude-route-snapshot';
+    // 第二轮要 --resume 同一个原生 transcript，预置文件避免命中“transcript 缺失”
+    // 的恢复弹窗路径。
+    const nativeId = 'r9-route-claude-native';
+    const nativeDir = path.join(env.home, '.claude', 'projects',
+      path.resolve(env.home).replace(/^\//, '').replace(/\//g, '-'));
+    mkdirp(nativeDir);
+    fs.writeFileSync(path.join(nativeDir, `${nativeId}.jsonl`), `${JSON.stringify({
+      type: 'user', sessionId: nativeId, cwd: env.home, message: { role: 'user', content: 'seed' },
+    })}\n`);
+    writeSession(env.sess, env.home, sessionId, {
+      agent: 'claude', gateway: 'proxy-apirouter', claudeSessionId: nativeId,
+    });
+    const settingsDump = path.join(env.root, 'claude-settings-dump.jsonl');
+    const proxyVars = await proxyEnv(env.proxy);
+    proxyVars.MOCK_CLAUDE_SETTINGS_DUMP = settingsDump;
+    const pass = 'Round9ClaudeRoute!123';
+    try {
+      await withServer({
+        PORT: String(env.port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        ...proxyVars,
+      }, async () => {
+        const tab = await connectWs(env.port, pass);
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
+        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        tab.ws.send(JSON.stringify({ type: 'message', text: 'claude route snapshot', sessionId, agent: 'claude', mode: 'yolo' }));
+        await waitForCondition(() => readProxyHits(env.proxy.hitFile) >= 1,
+          'The Claude turn must reach the old proxy readiness check', 15000);
+
+        tab.ws.send(JSON.stringify({ type: 'message', text: '/model claude-model-two', sessionId, agent: 'claude' }));
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'model_changed' && m.model === 'claude-model-two', 15000);
+        tab.ws.send(JSON.stringify({ type: 'set_session_gateway', sessionId, gateway: 'direct-llmproxy' }));
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'session_gateway' && m.sessionId === sessionId, 15000);
+
+        fs.writeFileSync(env.proxy.okFile, '1');
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 30000);
+
+        const spawns = readSpawns(env.logPath, sessionId);
+        assert(spawns.length === 1, `The Claude turn must spawn exactly once (got ${spawns.length})`);
+        const args = String(spawns[0].args || '');
+        assert(args.includes('claude-model-one'),
+          `The in-flight turn must keep the model chosen at submit time (args: ${args})`);
+        assert(!args.includes('claude-model-two'),
+          `A model switched while waiting must not leak into the current turn (args: ${args})`);
+        assert(args.includes('--settings'),
+          `A proxy-routed Claude turn must keep the proxy settings file (args: ${args})`);
+
+        const saved = readSavedSession(env.sess, sessionId);
+        assert(saved.model === 'claude-model-two',
+          `The new model choice must stay persisted on disk (got ${saved.model})`);
+        assert(saved.codexGateway === 'direct-llmproxy',
+          `The new gateway choice must stay persisted on disk (got ${saved.codexGateway})`);
+
+        // S10-2：不只比较 --settings 是否存在，代理和直连都带这个参数。核对
+        // 首轮实际写入的 settings URL 指向代理，再发第二轮核对直连 URL。
+        const dumpLines = fs.readFileSync(settingsDump, 'utf8').trim().split('\n').filter(Boolean)
+          .map((line) => JSON.parse(line));
+        assert(dumpLines.length === 1,
+          `The first round must dump exactly one settings snapshot (got ${dumpLines.length})`);
+        const firstUrl = String(dumpLines[0].settings?.env?.ANTHROPIC_BASE_URL || '');
+        assert(firstUrl.includes(`:${proxyVars.CC_WEB_CODEX_PROXY_PORT}/apirouter`),
+          `The first round must use the proxy apirouter URL (got ${firstUrl})`);
+
+        tab.ws.send(JSON.stringify({ type: 'message', text: 'claude route snapshot second', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 30000);
+        const spawns2 = readSpawns(env.logPath, sessionId);
+        assert(spawns2.length === 2, `The second round must spawn once (got ${spawns2.length})`);
+        assert(spawns2[1].model === 'claude-model-two',
+          `process_spawn must log the model actually passed to the CLI (got ${spawns2[1].model})`);
+        assert(String(spawns2[1].args || '').includes('claude-model-two'),
+          `The second round must pass the new model to the CLI (args: ${spawns2[1].args})`);
+        assert(!String(spawns[0].args || '').includes('--model claude-model-two'),
+          `The first round must not pass the newly chosen model to the CLI (args: ${spawns[0].args})`);
+        const dumpLines2 = fs.readFileSync(settingsDump, 'utf8').trim().split('\n').filter(Boolean)
+          .map((line) => JSON.parse(line));
+        assert(dumpLines2.length === 2,
+          `The second round must dump a second settings snapshot (got ${dumpLines2.length})`);
+        const secondUrl = String(dumpLines2[1].settings?.env?.ANTHROPIC_BASE_URL || '');
+        assert(secondUrl.includes('127.0.0.1:1/llmproxy'),
+          `The second round must use the direct llmproxy URL (got ${secondUrl})`);
+        assert(!secondUrl.includes(`:${proxyVars.CC_WEB_CODEX_PROXY_PORT}`),
+          `The second round must not keep using the old proxy URL (got ${secondUrl})`);
+        assert(spawns[0].model === 'claude-model-one',
+          `The first round must log the pinned old model (got ${spawns[0].model})`);
+        tab.ws.close();
+      });
+    } finally {
+      stopFakeProxy(env.proxy.pidFile);
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  console.log('Review round 9 checks passed.');
+}
+
+async function testReviewRound10Checks() {
+  const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+  const serverSource = fs.readFileSync(path.join(REPO_DIR, 'server.js'), 'utf8');
+
+  const mkEnv = () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round10-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    return { root, cfg, sess, logs, home, logPath: path.join(logs, 'process.log') };
+  };
+
+  const writeSession = (env, sessionId, fields) => {
+    const { gateway, ...rest } = fields;
+    fs.writeFileSync(path.join(env.sess, `${sessionId}.json`), JSON.stringify({
+      id: sessionId,
+      title: `round 10 ${fields.agent}`,
+      titleSource: 'prompt',
+      created: '2026-12-02T00:00:00.000Z',
+      updated: '2026-12-02T00:00:00.000Z',
+      model: fields.model || 'claude-model-one',
+      codexGateway: gateway || 'direct-apirouter',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: env.home,
+      ...rest,
+    }, null, 2));
+  };
+
+  const readSavedSession = (env, sessionId) => (
+    JSON.parse(fs.readFileSync(path.join(env.sess, `${sessionId}.json`), 'utf8'))
+  );
+
+  const readSpawnLog = (env) => {
+    if (!fs.existsSync(env.logPath)) return [];
+    return fs.readFileSync(env.logPath, 'utf8').trim().split('\n').filter(Boolean)
+      .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+      .filter((entry) => entry?.event === 'process_spawn');
+  };
+
+  const readSpawns = (env, sessionId) => (
+    readSpawnLog(env).filter((entry) => entry.sessionId === sessionId.slice(0, 8))
+  );
+
+  const findSessionWithText = (env, text) => {
+    for (const name of fs.readdirSync(env.sess)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const session = JSON.parse(fs.readFileSync(path.join(env.sess, name), 'utf8'));
+        if ((session.messages || []).some((m) => m.role === 'user' && String(m.content || '').includes(text))) {
+          return session;
+        }
+      } catch {}
+    }
+    return null;
+  };
+
+  const startSlowModelServer = async (delayMs) => {
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      requests.push(req.url);
+      setTimeout(() => {
+        if (res.destroyed) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'claude-model-one' }, { id: 'claude-model-two' }] }));
+      }, delayMs);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return {
+      port: server.address().port,
+      requests,
+      close: () => new Promise((resolve) => server.close(resolve)),
+    };
+  };
+
+  // 1. R10-1：短会话带未读标记时打开，待启动消息只能出现在快照里，不能提前
+  //    落盘；取消后 0 条，正常完成后 1 条，快照计数不重复。
+  {
+    const env = mkEnv();
+    const modelServer = await startSlowModelServer(3000);
+    const cancelSess = 'r10-short-cancel';
+    const completeSess = 'r10-short-complete';
+    const oldHistory = [
+      { role: 'user', content: 'old question', timestamp: '2026-12-02T00:00:00.000Z' },
+      { role: 'assistant', content: 'old answer', timestamp: '2026-12-02T00:00:01.000Z' },
+    ];
+    writeSession(env, cancelSess, { agent: 'claude', messages: oldHistory, hasUnread: true });
+    // 用另一个上游，避免模型目录缓存让这一轮直接跳过等待窗口。
+    writeSession(env, completeSess, { agent: 'claude', messages: oldHistory, hasUnread: true, gateway: 'direct-llmproxy' });
+    const pass = 'Round10ShortHistory!123';
+    const port = await getFreePort();
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/llmproxy/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const sender = await connectWs(port, pass);
+        await nextMessage(sender.messages, sender.ws, (m) => m.type === 'session_list');
+        // 不先 load：会话保留 hasUnread，随后另一个页面打开时才走到清未读的保存。
+        sender.ws.send(JSON.stringify({
+          type: 'message', text: 'pending cancel short', sessionId: cancelSess, agent: 'claude', mode: 'yolo',
+        }));
+        await sleep(300);
+
+        const opener = await connectWs(port, pass);
+        await nextMessage(opener.messages, opener.ws, (m) => m.type === 'session_list');
+        opener.ws.send(JSON.stringify({ type: 'load_session', sessionId: cancelSess }));
+        const cancelInfo = await nextMessage(opener.messages, opener.ws,
+          (m) => m.type === 'session_info' && m.sessionId === cancelSess);
+        assert(cancelInfo.historyTotal === 3,
+          `A short session with one pending message must count 3 history entries (got ${cancelInfo.historyTotal})`);
+        assert(cancelInfo.historyBuffered === 3,
+          `The snapshot must contain the pending message exactly once (got ${cancelInfo.historyBuffered})`);
+        opener.ws.send(JSON.stringify({ type: 'abort' }));
+        const cancelled = await nextMessage(opener.messages, opener.ws,
+          (m) => m.type === 'done' && m.sessionId === cancelSess, 30000);
+        assert(cancelled.cancelled === true, 'The short-session pending turn must be cancelled');
+
+        const savedCancel = readSavedSession(env, cancelSess);
+        assert(!savedCancel.messages.some((m) => m.role === 'user' && String(m.content).includes('pending cancel short')),
+          'Opening an unread short session must not persist the pending user message');
+        assert(savedCancel.messages.length === oldHistory.length,
+          `A cancelled short-session turn must keep only the old history (got ${savedCancel.messages.length})`);
+        assert(savedCancel.hasUnread === false,
+          'Opening the session must still clear the unread flag');
+
+        const sender2 = await connectWs(port, pass);
+        await nextMessage(sender2.messages, sender2.ws, (m) => m.type === 'session_list');
+        sender2.ws.send(JSON.stringify({
+          type: 'message', text: 'pending complete short', sessionId: completeSess, agent: 'claude', mode: 'yolo',
+        }));
+        await sleep(300);
+        const opener2 = await connectWs(port, pass);
+        await nextMessage(opener2.messages, opener2.ws, (m) => m.type === 'session_list');
+        opener2.ws.send(JSON.stringify({ type: 'load_session', sessionId: completeSess }));
+        const completeInfo = await nextMessage(opener2.messages, opener2.ws,
+          (m) => m.type === 'session_info' && m.sessionId === completeSess);
+        assert(completeInfo.historyTotal === 3,
+          `A completed short session must count its pending message once (got ${completeInfo.historyTotal})`);
+        await nextMessage(sender2.messages, sender2.ws,
+          (m) => m.type === 'done' && m.sessionId === completeSess, 30000);
+
+        const savedComplete = readSavedSession(env, completeSess);
+        const userMessages = savedComplete.messages.filter((m) => m.role === 'user');
+        assert(userMessages.length === 2,
+          `A completed short-session turn must append exactly one user message (got ${userMessages.length})`);
+        assert(userMessages.filter((m) => String(m.content).includes('pending complete short')).length === 1,
+          'The completed turn must persist the pending message exactly once');
+        sender.ws.close();
+        opener.ws.close();
+        sender2.ws.close();
+        opener2.ws.close();
+      });
+    } finally {
+      await modelServer.close();
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  // 2. R10-2：欢迎页的 agy 正在等模型目录时，同一页面切到另一个待启动会话并
+  //    点停止，只能取消当前会话；agy 请求仍要启动。
+  {
+    const env = mkEnv();
+    const modelServer = await startSlowModelServer(4000);
+    const pendingSess = 'r10-agy-view-switch';
+    writeSession(env, pendingSess, { agent: 'claude' });
+    const pass = 'Round10AgySwitch!123';
+    const port = await getFreePort();
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_AGY_MODELS_DELAY_MS: '4000',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const welcome = await connectWs(port, pass);
+        await nextMessage(welcome.messages, welcome.ws, (m) => m.type === 'session_list');
+        welcome.ws.send(JSON.stringify({
+          type: 'message', text: 'welcome agy pending', agent: 'agy', mode: 'yolo',
+        }));
+        await sleep(300);
+
+        const other = await connectWs(port, pass);
+        await nextMessage(other.messages, other.ws, (m) => m.type === 'session_list');
+        other.ws.send(JSON.stringify({ type: 'load_session', sessionId: pendingSess }));
+        await nextMessage(other.messages, other.ws,
+          (m) => m.type === 'session_info' && m.sessionId === pendingSess);
+        other.ws.send(JSON.stringify({
+          type: 'message', text: 'pending view switch', sessionId: pendingSess, agent: 'claude', mode: 'yolo',
+        }));
+        await sleep(300);
+
+        // 同一个页面从欢迎页切到 pendingSess 后点停止：pendingRuns 上仍是那个
+        // 没有会话 ID 的 agy token，不能因此把 agy 取消。
+        welcome.ws.send(JSON.stringify({ type: 'load_session', sessionId: pendingSess }));
+        await nextMessage(welcome.messages, welcome.ws,
+          (m) => m.type === 'session_info' && m.sessionId === pendingSess);
+        welcome.ws.send(JSON.stringify({ type: 'abort' }));
+        const done = await nextMessage(welcome.messages, welcome.ws,
+          (m) => m.type === 'done' && m.sessionId === pendingSess, 30000);
+        assert(done.cancelled === true,
+          'Stopping while viewing the pending session must cancel that session');
+
+        await waitForCondition(() => {
+          const agySpawns = readSpawnLog(env).filter((entry) => entry.agent === 'agy');
+          return agySpawns.length === 1 && Boolean(findSessionWithText(env, 'welcome agy pending'));
+        }, 'The welcome-page agy turn must still spawn after the other session is stopped', 30000);
+        assert(readSpawns(env, pendingSess).length === 0,
+          'The pending session stopped from the switched view must not spawn');
+        welcome.ws.close();
+        other.ws.close();
+      });
+    } finally {
+      await modelServer.close();
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  // 3. R10-3：同一会话开在两个标签页时，取消要通知两个页面；原连接断开后
+  //    模型校验失败也要送到新页面。
+  {
+    const env = mkEnv();
+    const modelServer = await startSlowModelServer(4000);
+    const sharedSess = 'r10-two-tabs-cancel';
+    const failSess = 'r10-model-check-fail';
+    writeSession(env, sharedSess, { agent: 'claude' });
+    // 失败用例换一个还没查过的上游，避免模型目录缓存让校验立刻返回。
+    writeSession(env, failSess, { agent: 'claude', model: 'claude-unknown-model', gateway: 'direct-llmproxy' });
+    const pass = 'Round10TwoTabs!123';
+    const port = await getFreePort();
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/llmproxy/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const tab1 = await connectWs(port, pass);
+        await nextMessage(tab1.messages, tab1.ws, (m) => m.type === 'session_list');
+        tab1.ws.send(JSON.stringify({ type: 'load_session', sessionId: sharedSess }));
+        await nextMessage(tab1.messages, tab1.ws,
+          (m) => m.type === 'session_info' && m.sessionId === sharedSess);
+        tab1.ws.send(JSON.stringify({
+          type: 'message', text: 'pending shared cancel', sessionId: sharedSess, agent: 'claude', mode: 'yolo',
+        }));
+        await sleep(300);
+
+        const tab2 = await connectWs(port, pass);
+        await nextMessage(tab2.messages, tab2.ws, (m) => m.type === 'session_list');
+        tab2.ws.send(JSON.stringify({ type: 'load_session', sessionId: sharedSess }));
+        const tab2Info = await nextMessage(tab2.messages, tab2.ws,
+          (m) => m.type === 'session_info' && m.sessionId === sharedSess);
+        assert(tab2Info.isRunning === true,
+          'The second tab must see the pending session as running');
+
+        tab1.ws.send(JSON.stringify({ type: 'abort' }));
+        const done1 = await nextMessage(tab1.messages, tab1.ws,
+          (m) => m.type === 'done' && m.sessionId === sharedSess, 30000);
+        const done2 = await nextMessage(tab2.messages, tab2.ws,
+          (m) => m.type === 'done' && m.sessionId === sharedSess, 30000);
+        assert(done1.cancelled === true && done2.cancelled === true,
+          'Cancelling must notify every tab mounted on the same pending session');
+
+        // 模型校验失败发生在原连接断开之后：新页面必须收到终态和 resetHistory。
+        const failingTab = await connectWs(port, pass);
+        await nextMessage(failingTab.messages, failingTab.ws, (m) => m.type === 'session_list');
+        failingTab.ws.send(JSON.stringify({ type: 'load_session', sessionId: failSess }));
+        await nextMessage(failingTab.messages, failingTab.ws,
+          (m) => m.type === 'session_info' && m.sessionId === failSess);
+        failingTab.ws.send(JSON.stringify({
+          type: 'message', text: 'pending model check fail', sessionId: failSess, agent: 'claude', mode: 'yolo',
+        }));
+        await sleep(200);
+        failingTab.ws.close();
+
+        const reconnected = await connectWs(port, pass);
+        await nextMessage(reconnected.messages, reconnected.ws, (m) => m.type === 'session_list');
+        reconnected.ws.send(JSON.stringify({ type: 'load_session', sessionId: failSess }));
+        await nextMessage(reconnected.messages, reconnected.ws,
+          (m) => m.type === 'session_info' && m.sessionId === failSess);
+        const error = await nextMessage(reconnected.messages, reconnected.ws,
+          (m) => m.type === 'error' && /模型/.test(m.message || ''), 30000);
+        assert(error.resetHistory === true,
+          'A model-check failure before persisting must tell the reconnected page to reload history');
+        assert(readSpawns(env, failSess).length === 0,
+          'A rejected model must never spawn the CLI');
+        tab1.ws.close();
+        tab2.ws.close();
+        reconnected.ws.close();
+      });
+    } finally {
+      await modelServer.close();
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  // 4. R10-4 至 R10-7 的前端行为；R10-8 的服务端固定顺序。
+  {
+    assert(/const staleDone = Boolean\(/.test(appSource)
+      && /if \(!staleDone\) \{/.test(appSource),
+      'A late done must be ignored when its requestId does not match the active turn');
+    const staleStart = appSource.indexOf('if (!staleDone) {');
+    const staleEnd = appSource.indexOf('break;', staleStart);
+    const staleBlock = appSource.slice(staleStart, staleEnd);
+    assert(/finishGenerating\(doneSessionId(?:,|\))/.test(staleBlock)
+      && /tryDispatchQueuedMessage\(doneSessionId, \{ authoritativeIdle: true \}\)/.test(staleBlock),
+      'A stale done must not end the new turn or dispatch the queue');
+
+    assert(/function requeueRejectedMessage/.test(appSource)
+      && /context\.source === 'queue'/.test(appSource)
+      && /requeueRejectedMessage\(context\)/.test(appSource),
+      'A busy rejection must be returned by its source instead of overwriting the composer');
+    const requeueStart = appSource.indexOf('function requeueRejectedMessage');
+    const requeueEnd = appSource.indexOf('function enqueueMessage', requeueStart);
+    assert(requeueStart >= 0 && requeueEnd > requeueStart,
+      'Could not locate requeueRejectedMessage in public/app.js');
+    const queue = new Map();
+    const requeue = new Function(
+      'messageQueues', 'currentSessionId', 'getActiveMessageQueueKey', 'renderMessageQueue',
+      'currentMode', 'currentAgent',
+      `${appSource.slice(requeueStart, requeueEnd)}\nreturn requeueRejectedMessage;`,
+    )(queue, 'session-b', () => 'session-b', () => {}, 'yolo', 'claude');
+    requeue({
+      sessionId: 'session-a', text: 'rejected A', attachments: [{ id: 'att-a' }], mode: 'plan', agent: 'codex',
+    });
+    assert((queue.get('session-a') || []).length === 1
+      && queue.get('session-a')[0].text === 'rejected A',
+      'A busy rejection from session A must return to session A, even when viewing session B');
+    assert(!queue.has('session-b'),
+      'A busy rejection from session A must not leak into the session B queue');
+
+    const resendStart = appSource.indexOf("pushPromptHistory(normalizedText);\n    if (isGenerating || currentSessionRunning)");
+    assert(resendStart >= 0, 'Could not locate the resend path in public/app.js');
+    const resendBlock = appSource.slice(resendStart, resendStart + 4000);
+    assert(/const requestId = newClientRequestId\(\);/.test(resendBlock)
+      && /requestId,\n    \}\);/.test(resendBlock),
+      'Resending a history message must bind and send a requestId');
+    assert(/pendingAttachments\.length \+ uploadingAttachments\.length \+ files\.length > 4/.test(appSource),
+      'The upload picker must count in-flight uploads against the 4-image limit');
+
+    const roundCapture = serverSource.indexOf('const roundGateway = fixedRoute');
+    const modelCheck = serverSource.indexOf('validateClaudeModelForRoute(session, roundModel, roundGateway)');
+    assert(roundCapture >= 0 && modelCheck > roundCapture,
+      'The gateway/model must be pinned before the first async model-directory check');
+    assert(/async function validateClaudeModelForRoute\(session, model = session\?\.model, gateway = session\?\.codexGateway\)/.test(serverSource),
+      'The model check must accept the pinned gateway instead of re-reading the session');
+  }
+
+  console.log('Review round 10 checks passed.');
+}
+
+async function testReviewRound11Checks() {
+  const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+
+  const mkEnv = () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round11-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    return { root, cfg, sess, logs, home, logPath: path.join(logs, 'process.log') };
+  };
+
+  const writeSession = (env, sessionId, fields) => {
+    const { gateway, ...rest } = fields;
+    const session = {
+      id: sessionId,
+      title: `round 11 ${fields.agent}`,
+      titleSource: 'prompt',
+      created: '2026-12-02T00:00:00.000Z',
+      updated: '2026-12-02T00:00:00.000Z',
+      model: fields.model || 'claude-model-one',
+      codexGateway: gateway || '',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: env.home,
+      ...rest,
+    };
+    fs.writeFileSync(path.join(env.sess, `${sessionId}.json`), JSON.stringify(session, null, 2));
+    return session;
+  };
+
+  const readSavedSession = (env, sessionId) => (
+    JSON.parse(fs.readFileSync(path.join(env.sess, `${sessionId}.json`), 'utf8'))
+  );
+
+  const readSpawns = (env, sessionId) => {
+    if (!fs.existsSync(env.logPath)) return [];
+    return fs.readFileSync(env.logPath, 'utf8').trim().split('\n').filter(Boolean)
+      .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+      .filter((entry) => entry?.event === 'process_spawn' && entry.sessionId === sessionId.slice(0, 8));
+  };
+
+  const startSlowModelServer = async (delayMs) => {
+    const server = http.createServer((req, res) => {
+      setTimeout(() => {
+        if (res.destroyed) return;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'claude-model-one' }, { id: 'claude-model-two' }] }));
+      }, delayMs);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return {
+      port: server.address().port,
+      close: () => new Promise((resolve) => server.close(resolve)),
+    };
+  };
+
+  // 1. S11-2：用真实 done 处理分支验证迟到终态，不再只匹配源码。
+  {
+    const doneStart = appSource.indexOf("case 'done':");
+    const doneEnd = appSource.indexOf("case 'system_message': {", doneStart);
+    const clearStart = appSource.indexOf('function clearPendingCreationRequestsForAgent');
+    const clearEnd = appSource.indexOf('function takePendingGoalForSession', clearStart);
+    assert(doneStart >= 0 && doneEnd > doneStart && clearStart >= 0 && clearEnd > clearStart,
+      'Could not locate the done handler for the round-11 behavior test');
+    const runDone = new Function(
+      'state', 'msg', 'normalizeAgent', 'finishGenerating', 'tryDispatchQueuedMessage',
+      'updateGoalBar', 'pauseMessageQueueForSession', 'invalidateSessionCache', 'openSession',
+      `let currentSessionId = state.currentSessionId;
+let currentAgent = state.currentAgent;
+let activeTurnRequestId = state.activeTurnRequestId || '';
+let activeTurnContext = state.activeTurnContext || null;
+let localPendingRequestId = state.localPendingRequestId || '';
+let pendingGoalForNewSession = state.pendingGoalForNewSession || null;
+let pendingGoalRequestId = state.pendingGoalRequestId || null;
+const pendingCreationRequests = state.pendingCreationRequests || new Map();
+const welcomeQueueRequestByAgent = state.welcomeQueueRequestByAgent || new Map();
+${appSource.slice(clearStart, clearEnd)}
+switch (msg.type) {
+${appSource.slice(doneStart, doneEnd)}
+}
+return {};`,
+    );
+    const calls = [];
+    const run = (state, msg) => {
+      calls.length = 0;
+      runDone(
+        state, msg, (agent) => agent,
+        (sessionId) => calls.push(['finish', sessionId]),
+        (sessionId) => calls.push(['dispatch', sessionId]),
+        () => {},
+        (sessionId) => calls.push(['pause', sessionId]),
+        () => {}, () => {},
+      );
+      return calls.slice();
+    };
+
+    // 上一轮的 cancelled done 迟到：requestId 不匹配，不能结束新一轮或派发队列。
+    let result = run(
+      { currentSessionId: 'session-a', currentAgent: 'claude', activeTurnRequestId: 'new-turn' },
+      { type: 'done', sessionId: 'session-a', requestId: 'old-turn', cancelled: true, willContinue: false },
+    );
+    assert(result.length === 0,
+      `A late done from the previous turn must be ignored (got ${JSON.stringify(result)})`);
+
+    // 当前这一轮被取消：先暂停队列，再收尾；暂停按会话而不是当前页。
+    result = run(
+      { currentSessionId: 'session-a', currentAgent: 'claude', activeTurnRequestId: 'new-turn' },
+      { type: 'done', sessionId: 'session-a', requestId: 'new-turn', cancelled: true, willContinue: false },
+    );
+    assert(result.some((entry) => entry[0] === 'finish' && entry[1] === 'session-a'),
+      'The cancelled current turn must restore the send button');
+    assert(result.some((entry) => entry[0] === 'pause' && entry[1] === 'session-a'),
+      'A cancelled turn must pause its session queue before dispatching');
+    assert(result.some((entry) => entry[0] === 'dispatch' && entry[1] === 'session-a'),
+      'The queue dispatch attempt must still run; the paused flag blocks it');
+
+    // 欢迎页取消：按 Agent 的欢迎页队列暂停，sessionId 为空。
+    result = run(
+      { currentSessionId: null, currentAgent: 'agy', activeTurnRequestId: 'welcome-turn' },
+      { type: 'done', sessionId: '', agent: 'agy', requestId: 'welcome-turn', cancelled: true, willContinue: false },
+    );
+    assert(result.some((entry) => entry[0] === 'pause' && entry[1] === ''),
+      'A cancelled welcome-page turn must pause the agent welcome queue');
+  }
+
+  // 2. S11-2：真实 resetHistory 分支——新建会话按 requestId 结束生成态，
+  //    已有会话按 sessionId 重载，别的请求的回执不能误收当前页。
+  {
+    const start = appSource.indexOf('if (msg.resetHistory) {');
+    // 分支内部新增了 stale 判断的 `break;`，不能取第一个 break 作为结尾。
+    const end = appSource.indexOf('// 弹窗新建会话', start);
+    assert(start >= 0 && end > start, 'Could not locate the resetHistory error branch');
+    const runReset = new Function(
+      'state', 'msg', 'deps',
+      `let currentSessionId = state.currentSessionId;
+let currentAgent = state.currentAgent;
+let activeTurnRequestId = state.activeTurnRequestId || '';
+let localPendingRequestId = state.localPendingRequestId || '';
+let pendingGoalForNewSession = state.pendingGoalForNewSession || null;
+let pendingGoalRequestId = state.pendingGoalRequestId || null;
+let pendingClaudeRecoveryUi = state.pendingClaudeRecoveryUi || null;
+const pendingCreationRequests = state.pendingCreationRequests || new Map();
+const welcomeQueueRequestByAgent = state.welcomeQueueRequestByAgent || new Map();
+const { updateGoalBar, pauseMessageQueueForSession, invalidateSessionCache, finishGenerating, openSession } = deps;
+switch (0) { default:
+${appSource.slice(start, end)}
+}
+return {};`,
+    );
+    const calls = [];
+    const deps = {
+      updateGoalBar: () => {},
+      pauseMessageQueueForSession: (sessionId) => calls.push(['pause', sessionId]),
+      invalidateSessionCache: (sessionId) => calls.push(['invalidate', sessionId]),
+      finishGenerating: (sessionId) => calls.push(['finish', sessionId]),
+      openSession: (sessionId) => calls.push(['open', sessionId]),
+    };
+    const run = (state, msg) => {
+      calls.length = 0;
+      runReset(state, msg, deps);
+      return calls.slice();
+    };
+
+    // 新建会话尚未发 session_info：sessionId 为空，只能按 requestId 收尾。
+    let result = run(
+      { currentSessionId: null, currentAgent: 'claude', activeTurnRequestId: 'req-new' },
+      { type: 'error', resetHistory: true, sessionId: '', requestId: 'req-new', message: '模型不可用' },
+    );
+    assert(result.some((entry) => entry[0] === 'finish'),
+      'A welcome-page failure with a matching requestId must restore the send button');
+    assert(result.some((entry) => entry[0] === 'pause' && entry[1] === ''),
+      'A welcome-page failure must pause the welcome queue');
+
+    // requestId 不匹配：不能收掉当前页正在等的那一轮。
+    result = run(
+      { currentSessionId: null, currentAgent: 'claude', activeTurnRequestId: 'req-new' },
+      { type: 'error', resetHistory: true, sessionId: '', requestId: 'req-other', message: '模型不可用' },
+    );
+    assert(!result.some((entry) => entry[0] === 'finish'),
+      'A failure receipt for another request must not finish the current turn');
+
+    // 已有会话：按 sessionId 重载并暂停该会话队列。
+    result = run(
+      { currentSessionId: 'session-a', currentAgent: 'claude', activeTurnRequestId: 'req-a' },
+      { type: 'error', resetHistory: true, sessionId: 'session-a', requestId: 'req-a', message: '代理未就绪' },
+    );
+    assert(result.some((entry) => entry[0] === 'finish' && entry[1] === 'session-a')
+      && result.some((entry) => entry[0] === 'open' && entry[1] === 'session-a'),
+      'A failure in the open session must reload it and restore the send button');
+    assert(result.some((entry) => entry[0] === 'pause' && entry[1] === 'session-a'),
+      'A failure in the open session must pause its queue');
+  }
+
+  // 3. R11-3：busy 归还条件的行为测试（会话归属 + 输入框 + 上传中图片）。
+  {
+    const start = appSource.indexOf('function canRestoreRejectedToComposer');
+    const end = appSource.indexOf('function requeueRejectedMessage', start);
+    assert(start >= 0 && end > start, 'Could not locate canRestoreRejectedToComposer');
+    const makeCanRestore = new Function(
+      'currentSessionId', 'msgInput', 'pendingAttachments', 'uploadingAttachments',
+      `${appSource.slice(start, end)}\nreturn canRestoreRejectedToComposer;`,
+    );
+    const canRestore = (view, draft, pending, uploading, contextSessionId) => (
+      makeCanRestore(view, { value: draft }, pending, uploading)({ sessionId: contextSessionId })
+    );
+    assert(canRestore('session-a', '', [], [], 'session-a') === true,
+      'An empty composer in the originating session may take the rejected message back');
+    assert(canRestore('session-b', '', [], [], 'session-a') === false,
+      'A rejection from session A must not be restored into session B');
+    assert(canRestore('session-a', 'draft', [], [], 'session-a') === false,
+      'An existing draft must not be overwritten by the rejected message');
+    assert(canRestore('session-a', '', [], [{}], 'session-a') === false,
+      'An in-flight upload must force the rejected message back into the queue');
+  }
+
+  // 4. R11-1 / R11-2：失败回执带齐会话与请求标识；重连快照带当前轮次标识。
+  {
+    const env = mkEnv();
+    const modelServer = await startSlowModelServer(3000);
+    const errorSess = 'r11-error-identity';
+    const turnSess = 'r11-turn-identity';
+    writeSession(env, errorSess, { agent: 'claude', model: 'claude-unknown-model', gateway: 'direct-apirouter' });
+    writeSession(env, turnSess, { agent: 'claude', model: 'claude-model-one', gateway: 'direct-apirouter' });
+    const pass = 'Round11Identity!123';
+    const port = await getFreePort();
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/llmproxy/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        // R11-2：待启动期间重连，快照要带当前轮次的 requestId。放在错误用例之前，
+        // 让模型目录请求仍处于 3s 慢响应窗口，而不是已被 5 分钟缓存命中。
+        const sender = await connectWs(port, pass);
+        await nextMessage(sender.messages, sender.ws, (m) => m.type === 'session_list');
+        sender.ws.send(JSON.stringify({
+          type: 'message', text: 'pending turn identity', sessionId: turnSess, agent: 'claude', mode: 'yolo', requestId: 'req-r11-turn',
+        }));
+        await sleep(300);
+        const observer = await connectWs(port, pass);
+        await nextMessage(observer.messages, observer.ws, (m) => m.type === 'session_list');
+        observer.ws.send(JSON.stringify({ type: 'load_session', sessionId: turnSess }));
+        const info = await nextMessage(observer.messages, observer.ws,
+          (m) => m.type === 'session_info' && m.sessionId === turnSess);
+        assert(info.isRunning === true, 'A reconnected page must see the pending turn as running');
+        assert(info.turnRequestId === 'req-r11-turn',
+          `The snapshot must carry the pending turn id (got ${JSON.stringify(info.turnRequestId)})`);
+        observer.ws.send(JSON.stringify({ type: 'abort' }));
+        const cancelled = await nextMessage(observer.messages, observer.ws,
+          (m) => m.type === 'done' && m.sessionId === turnSess, 30000);
+        assert(cancelled.cancelled === true && cancelled.requestId === 'req-r11-turn',
+          'The cancelled terminal state must carry the same turn id');
+
+        // R11-1：模型校验失败的报错回执要带齐请求与会话标识，便于前端收尾。
+        const tab = await connectWs(port, pass);
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
+        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId: errorSess }));
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === errorSess);
+        tab.ws.send(JSON.stringify({
+          type: 'message', text: 'model rejected', sessionId: errorSess, agent: 'claude', mode: 'yolo', requestId: 'req-r11-error',
+        }));
+        const error = await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'error' && /模型/.test(m.message || ''), 30000);
+        assert(error.requestId === 'req-r11-error',
+          `The failure receipt must echo the request id (got ${JSON.stringify(error.requestId)})`);
+        assert(error.sessionId === errorSess,
+          `The failure receipt must name the session (got ${JSON.stringify(error.sessionId)})`);
+        assert(error.resetHistory === true, 'The failure receipt must request a history reload');
+        tab.ws.close();
+        sender.ws.close();
+        observer.ws.close();
+      });
+    } finally {
+      await modelServer.close();
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  // 5. R11-5：旧会话继承全局网关时，等待模型目录期间改全局默认，本轮仍用
+  //    提交时的有效路由（实际 CLI URL 与模型），下一轮才用新默认。
+  {
+    const env = mkEnv();
+    const modelServer = await startSlowModelServer(3000);
+    const sessionId = 'r11-inherit-route';
+    const nativeId = 'r11-inherit-native';
+    const nativeDir = path.join(env.home, '.claude', 'projects',
+      path.resolve(env.home).replace(/^\//, '').replace(/\//g, '-'));
+    mkdirp(nativeDir);
+    fs.writeFileSync(path.join(nativeDir, `${nativeId}.jsonl`), `${JSON.stringify({
+      type: 'user', sessionId: nativeId, cwd: env.home, message: { role: 'user', content: 'seed' },
+    })}\n`);
+    writeSession(env, sessionId, { agent: 'claude', model: 'claude-model-one', claudeSessionId: nativeId });
+    fs.writeFileSync(path.join(env.cfg, 'codex.json'), JSON.stringify({ gateway: 'direct-apirouter' }));
+    const settingsDump = path.join(env.root, 'claude-settings-dump.jsonl');
+    const pass = 'Round11InheritRoute!123';
+    const port = await getFreePort();
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        MOCK_CLAUDE_SETTINGS_DUMP: settingsDump,
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/llmproxy/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const tab = await connectWs(port, pass);
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
+        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
+        tab.ws.send(JSON.stringify({ type: 'message', text: 'inherit route first', sessionId, agent: 'claude', mode: 'yolo' }));
+        await sleep(500);
+
+        // 目录查询还在进行：改全局默认网关，并把磁盘上的会话模型改成新值。
+        fs.writeFileSync(path.join(env.cfg, 'codex.json'), JSON.stringify({ gateway: 'direct-llmproxy' }));
+        const onDisk = readSavedSession(env, sessionId);
+        onDisk.model = 'claude-model-two';
+        fs.writeFileSync(path.join(env.sess, `${sessionId}.json`), JSON.stringify(onDisk, null, 2));
+
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 30000);
+        const spawns = readSpawns(env, sessionId);
+        assert(spawns.length === 1, `The first round must spawn once (got ${spawns.length})`);
+        assert(String(spawns[0].args || '').includes('claude-model-one'),
+          `The first round must keep the inherited old model (args: ${spawns[0].args})`);
+        assert(!String(spawns[0].args || '').includes('claude-model-two'),
+          `A global switch while waiting must not leak into the current round (args: ${spawns[0].args})`);
+        const dump1 = fs.readFileSync(settingsDump, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+        assert(dump1.length === 1, `The first round must write one settings file (got ${dump1.length})`);
+        const url1 = String(dump1[0].settings?.env?.ANTHROPIC_BASE_URL || '');
+        assert(url1.includes('/apirouter'),
+          `The first round must use the resolved old global route (got ${url1})`);
+
+        // 第二轮按新的全局默认与新模型启动。
+        tab.ws.send(JSON.stringify({ type: 'message', text: 'inherit route second', sessionId, agent: 'claude', mode: 'yolo' }));
+        await nextMessage(tab.messages, tab.ws,
+          (m) => m.type === 'done' && m.sessionId === sessionId, 30000);
+        const spawns2 = readSpawns(env, sessionId);
+        assert(spawns2.length === 2, `The second round must spawn once (got ${spawns2.length})`);
+        assert(String(spawns2[1].args || '').includes('claude-model-two'),
+          `The second round must use the new model (args: ${spawns2[1].args})`);
+        const dump2 = fs.readFileSync(settingsDump, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+        assert(dump2.length === 2, `The second round must write a second settings file (got ${dump2.length})`);
+        const url2 = String(dump2[1].settings?.env?.ANTHROPIC_BASE_URL || '');
+        assert(url2.includes('/llmproxy'),
+          `The second round must follow the new global route (got ${url2})`);
+        assert(!readSavedSession(env, sessionId).codexGateway,
+          'An inherited session must keep codexGateway empty on disk for the next round');
+        tab.ws.close();
+      });
+    } finally {
+      await modelServer.close();
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  console.log('Review round 11 checks passed.');
+}
+
+async function testReviewRound12Checks() {
+  const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+
+  const mkEnv = () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round12-'));
+    const cfg = path.join(root, 'config');
+    const sess = path.join(root, 'sessions');
+    const logs = path.join(root, 'logs');
+    const home = path.join(root, 'home');
+    for (const d of [cfg, sess, logs, home]) mkdirp(d);
+    return { root, cfg, sess, logs, home, logPath: path.join(logs, 'process.log') };
+  };
+
+  const writeSession = (env, sessionId, fields) => {
+    const { gateway, ...rest } = fields;
+    const session = {
+      id: sessionId,
+      title: `round 12 ${fields.agent}`,
+      titleSource: 'prompt',
+      created: '2026-12-03T00:00:00.000Z',
+      updated: '2026-12-03T00:00:00.000Z',
+      agent: fields.agent,
+      model: fields.model || null,
+      codexGateway: gateway || '',
+      permissionMode: 'yolo',
+      totalCost: 0,
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      messages: [],
+      cwd: env.home,
+      ...rest,
+    };
+    fs.writeFileSync(path.join(env.sess, `${sessionId}.json`), JSON.stringify(session, null, 2));
+    return session;
+  };
+
+  const readSavedSession = (env, sessionId) => (
+    JSON.parse(fs.readFileSync(path.join(env.sess, `${sessionId}.json`), 'utf8'))
+  );
+
+  const readSpawns = (env, sessionId) => {
+    if (!fs.existsSync(env.logPath)) return [];
+    return fs.readFileSync(env.logPath, 'utf8').trim().split('\n').filter(Boolean)
+      .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+      .filter((entry) => entry?.event === 'process_spawn' && entry.sessionId === sessionId.slice(0, 8));
+  };
+
+  const startModelServer = async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'claude-model-one' }] }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return {
+      port: server.address().port,
+      close: () => new Promise((resolve) => server.close(resolve)),
+    };
+  };
+
+  // 1. R12-6 / R12-5：真实 done 分支按会话和轮次处理取消与失败回执；
+  //    页面已切到 B 时 A 的取消仍暂停 A，本页刚发出的请求不被快照覆盖。
+  {
+    const doneStart = appSource.indexOf("case 'done': {");
+    const doneEnd = appSource.indexOf("case 'system_message': {", doneStart);
+    const clearStart = appSource.indexOf('function clearPendingCreationRequestsForAgent');
+    const clearEnd = appSource.indexOf('function takePendingGoalForSession', clearStart);
+    assert(doneStart >= 0 && doneEnd > doneStart && clearStart >= 0 && clearEnd > clearStart,
+      'Could not locate the done handler for the round-12 behavior test');
+    const runDone = new Function(
+      'state', 'msg', 'deps',
+      `let currentSessionId = state.currentSessionId;
+let currentAgent = state.currentAgent;
+let activeTurnRequestId = state.activeTurnRequestId || '';
+let activeTurnContext = state.activeTurnContext || null;
+let localPendingRequestId = state.localPendingRequestId || '';
+let localPendingRequestSessionId = state.localPendingRequestSessionId || '';
+let pendingGoalForNewSession = state.pendingGoalForNewSession || null;
+let pendingGoalRequestId = state.pendingGoalRequestId || null;
+const pendingCreationRequests = state.pendingCreationRequests || new Map();
+const welcomeQueueRequestByAgent = state.welcomeQueueRequestByAgent || new Map();
+const { finishGenerating, tryDispatchQueuedMessage, updateGoalBar, pauseMessageQueueForSession, invalidateSessionCache, openSession } = deps;
+${appSource.slice(clearStart, clearEnd)}
+switch (0) { default:
+${appSource.slice(doneStart, doneEnd)}
+}
+return {};`,
+    );
+    const calls = [];
+    const deps = {
+      finishGenerating: (sessionId) => calls.push(['finish', sessionId]),
+      tryDispatchQueuedMessage: (sessionId) => calls.push(['dispatch', sessionId]),
+      updateGoalBar: () => {},
+      pauseMessageQueueForSession: (sessionId) => calls.push(['pause', sessionId]),
+      invalidateSessionCache: (sessionId) => calls.push(['invalidate', sessionId]),
+      openSession: (sessionId) => calls.push(['open', sessionId]),
+    };
+    const run = (state, msg) => {
+      calls.length = 0;
+      runDone(state, msg, deps);
+      return calls.slice();
+    };
+
+    // 页面已切到 B：A 的取消仍要暂停 A 的队列并失效缓存，但不能收 B 的生成态。
+    let result = run(
+      { currentSessionId: 'session-b', currentAgent: 'claude', activeTurnRequestId: 'turn-b' },
+      { type: 'done', sessionId: 'session-a', requestId: 'turn-a', cancelled: true, willContinue: false },
+    );
+    assert(result.some((entry) => entry[0] === 'pause' && entry[1] === 'session-a'),
+      `A cancel delivered while viewing B must still pause A (got ${JSON.stringify(result)})`);
+    assert(!result.some((entry) => entry[0] === 'finish' || entry[0] === 'dispatch'),
+      'A cancel delivered while viewing B must not finish or dispatch B');
+
+    // 同一会话里上一轮的取消迟到：不动新轮，也不暂停新队列。
+    result = run(
+      { currentSessionId: 'session-a', currentAgent: 'claude', activeTurnRequestId: 'turn-new' },
+      { type: 'done', sessionId: 'session-a', requestId: 'turn-old', cancelled: true, willContinue: false },
+    );
+    assert(!result.some((entry) => entry[0] === 'pause' || entry[0] === 'finish'),
+      'A stale cancel in the same session must not pause or finish the new turn');
+
+    // 本页刚发出、快照尚未确认的请求（localPending）被取消时仍要收尾。
+    result = run(
+      {
+        currentSessionId: 'session-a', currentAgent: 'claude',
+        activeTurnRequestId: 'turn-snapshot', localPendingRequestId: 'turn-local',
+        localPendingRequestSessionId: 'session-a',
+      },
+      { type: 'done', sessionId: 'session-a', requestId: 'turn-local', cancelled: true, willContinue: false },
+    );
+    assert(result.some((entry) => entry[0] === 'pause' && entry[1] === 'session-a')
+      && result.some((entry) => entry[0] === 'finish' && entry[1] === 'session-a'),
+      `The local pending request's own cancel must pause and finish it (got ${JSON.stringify(result)})`);
+  }
+
+  // 2. R12-5：真实 resetHistory 分支——本页刚发出的请求被快照改成观察另一轮后，
+  //    仍要按 localPendingRequestId 认领自己的失败回执。
+  {
+    const start = appSource.indexOf('if (msg.resetHistory) {');
+    // 分支内部新增了 stale 判断的 `break;`，不能取第一个 break 作为结尾。
+    const end = appSource.indexOf('// 弹窗新建会话', start);
+    assert(start >= 0 && end > start, 'Could not locate the resetHistory error branch');
+    const runReset = new Function(
+      'state', 'msg', 'deps',
+      `let currentSessionId = state.currentSessionId;
+let currentAgent = state.currentAgent;
+let activeTurnRequestId = state.activeTurnRequestId || '';
+let localPendingRequestId = state.localPendingRequestId || '';
+let localPendingRequestSessionId = state.localPendingRequestSessionId || '';
+let pendingGoalForNewSession = state.pendingGoalForNewSession || null;
+let pendingGoalRequestId = state.pendingGoalRequestId || null;
+let pendingClaudeRecoveryUi = state.pendingClaudeRecoveryUi || null;
+const pendingCreationRequests = state.pendingCreationRequests || new Map();
+const welcomeQueueRequestByAgent = state.welcomeQueueRequestByAgent || new Map();
+const { updateGoalBar, pauseMessageQueueForSession, invalidateSessionCache, finishGenerating, openSession } = deps;
+switch (0) { default:
+${appSource.slice(start, end)}
+}
+return {};`,
+    );
+    const calls = [];
+    const deps = {
+      updateGoalBar: () => {},
+      pauseMessageQueueForSession: (sessionId) => calls.push(['pause', sessionId]),
+      invalidateSessionCache: (sessionId) => calls.push(['invalidate', sessionId]),
+      finishGenerating: (sessionId) => calls.push(['finish', sessionId]),
+      openSession: (sessionId) => calls.push(['open', sessionId]),
+    };
+    const run = (state, msg) => {
+      calls.length = 0;
+      runReset(state, msg, deps);
+      return calls.slice();
+    };
+
+    let result = run(
+      {
+        currentSessionId: 'session-a', currentAgent: 'claude',
+        activeTurnRequestId: 'turn-snapshot', localPendingRequestId: 'turn-local',
+        localPendingRequestSessionId: 'session-a',
+      },
+      { type: 'error', resetHistory: true, sessionId: 'session-a', requestId: 'turn-local', message: '启动失败' },
+    );
+    assert(result.some((entry) => entry[0] === 'pause' && entry[1] === 'session-a')
+      && result.some((entry) => entry[0] === 'finish' && entry[1] === 'session-a'),
+      `A failure for the local pending request must pause and finish it (got ${JSON.stringify(result)})`);
+
+    result = run(
+      {
+        currentSessionId: 'session-a', currentAgent: 'claude',
+        activeTurnRequestId: 'turn-new', localPendingRequestId: 'turn-local',
+        localPendingRequestSessionId: 'session-a',
+      },
+      { type: 'error', resetHistory: true, sessionId: 'session-a', requestId: 'turn-old', message: '旧失败' },
+    );
+    assert(!result.some((entry) => entry[0] === 'pause' || entry[0] === 'finish'),
+      'A stale failure receipt in the same session must not pause or finish the new turn');
+  }
+
+  // 3. R12-2：A 的恢复提示在切到 B 后到达，不能结束 B 的生成态或弹窗。
+  {
+    const start = appSource.indexOf("case 'claude_recovery_required': {");
+    const end = appSource.indexOf("case 'claude_recovery_settled':", start);
+    assert(start >= 0 && end > start, 'Could not locate the claude_recovery_required handler');
+    const runRecovery = new Function(
+      'state', 'msg', 'deps',
+      `let currentSessionId = state.currentSessionId;
+let pendingClaudeRecoveryUi = state.pendingClaudeRecoveryUi || null;
+const msgInput = { value: '' };
+const pendingAttachments = [];
+const scheduleComposerDraftSave = () => {};
+const renderPendingAttachments = () => {};
+const autoResize = () => {};
+const { send, finishGenerating, showClaudeRecoveryModal } = deps;
+switch (0) { default:
+${appSource.slice(start, end)}
+}
+return {};`,
+    );
+    const calls = [];
+    const deps = {
+      send: (msg) => calls.push(['send', msg.type || '']),
+      finishGenerating: (sessionId) => calls.push(['finish', sessionId]),
+      showClaudeRecoveryModal: (msg) => calls.push(['modal', msg.sessionId]),
+    };
+    const run = (state, msg) => {
+      calls.length = 0;
+      runRecovery(state, msg, deps);
+      return calls.slice();
+    };
+
+    let result = run(
+      { currentSessionId: 'session-b' },
+      { type: 'claude_recovery_required', sessionId: 'session-a', recoveryToken: 'tok-a' },
+    );
+    assert(result.length === 0,
+      `A recovery prompt for another session must be ignored (got ${JSON.stringify(result)})`);
+
+    result = run(
+      { currentSessionId: 'session-a' },
+      { type: 'claude_recovery_required', sessionId: 'session-a', recoveryToken: 'tok-a' },
+    );
+    assert(result.some((entry) => entry[0] === 'finish' && entry[1] === 'session-a')
+      && result.some((entry) => entry[0] === 'modal' && entry[1] === 'session-a'),
+      'A recovery prompt for the open session must finish its turn and open the modal');
+  }
+
+  // 4. R12-4：session_info 不能把本页刚发出、尚未回执的请求覆盖成快照里的轮次。
+  {
+    assert(/localPendingForThisView/.test(appSource),
+      'session_info must keep local pending requests separate from the observed turn');
+    const snapshotStart = appSource.indexOf("case 'session_info':");
+    const snapshotEnd = appSource.indexOf('// 只有发起创建请求的那次 session_info', snapshotStart);
+    const snapshotSource = appSource.slice(snapshotStart, snapshotEnd);
+    assert(/turnRequestId[\s\S]{0,200}if \(!localPendingForThisView\)/.test(snapshotSource),
+      'The snapshot turn id must not overwrite a local pending request');
+    assert(/localPendingRequestId[\s\S]{0,200}localPendingRequestSessionId/.test(snapshotSource),
+      'The local pending check must compare both the request id and its session');
+  }
+
+  // 5. R12-7：压缩与重放沿用空模型/固定路由，而不是退回磁盘上的下一轮配置。
+  {
+    const serverSource = fs.readFileSync(path.join(REPO_DIR, 'server.js'), 'utf8');
+    assert(/const roundModel = fixedRoute \? fixedRoute\.model : session\.model;/.test(serverSource),
+      'The round snapshot must keep the fixed model, including the empty (CLI default) value');
+    assert(/pendingCompactRetries\.set\(sessionId,[\s\S]{0,400}fixedRoute: entry\.fixedRoute \|\| null/.test(serverSource),
+      'A mid-run compact retry must carry the fixed route into the replay');
+    assert(/fixedRoute: retry\.fixedRoute \|\| null/.test(serverSource)
+      || /fixedRoute: pendingCompactRetries\.get\(sessionId\)\?\.fixedRoute/.test(serverSource),
+      'Compact and replay calls must pass the fixed route down');
+  }
+
+  // 6. R12-1：agy 空网关不继承 Codex 全局默认，实际使用 antigravity.env 的地址。
+  {
+    const env = mkEnv();
+    const modelServer = await startModelServer();
+    const agyBase = `http://127.0.0.1:${modelServer.port}/antigravity`;
+    mkdirp(path.join(env.home, '.agents'));
+    fs.writeFileSync(path.join(env.home, '.agents', 'antigravity.env'),
+      `ANTIGRAVITY_GEMINI_BASE_URL=${agyBase}/v1\nANTIGRAVITY_GEMINI_API_KEY=sk-agy-default\n`);
+    const pass = 'Round12AgyDefault!123';
+    const port = await getFreePort();
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
+        ws.send(JSON.stringify({ type: 'new_session', agent: 'agy', cwd: env.home, mode: 'yolo' }));
+        const info = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'agy');
+        let text = '';
+        const errors = [];
+        ws.on('message', (raw) => {
+          try {
+            const msg = JSON.parse(raw.toString());
+            if (msg.type === 'text_delta') text += msg.text || '';
+            if (msg.type === 'error') errors.push(msg.message || '');
+          } catch {}
+        });
+        ws.send(JSON.stringify({
+          type: 'message', text: 'agy default route', sessionId: info.sessionId, agent: 'agy', mode: 'yolo',
+        }));
+        await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === info.sessionId, 30000);
+        assert(text.includes(`gw=${agyBase}`),
+          `An empty agy route must use antigravity.env instead of the Codex default (got text=${JSON.stringify(text)} errors=${JSON.stringify(errors)} spawns=${readSpawns(env, info.sessionId).length})`);
+        assert(readSpawns(env, info.sessionId).length === 1,
+          'The default agy request must still spawn the CLI');
+        ws.close();
+      });
+    } finally {
+      await modelServer.close();
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  // 7. R12-3 / R12-10：同一 token 在所有挂载页结算；恢复重放沿用原 requestId。
+  {
+    const env = mkEnv();
+    const slowClaudePath = path.join(env.root, 'slow-claude.js');
+    fs.writeFileSync(slowClaudePath, `#!/usr/bin/env node
+const crypto = require('crypto');
+let data = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { data += chunk; });
+process.stdin.on('end', () => {
+  const args = process.argv.slice(2);
+  const resumeIndex = args.indexOf('--resume');
+  const sessionId = resumeIndex >= 0 && args[resumeIndex + 1] ? args[resumeIndex + 1] : crypto.randomUUID();
+  const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+  write({ type: 'system', session_id: sessionId });
+  write({ type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text: 'RECOVERY_REPLAY_STARTED' }] } });
+  setTimeout(() => write({ type: 'result', session_id: sessionId, total_cost_usd: 0 }), 4000);
+});
+`);
+    fs.chmodSync(slowClaudePath, 0o755);
+    const sessionId = 'r12-recovery-settle';
+    writeSession(env, sessionId, {
+      agent: 'claude',
+      claudeSessionId: '01a1dead-dead-7ade-8bad-000000000012',
+      messages: [{ role: 'user', content: 'preserved history', timestamp: '2026-12-03T00:00:00.000Z' }],
+      importedFrom: 'mock-project',
+    });
+    const pass = 'Round12Recovery!123';
+    const port = await getFreePort();
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: slowClaudePath,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+      }, async () => {
+        const tabA = await connectWs(port, pass);
+        const tabB = await connectWs(port, pass);
+        await nextMessage(tabA.messages, tabA.ws, (msg) => msg.type === 'session_list');
+        await nextMessage(tabB.messages, tabB.ws, (msg) => msg.type === 'session_list');
+        tabA.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        tabB.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tabA.messages, tabA.ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+        await nextMessage(tabB.messages, tabB.ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+
+        tabA.ws.send(JSON.stringify({
+          type: 'message', text: 'recover shared token', sessionId, agent: 'claude', mode: 'yolo', requestId: 'req-r12-first',
+        }));
+        const recoveryA = await nextMessage(tabA.messages, tabA.ws,
+          (msg) => msg.type === 'claude_recovery_required' && msg.sessionId === sessionId);
+        const recoveryB = await nextMessage(tabB.messages, tabB.ws,
+          (msg) => msg.type === 'claude_recovery_required' && msg.sessionId === sessionId);
+        assert(recoveryA.recoveryToken === recoveryB.recoveryToken,
+          'Both pages must receive the same recovery token');
+
+        // 一页取消：两页都收到结算，另一页手里的 token 随即失效。
+        tabA.ws.send(JSON.stringify({
+          type: 'claude_recovery_choice', recoveryToken: recoveryA.recoveryToken, sessionId, action: 'cancel',
+        }));
+        const settledA = await nextMessage(tabA.messages, tabA.ws,
+          (msg) => msg.type === 'claude_recovery_settled' && msg.recoveryToken === recoveryA.recoveryToken);
+        const settledB = await nextMessage(tabB.messages, tabB.ws,
+          (msg) => msg.type === 'claude_recovery_settled' && msg.recoveryToken === recoveryA.recoveryToken);
+        assert(settledA.action === 'cancelled' && settledB.action === 'cancelled',
+          'A cancel must settle the shared token on every page');
+        tabB.ws.send(JSON.stringify({
+          type: 'claude_recovery_choice', recoveryToken: recoveryA.recoveryToken, sessionId, action: 'new_context',
+        }));
+        const expired = await nextMessage(tabB.messages, tabB.ws,
+          (msg) => msg.type === 'error' && /恢复选项已过期/.test(msg.message || ''));
+        assert(expired && readSpawns(env, sessionId).length === 0,
+          'A consumed token must not start the CLI from another page');
+
+        // 重新发送：这次一页恢复，另一页收到同一个结算并关闭弹窗。
+        tabA.ws.send(JSON.stringify({
+          type: 'message', text: 'recover shared token', sessionId, agent: 'claude', mode: 'yolo', requestId: 'req-r12-replay',
+        }));
+        const recoveryA2 = await nextMessage(tabA.messages, tabA.ws,
+          (msg) => msg.type === 'claude_recovery_required' && msg.sessionId === sessionId);
+        await nextMessage(tabB.messages, tabB.ws,
+          (msg) => msg.type === 'claude_recovery_required' && msg.recoveryToken === recoveryA2.recoveryToken);
+        tabB.ws.send(JSON.stringify({
+          type: 'claude_recovery_choice', recoveryToken: recoveryA2.recoveryToken, sessionId, action: 'new_context',
+        }));
+        const settledReplay = await nextMessage(tabA.messages, tabA.ws,
+          (msg) => msg.type === 'claude_recovery_settled' && msg.recoveryToken === recoveryA2.recoveryToken);
+        assert(settledReplay.action === 'recovered',
+          'A recovery must settle the shared token on every page');
+
+        // R12-10：重放期间的新快照仍标识本轮原 requestId。
+        const observer = await connectWs(port, pass);
+        await nextMessage(observer.messages, observer.ws, (msg) => msg.type === 'session_list');
+        observer.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        const snapshot = await nextMessage(observer.messages, observer.ws,
+          (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+        assert(snapshot.isRunning === true && snapshot.turnRequestId === 'req-r12-replay',
+          `The replay snapshot must keep the original turn id (got ${JSON.stringify(snapshot.turnRequestId)})`);
+        // observer 的 load_session 会把运行中会话的输出重绑到它自己，因此 done 落在 observer。
+        await nextMessage(observer.messages, observer.ws,
+          (msg) => msg.type === 'done' && msg.sessionId === sessionId, 30000);
+        await nextMessage(tabA.messages, tabA.ws,
+          (msg) => msg.type === 'background_done' && msg.sessionId === sessionId, 30000);
+        await nextMessage(tabB.messages, tabB.ws,
+          (msg) => msg.type === 'background_done' && msg.sessionId === sessionId, 30000);
+        assert(readSpawns(env, sessionId).length === 1,
+          `The recovery replay must spawn exactly once (got ${readSpawns(env, sessionId).length})`);
+        tabA.ws.close();
+        tabB.ws.close();
+        observer.ws.close();
+      });
+    } finally {
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  // 8. R12-8：CLI 不存在时所有挂载页收到同一个失败终态，历史撤回未执行的消息。
+  {
+    const env = mkEnv();
+    const sessionId = 'r12-spawn-missing';
+    writeSession(env, sessionId, { agent: 'claude', model: 'claude-model-one', messages: [] });
+    const pass = 'Round12Spawn!123';
+    const port = await getFreePort();
+    const missingClaude = path.join(env.root, 'no-such-claude');
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: missingClaude,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
+        APIROUTER_API_KEY: 'sk-api-unit',
+      }, async () => {
+        const tabA = await connectWs(port, pass);
+        const tabB = await connectWs(port, pass);
+        await nextMessage(tabA.messages, tabA.ws, (msg) => msg.type === 'session_list');
+        await nextMessage(tabB.messages, tabB.ws, (msg) => msg.type === 'session_list');
+        tabA.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        tabB.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(tabA.messages, tabA.ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+        await nextMessage(tabB.messages, tabB.ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+
+        tabA.ws.send(JSON.stringify({
+          type: 'message', text: 'never executed', sessionId, agent: 'claude', mode: 'yolo', requestId: 'req-r12-spawn',
+        }));
+        const errorA = await nextMessage(tabA.messages, tabA.ws,
+          (msg) => msg.type === 'error' && /Claude CLI/.test(msg.message || ''), 30000);
+        const errorB = await nextMessage(tabB.messages, tabB.ws,
+          (msg) => msg.type === 'error' && /Claude CLI/.test(msg.message || ''), 30000);
+        assert(errorA.sessionId === sessionId && errorB.sessionId === sessionId,
+          'Every mounted page must receive the failed start for its own session');
+        assert(errorA.resetHistory === true && errorB.resetHistory === true,
+          'A start failure must ask every page to reload the history');
+        await sleep(300);
+        const saved = readSavedSession(env, sessionId);
+        assert(!saved.messages.some((m) => m.role === 'user' && m.content === 'never executed'),
+          'The never-executed user message must be withdrawn from disk');
+        tabA.ws.close();
+        tabB.ws.close();
+      });
+    } finally {
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  // 9. R12-9：Claude 走 custom 模板时不等待未使用的 Codex 托管代理。
+  {
+    const env = mkEnv();
+    const modelServer = await startModelServer();
+    const sessionId = 'r12-custom-template';
+    writeSession(env, sessionId, {
+      agent: 'claude',
+      model: 'claude-model-one',
+      gateway: 'proxy-apirouter',
+      messages: [],
+    });
+    mkdirp(path.join(env.home, '.claude'));
+    fs.writeFileSync(path.join(env.cfg, 'model.json'), JSON.stringify({
+      mode: 'custom',
+      activeTemplate: 'tpl',
+      templates: [{
+        name: 'tpl',
+        apiKey: 'sk-template-unit',
+        apiBase: `http://127.0.0.1:${modelServer.port}/custom-template`,
+      }],
+    }));
+    const pass = 'Round12Template!123';
+    const port = await getFreePort();
+    try {
+      await withServer({
+        PORT: String(port),
+        CC_WEB_PASSWORD: pass,
+        CC_WEB_CONFIG_DIR: env.cfg,
+        CC_WEB_SESSIONS_DIR: env.sess,
+        CC_WEB_LOGS_DIR: env.logs,
+        HOME: env.home,
+        CLAUDE_PATH: MOCK_CLAUDE,
+        CODEX_PATH: MOCK_CODEX,
+        AGY_PATH: MOCK_AGY,
+        CC_WEB_CODEX_PROXY_DISABLED: '1',
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/llmproxy/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
+      }, async () => {
+        const { ws, messages } = await connectWs(port, pass);
+        await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
+        ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+        await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+        ws.send(JSON.stringify({
+          type: 'message', text: 'template route', sessionId, agent: 'claude', mode: 'yolo',
+        }));
+        const done = await nextMessage(messages, ws,
+          (msg) => msg.type === 'done' && msg.sessionId === sessionId, 30000);
+        assert(done && readSpawns(env, sessionId).length === 1,
+          'A custom-template Claude turn must start even when the Codex proxy is disabled');
+        const settingsPath = path.join(env.home, '.claude', 'settings.json');
+        const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        assert(String(settings?.env?.ANTHROPIC_BASE_URL || '').includes('/custom-template'),
+          `The custom template address must be applied (got ${settings?.env?.ANTHROPIC_BASE_URL})`);
+        ws.close();
+      });
+    } finally {
+      await modelServer.close();
+      fs.rmSync(env.root, { recursive: true, force: true });
+    }
+  }
+
+  console.log('Review round 12 checks passed.');
+}
+
 async function testMidRunRecoveryAttach() {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-midrun-recovery-'));
   const configDir = path.join(tempRoot, 'config');
@@ -5770,8 +11682,10 @@ async function testPendingSpawnCancellation() {
         await nextMessage(messages, ws, (msg) => msg.type === 'error' && /正在处理中/.test(msg.message || ''));
         send('abort');
         send('list_sessions');
+        // 已取消的待启动请求不再占用会话：abort 后用户立即重发不必等待旧请求
+        // 从路由校验返回；旧请求在下一个检查点自行收尾并回 done。
         await nextMessage(messages, ws, (msg) => msg.type === 'session_list'
-          && msg.sessions.some((item) => item.id === sessionId && item.isRunning));
+          && msg.sessions.some((item) => item.id === sessionId && !item.isRunning));
         modelsResponse.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: [{ id: model }] }));
         await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId && msg.willContinue === false);
         assert(!(await load()).isRunning, 'Cancelled session must return to idle');

@@ -15,7 +15,7 @@
       document.documentElement.dataset.theme = theme;
     })();
   </script>
-  <link rel="stylesheet" href="style.css?v=1.5.1-my.85">
+  <link rel="stylesheet" href="style.css?v=1.5.1-my.86">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
 </head>
 <body>
@@ -24,7 +24,7 @@
     <div class="login-box">
       <div class="login-logo">CC</div>
       <h2>CC-Web</h2>
-      <p>Claude / Codex Web Chat</p>
+      <p>Claude / Codex / Antigravity Web Chat</p>
       <form id="login-form">
         <input type="password" id="login-password" placeholder="输入密码" autocomplete="current-password" autofocus>
         <button type="submit">登录</button>
@@ -136,11 +136,13 @@
           <div id="chat-agent-menu" class="chat-agent-menu" hidden>
             <button type="button" class="chat-agent-option active" data-agent="claude">Claude</button>
             <button type="button" class="chat-agent-option" data-agent="codex">Codex</button>
+            <button type="button" class="chat-agent-option" data-agent="agy">Antigravity</button>
           </div>
         </div>
         <div id="chat-gateway-anchor" class="chat-pill-anchor" hidden>
           <button id="chat-gateway" class="chat-gateway" type="button" aria-haspopup="menu" aria-expanded="false" hidden></button>
           <div id="chat-gateway-menu" class="chat-agent-menu chat-gateway-menu" hidden>
+            <button type="button" class="chat-agent-option" data-gateway="cli-default">CLI / 默认配置</button>
             <button type="button" class="chat-agent-option" data-gateway="proxy-apirouter">代理走 apirouter</button>
             <button type="button" class="chat-agent-option" data-gateway="proxy-llmproxy">代理走 llmproxy</button>
             <button type="button" class="chat-agent-option" data-gateway="direct-apirouter">直连 apirouter</button>
@@ -253,7 +255,7 @@
     <header class="session-overview-header">
       <div class="session-overview-heading">
         <h1 id="session-overview-title">会话总台</h1>
-        <p id="session-overview-summary"><span id="session-overview-total">0</span> 条会话，来自 Claude 与 Codex</p>
+        <p id="session-overview-summary"><span id="session-overview-total">0</span> 条会话，来自 Claude、Codex 与 Antigravity</p>
       </div>
       <div class="session-overview-search">
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m12.6 12.6 4 4"/></svg>
@@ -272,6 +274,7 @@
         <button type="button" class="session-overview-filter active" data-overview-agent="all">全部 <span id="session-overview-agent-all-count">0</span></button>
         <button type="button" class="session-overview-filter" data-overview-agent="claude">Claude <span id="session-overview-agent-claude-count">0</span></button>
         <button type="button" class="session-overview-filter" data-overview-agent="codex">Codex <span id="session-overview-agent-codex-count">0</span></button>
+        <button type="button" class="session-overview-filter" data-overview-agent="agy">Antigravity <span id="session-overview-agent-agy-count">0</span></button>
       </div>
       <div class="session-overview-filter-group session-overview-status-filters" role="group" aria-label="按状态筛选">
         <button type="button" class="session-overview-filter active" data-overview-status="all">全部状态</button>
@@ -324,6 +327,6 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.1/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.0.11/purify.min.js"></script>
-  <script src="app.js?v=1.5.1-my.83"></script>
+  <script src="app.js?v=1.5.1-my.86"></script>
 </body>
 </html>

@@ -1770,6 +1770,11 @@ mark.search-hit.current {
   background: transparent;
   border: none;
 }
+/* Antigravity avatar: transparent bg */
+.msg.assistant.agent-agy .msg-avatar {
+  background: transparent;
+  border: none;
+}
 
 .msg-bubble {
   padding: 12px 16px;
@@ -2600,6 +2605,20 @@ mark.search-hit.current {
 .message-queue-remove:hover {
   color: var(--danger);
   background: rgba(192, 85, 58, 0.1);
+}
+.message-queue-reclaim {
+  appearance: none;
+  flex-shrink: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--accent);
+  padding: 2px 8px;
+  font: inherit;
+  cursor: pointer;
+}
+.message-queue-reclaim:hover {
+  border-color: var(--accent);
 }
 .attachment-tray {
   display: flex;
@@ -3812,6 +3831,7 @@ mark.search-hit.current {
 }
 .session-title-audit-agent.agent-claude { --overview-agent-color: var(--accent); }
 .session-title-audit-agent.agent-codex { --overview-agent-color: var(--success); }
+.session-title-audit-agent.agent-agy { --overview-agent-color: #2b7de9; }
 .session-title-audit-running {
   color: #9a6f14;
   font-size: 10px;
@@ -4152,6 +4172,7 @@ mark.search-hit.current {
 }
 .session-overview .agent-claude { --overview-agent-color: var(--accent); }
 .session-overview .agent-codex { --overview-agent-color: var(--success); }
+.session-overview .agent-agy { --overview-agent-color: #2b7de9; }
 .session-overview-group-mix span { color: var(--overview-agent-color); }
 .session-overview-group-items {
   overflow: hidden;

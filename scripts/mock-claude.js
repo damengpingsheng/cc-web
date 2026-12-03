@@ -22,6 +22,17 @@ function readStdin() {
     ? args[resumeIndex + 1]
     : crypto.randomUUID();
 
+  // Regression-only: dump the per-spawn settings file so tests can assert which
+  // upstream URL a Claude turn actually used (proxy vs direct share the flag).
+  const settingsIndex = args.indexOf('--settings');
+  const settingsDump = process.env.MOCK_CLAUDE_SETTINGS_DUMP || '';
+  if (settingsDump && settingsIndex >= 0 && args[settingsIndex + 1]) {
+    try {
+      const settings = JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8'));
+      fs.appendFileSync(settingsDump, `${JSON.stringify({ args, settings })}\n`);
+    } catch {}
+  }
+
   const input = (await readStdin()).trim();
   const usesStreamJson = inputFormatIndex >= 0 && args[inputFormatIndex + 1] === 'stream-json';
 
@@ -325,6 +336,12 @@ function readStdin() {
   }
 
   if (effectiveInput === '/compact') {
+    // Optional delay so regression can keep the compact process in flight while
+    // another tab's late cancellation lands.
+    const compactDelay = Number(process.env.MOCK_CLAUDE_COMPACT_DELAY_MS || 0);
+    if (Number.isFinite(compactDelay) && compactDelay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, compactDelay));
+    }
     const boundaryUuid = crypto.randomUUID();
     state.compacted = true;
     if (state.resultIsErrorPending) {
@@ -399,7 +416,9 @@ function readStdin() {
   process.stdout.write(`${JSON.stringify({
     type: 'result',
     session_id: sessionId,
-    total_cost_usd: 0,
+    // 默认为 0；需要观察成本归属的用例（如被拒绝的 /compact 不得把普通轮成本扣掉）
+    // 通过 MOCK_CLAUDE_RESULT_COST 注入非零值。
+    total_cost_usd: Number(process.env.MOCK_CLAUDE_RESULT_COST || 0),
     duration_api_ms: 1500,
     usage: {
       input_tokens: 120,

@@ -28,7 +28,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { StringDecoder } = require('string_decoder');
-const { spawn, spawnSync } = require('child_process');
+const { spawn, spawnSync, execFile } = require('child_process');
 const { WebSocketServer } = require('ws');
 const { createAgentRuntime } = require('./lib/agent-runtime');
 const {
@@ -49,9 +49,11 @@ const { createGatewayEnvResolver } = require('./lib/gateway-env');
 const { createCodexProxyManager } = require('./lib/codex-proxy-manager');
 const {
   normalizeGateway,
+  normalizeGatewayForAgent,
   gatewayParts,
   gatewayLabel,
   defaultNewSessionGateway,
+  CLI_DEFAULT_GATEWAY,
 } = require('./lib/gateway-routing');
 const {
   mergeCodexHistoryByUserTurn,
@@ -72,6 +74,8 @@ const PORT = parseInt(process.env.PORT) || 8002;
 const HOST = process.env.HOST || '127.0.0.1';
 const CLAUDE_PATH = process.env.CLAUDE_PATH || 'claude';
 const CODEX_PATH = process.env.CODEX_PATH || 'codex';
+const AGY_PATH = process.env.AGY_PATH || (fs.existsSync('/opt/antigravity/bin/agy') ? '/opt/antigravity/bin/agy' : 'agy');
+const AGY_ADMIN_SETTINGS_PATH = process.env.CC_WEB_AGY_ADMIN_SETTINGS_PATH || '/etc/antigravity/admin_settings.json';
 const CODEX_PROXY_PORT = Number.parseInt(process.env.CODEX_PROXY_PORT || process.env.CC_WEB_CODEX_PROXY_PORT || '8787', 10);
 const CODEX_PROXY_PATH = process.env.CC_WEB_CODEX_PROXY_PATH
   || path.join(process.env.HOME || process.env.USERPROFILE || '', 'Tools', 'codex-api-proxy', 'codex_api_proxy.py');
@@ -400,16 +404,18 @@ function buildSummaryPrompt(sessionTitle, lastUserMsg, fullText, isError, errorD
     `要求：1. 不超过 200 字  2. 可以有序号和适当分段  3. 不要罗列具体代码、函数名、文件路径等细节  4. 不使用 markdown 格式（无星号、井号、横线等符号）`;
 }
 
-async function buildNotifyContent(entry, session, completionError, contextLimitExceeded) {
+async function buildNotifyContent(entry, session, completionError, contextLimitExceeded, autoCompacted = false) {
   const title = session?.title || 'Untitled';
   const agent = entry.agent || 'claude';
-  const agentLabel = agent === 'codex' ? 'Codex' : 'Claude';
+  const agentLabel = getAgentLabel(agent);
   const hasTools = (entry.toolCalls || []).length > 0;
 
   // Determine notify title
   let notifyTitle;
-  if (contextLimitExceeded) {
+  if (autoCompacted) {
     notifyTitle = `⚠ ${title} 上下文已压缩`;
+  } else if (contextLimitExceeded) {
+    notifyTitle = `⚠ ${title} 上下文已达上限`;
   } else if (completionError) {
     notifyTitle = `✗ ${title} 任务异常`;
   } else if (hasTools) {
@@ -419,8 +425,13 @@ async function buildNotifyContent(entry, session, completionError, contextLimitE
   }
 
   // Context limit: fixed message, no AI
-  if (contextLimitExceeded) {
+  if (autoCompacted) {
     return { title: notifyTitle, content: `${agentLabel} 会话上下文已达上限，已自动触发压缩。\n会话: ${title}` };
+  }
+  if (contextLimitExceeded) {
+    const lines = [`${agentLabel} 会话上下文已达上限，请新建会话或执行 /clear。`, `会话: ${title}`];
+    if (completionError) lines.push(`错误: ${completionError.slice(0, 200)}`);
+    return { title: notifyTitle, content: lines.join('\n') };
   }
 
   // Check if summary is enabled and applicable
@@ -856,33 +867,6 @@ const midRunCompactCounts = new Map();
 // 单次用户请求连续触发 P0 自动 compact-replay 计数：sessionId -> count
 const autoCompactReplayCounts = new Map();
 const AUTO_COMPACT_MAX_RETRIES = MIDRUN_MAX_CONTINUATIONS;
-const inFlightMessageSpawns = new Map();
-const abortedPendingSpawns = new Set();
-
-async function awaitWithPendingSpawn(sessionId, fn) {
-  inFlightMessageSpawns.set(sessionId, (inFlightMessageSpawns.get(sessionId) || 0) + 1);
-  try {
-    return await fn();
-  } finally {
-    const remaining = (inFlightMessageSpawns.get(sessionId) || 0) - 1;
-    if (remaining > 0) inFlightMessageSpawns.set(sessionId, remaining);
-    else inFlightMessageSpawns.delete(sessionId);
-  }
-}
-
-function isSessionRunning(sessionId) {
-  return !!(sessionId && (activeProcesses.has(sessionId) || (inFlightMessageSpawns.get(sessionId) || 0) > 0));
-}
-
-function resolveSessionWs(sessionId, fallbackWs) {
-  if (fallbackWs && fallbackWs.readyState === 1 && wsSessionMap.get(fallbackWs) === sessionId) {
-    return fallbackWs;
-  }
-  for (const [client, sid] of wsSessionMap) {
-    if (sid === sessionId && client.readyState === 1) return client;
-  }
-  return (fallbackWs && fallbackWs.readyState === 1) ? fallbackWs : null;
-}
 
 // Per-session loop timers. Schedule data itself is persisted on session.loop.
 const activeLoops = new Map();
@@ -896,6 +880,149 @@ const sessionBodySearch = createSessionBodySearch({ sessionsDir: SESSIONS_DIR })
 
 // Track which session each ws is viewing: ws -> sessionId
 const wsSessionMap = new Map();
+
+// 消息已收到、但子进程尚未拉起的窗口（等待默认模型 / 网关校验等）。
+// 前端在这段时间已经显示「停止」，abort 必须能取消这次还没开始的运行。
+// 每个 ws 只保留最近一次登记的 token，避免旧请求误取消新请求。
+const pendingRuns = new Map();
+// 同一会话可能有多个待启动请求（不同标签页），按 sessionId 汇总占用。
+// pendingRuns 对每个 ws 只留最近一个 token，单看它会漏掉被覆盖但仍在等待的请求。
+const pendingRunSessions = new Map();
+let pendingRunSeq = 0;
+
+// pendingCompactRetries / pendingSlashCommands 的归属 id：一次会写这些状态的
+// 请求（用户消息、/compact 等斜杠命令、自动压缩续跑）持有唯一 id，取消时只清理
+// 自己写的那份，不能按 sessionId 无条件删除——同一会话可能有另一个标签页
+// 正在推进自己的压缩/重放链。
+function nextPendingRunOwnerId() {
+  return ++pendingRunSeq;
+}
+
+function trackPendingRunSession(token) {
+  if (!token || !token.sessionId) return;
+  let tokens = pendingRunSessions.get(token.sessionId);
+  if (!tokens) {
+    tokens = new Map();
+    pendingRunSessions.set(token.sessionId, tokens);
+  }
+  tokens.set(token.id, token);
+  return token;
+}
+
+function untrackPendingRunSession(token) {
+  if (!token || !token.sessionId) return;
+  const tokens = pendingRunSessions.get(token.sessionId);
+  if (!tokens) return;
+  tokens.delete(token.id);
+  if (tokens.size === 0) pendingRunSessions.delete(token.sessionId);
+}
+
+function beginPendingRun(ws, sessionId) {
+  // 没有 WS（后台 /loop、断线续跑）也按 sessionId 登记占用，否则另一轮会同时
+  // 拉起第二个 CLI，共用同一份 output.jsonl。pendingRuns 只放有 WS 的请求：
+  // abort 需要能通过页面定位到该停的那一个。
+  if (!ws && !sessionId) return null;
+  const token = { id: nextPendingRunOwnerId(), cancelled: false, sessionId: sessionId || '' };
+  trackPendingRunSession(token);
+  return token;
+}
+
+// 取消入口挂在 ws 上，必须等本次请求通过占用检查后再登记：同一 ws 上另一条
+// 消息被“正在处理中”拒绝时，它不能把仍在等待的前一条挤出 pendingRuns，
+// 否则用户点停止时找不到该取消的那一轮。
+function attachPendingRunWs(ws, token) {
+  if (!ws || !token || token.cancelled) return;
+  pendingRuns.set(ws, token);
+}
+
+// 会话创建出来后才能确定 sessionId：从 session_info 到 activeProcesses 登记之间
+// 还有 await（例如 Codex 代理就绪），这个窗口也要算作同一会话的占用。
+function attachPendingRunSession(token, sessionId) {
+  if (!token || !sessionId || token.sessionId) return;
+  token.sessionId = sessionId;
+  trackPendingRunSession(token);
+}
+
+// 同一会话的手动消息可能还在等模型目录/网关校验（尚未 activeProcesses），
+// 此时 /loop 到点或另一个标签页再发消息都必须视为“忙”，否则会在同一会话上
+// 叠加启动第二轮。已取消的请求不会再拉起 CLI（每个 await 检查点都会拦住），
+// 不占用会话，用户 abort 后可以立即重发。excludeTokens 用于放行同一个请求
+// 内部的续跑（如预防压缩）。
+//
+// 后台 /loop 到点时没有页面挂载，getSessionSocket 取不到 WS。占用是“会话正在跑
+// 一轮”，不是“这个 WS 正在跑一轮”，所以 handleMessage 在没有 WS 时也生成一份
+// 按 sessionId 的 token（不登记 pendingRuns，abort 定位仍只认挂载中的 WS）。
+function hasPendingRunForSession(sessionId, excludeTokens = null) {
+  if (!sessionId) return false;
+  const tokens = pendingRunSessions.get(sessionId);
+  if (!tokens || tokens.size === 0) return false;
+  const excluded = excludeTokens
+    ? (Array.isArray(excludeTokens) ? excludeTokens : [excludeTokens])
+    : [];
+  for (const token of tokens.values()) {
+    if (token.cancelled) continue;
+    if (!excluded.includes(token)) return true;
+  }
+  return false;
+}
+
+function endPendingRun(ws, token) {
+  if (!token) return;
+  if (ws && pendingRuns.get(ws) === token) pendingRuns.delete(ws);
+  untrackPendingRunSession(token);
+}
+
+// 压缩/斜杠状态由发起请求登记：取消、被拒绝、收尾时都只清自己写的那一份，
+// 同一会话里另一个标签页的压缩链不受影响。
+function clearPendingStateOwnedBy(sessionId, ownerId) {
+  if (!sessionId || !ownerId) return;
+  if (pendingCompactRetries.get(sessionId)?.ownerId === ownerId) {
+    pendingCompactRetries.delete(sessionId);
+  }
+  if (pendingSlashCommands.get(sessionId)?.ownerId === ownerId) {
+    pendingSlashCommands.delete(sessionId);
+  }
+}
+
+function isPendingRunCancelled(token) {
+  // 取消状态跟着请求自己的 token：Map 只负责定位「当前该停哪个请求」。
+  // 若拿 Map 里的当前 token 做身份比对，abort 后用户又发了新请求时，
+  // 旧请求已记下的取消会被新 token 遮掉，旧请求仍会拉起 CLI。
+  return Boolean(token && token.cancelled);
+}
+
+function cancelPendingRun(ws) {
+  const token = ws ? pendingRuns.get(ws) : null;
+  if (!token) return false;
+  token.cancelled = true;
+  return true;
+}
+
+// /clear 会清空会话上下文，此刻还在等模型目录/代理就绪的请求必须一起取消；
+// 否则就绪后仍会拉起 CLI，并把清空前的消息重新写回历史。
+function cancelPendingRunsForSession(sessionId) {
+  if (!sessionId) return;
+  const tokens = pendingRunSessions.get(sessionId);
+  if (!tokens) return;
+  for (const token of tokens.values()) token.cancelled = true;
+}
+
+function bumpWsViewSeq(ws) {
+  if (!ws) return 0;
+  ws._ccwebViewSeq = (ws._ccwebViewSeq || 0) + 1;
+  return ws._ccwebViewSeq;
+}
+
+function isWsViewCurrent(ws, viewSeq) {
+  return Boolean(ws && ws.readyState === 1 && ws._ccwebViewSeq === viewSeq);
+}
+
+function runAsyncWsHandler(ws, action, promise) {
+  Promise.resolve(promise).catch((err) => {
+    plog('ERROR', 'ws_handler_error', { action, error: err?.message || String(err) });
+    wsSend(ws, { type: 'error', message: '请求处理失败，请查看服务端日志。' });
+  });
+}
 
 // Default fallback MODEL_MAP (overridden by model config at runtime)
 // opus/sonnet use [1m] suffix to enable 1M context window by default
@@ -919,13 +1046,117 @@ const gatewayModelsCache = {
 // 非对话模型（向量/重排/OCR）不能用于 -p 会话，从候选列表里剔除
 const NON_CHAT_MODEL_RE = /(embedding|reranker|rerank|ocr)/i;
 
-const VALID_AGENTS = new Set(['claude', 'codex']);
+const VALID_AGENTS = new Set(['claude', 'codex', 'agy']);
 
 // Final fallback only. New Codex sessions prefer:
 // 1) active custom profile model
 // 2) ~/.codex/config.toml top-level model
 // 3) this constant
 const DEFAULT_CODEX_MODEL = 'gpt-5.5';
+const AGY_MODELS_TTL_MS = 5 * 60 * 1000;
+const AGY_MODELS_FAIL_TTL_MS = 60 * 1000;
+let agyModelsCache = { models: null, ts: 0, ok: false };
+let agyModelsInFlight = null;
+
+function formatAgyModelLabel(modelId) {
+  const id = String(modelId || '').trim();
+  if (!id) return '';
+  if (id === 'gemini-pro-orchestrator') return 'Orchestrator (Carbon)';
+  if (id === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)';
+  if (id === 'gemini-pro-orchestrator-argon') return 'Orchestrator (Argon)';
+  const m = id.match(/^gemini-4-([a-z]+)-(low|medium|high|xhigh|max)$/i);
+  if (m) {
+    const family = m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase();
+    const effort = m[2].toLowerCase() === 'xhigh'
+      ? 'XHigh'
+      : m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase();
+    return `Gemini 4 ${family} (${effort})`;
+  }
+  return id;
+}
+
+function readAgyAdminSettingsModels() {
+  try {
+    if (!fs.existsSync(AGY_ADMIN_SETTINGS_PATH)) return [];
+    const parsed = JSON.parse(fs.readFileSync(AGY_ADMIN_SETTINGS_PATH, 'utf8'));
+    const list = parsed?.models?.list;
+    if (!Array.isArray(list)) return [];
+    return list
+      .map((item) => {
+        const value = String(item?.modelId || item?.id || '').trim();
+        if (!value) return null;
+        return {
+          value,
+          label: String(item?.displayName || '').trim() || formatAgyModelLabel(value),
+          desc: 'Antigravity 托管模型',
+        };
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function parseAgyModelsStdout(stdout) {
+  const parsed = [];
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || /^Fetching\s+/i.test(trimmed)) continue;
+    const [idPart, ...rest] = trimmed.split('\t');
+    const value = String(idPart || '').trim();
+    if (!value || /\s/.test(value)) continue;
+    const label = rest.join('\t').trim() || formatAgyModelLabel(value);
+    parsed.push({ value, label, desc: 'Antigravity CLI 模型' });
+  }
+  return parsed;
+}
+
+function getCachedAgyCatalogModels() {
+  const staticModels = readAgyAdminSettingsModels();
+  if (staticModels.length > 0) return staticModels;
+  if (agyModelsCache.ok && Array.isArray(agyModelsCache.models)) {
+    return agyModelsCache.models;
+  }
+  return [];
+}
+
+function resolveDefaultAgyModel() {
+  return getCachedAgyCatalogModels()[0]?.value || '';
+}
+
+async function loadAgyModelOptions() {
+  const staticModels = readAgyAdminSettingsModels();
+  if (staticModels.length > 0) return staticModels;
+  const now = Date.now();
+  if (agyModelsCache.models !== null) {
+    const ttl = agyModelsCache.ok ? AGY_MODELS_TTL_MS : AGY_MODELS_FAIL_TTL_MS;
+    if (now - agyModelsCache.ts < ttl) return agyModelsCache.models;
+  }
+  if (agyModelsInFlight) return agyModelsInFlight;
+
+  agyModelsInFlight = new Promise((resolve) => {
+    execFile(AGY_PATH, ['models'], {
+      encoding: 'utf8',
+      timeout: 8000,
+      // 与正常对话子进程同一套清理：目录查询同样不能继承 CC_WEB_PASSWORD。
+      env: sanitizeAgentChildEnv(process.env),
+    }, (err, stdout) => {
+      const parsed = err ? [] : parseAgyModelsStdout(stdout);
+      const ok = !err && parsed.length > 0;
+      agyModelsCache = { models: ok ? parsed : [], ts: Date.now(), ok };
+      resolve(agyModelsCache.models);
+    });
+  }).finally(() => {
+    agyModelsInFlight = null;
+  });
+
+  return agyModelsInFlight;
+}
+
+async function resolveDefaultAgyModelAsync() {
+  const models = await loadAgyModelOptions();
+  return models[0]?.value || '';
+}
 
 // === Model Config ===
 const DEFAULT_MODEL_CONFIG = {
@@ -1547,6 +1778,10 @@ function resolveAnthropicGateway(gateway) {
   return gatewayEnv.resolveAnthropicGateway(gateway);
 }
 
+function resolveAgyDefaultGateway() {
+  return gatewayEnv.resolveAgyDefaultGateway();
+}
+
 function codexProxyBaseUrl() {
   return activeCodexProxyBaseUrl || `http://127.0.0.1:${CODEX_PROXY_PORT}`;
 }
@@ -1700,9 +1935,10 @@ function claudeRouteSwitchHint(upstream) {
 // Claude Code sends session.model unchanged.  Reject only when the selected
 // upstream returned a real model list and the model is absent from it; a
 // failed lookup must not block an otherwise working request.
-async function validateClaudeModelForRoute(session, model = session?.model) {
+async function validateClaudeModelForRoute(session, model = session?.model, gateway = session?.codexGateway) {
   if (!isClaudeSession(session) || !model) return { ok: true };
-  const route = resolveClaudeRoute(session);
+  // 网关由调用方固定传入：校验期间磁盘上的会话可能已被切走，不能回头再读。
+  const route = gatewayParts(gateway || loadCodexConfig().gateway);
   const models = await fetchGatewayModels(route.upstream);
   if (!models) return { ok: true, route, models, unknown: true };
   if (gatewayModelMatches(model, models) || isClaudePickerModel(model)) {
@@ -1933,9 +2169,9 @@ function normalizeAgent(agent) {
  *
  * **新增字段必须在此设默认值**，否则旧 session 加载时会是 undefined。
  *
- * 当前在此设默认值的字段：agent / claudeSessionId / codexThreadId /
- * codexHomeDir / codexRuntimeKey / codexProvider / totalCost / totalUsage / taskMode /
- * sshHostId / remoteCwd / messages。
+ * 当前在此设默认值的字段：agent / claudeSessionId / codexThreadId / agyConversationId /
+ * agyCountedRunIds / codexHomeDir / codexRuntimeKey / codexProvider / totalCost / totalUsage /
+ * taskMode / sshHostId / remoteCwd / messages。
  *
  * 注意：permissionMode / hasUnread / updated **不**在此设默认值：
  *   - permissionMode 由 handleNewSession / handleMessage 创建时显式赋值（默认 'yolo'）
@@ -1951,9 +2187,13 @@ function normalizeSession(session) {
   if (!session || typeof session !== 'object') return session;
   session.agent = normalizeAgent(session.agent);
   // 空值表示旧会话没有会话级选择，运行时继续跟随全局 gateway。
-  session.codexGateway = session.codexGateway ? normalizeGateway(session.codexGateway) : '';
+  session.codexGateway = session.codexGateway
+    ? normalizeGatewayForAgent(session.agent, session.codexGateway)
+    : '';
   if (!Object.prototype.hasOwnProperty.call(session, 'claudeSessionId')) session.claudeSessionId = null;
   if (!Object.prototype.hasOwnProperty.call(session, 'codexThreadId')) session.codexThreadId = null;
+  if (!Object.prototype.hasOwnProperty.call(session, 'agyConversationId')) session.agyConversationId = null;
+  if (!Array.isArray(session.agyCountedRunIds)) session.agyCountedRunIds = [];
   if (!Object.prototype.hasOwnProperty.call(session, 'codexHomeDir')) session.codexHomeDir = '';
   if (!Object.prototype.hasOwnProperty.call(session, 'codexRuntimeKey')) session.codexRuntimeKey = '';
   if (!Object.prototype.hasOwnProperty.call(session, 'codexProvider')) session.codexProvider = '';
@@ -1994,6 +2234,13 @@ function normalizeSession(session) {
   return session;
 }
 
+function getAgentLabel(agent) {
+  const normalized = normalizeAgent(agent);
+  if (normalized === 'codex') return 'Codex';
+  if (normalized === 'agy') return 'Antigravity';
+  return 'Claude';
+}
+
 function getSessionAgent(session) {
   return normalizeAgent(session?.agent);
 }
@@ -2002,17 +2249,39 @@ function isClaudeSession(session) {
   return getSessionAgent(session) === 'claude';
 }
 
+function isCodexSession(session) {
+  return getSessionAgent(session) === 'codex';
+}
+
+function isAgySession(session) {
+  return getSessionAgent(session) === 'agy';
+}
+
+function usesTokenUsageAccounting(agent) {
+  const normalized = normalizeAgent(agent);
+  return normalized === 'codex' || normalized === 'agy';
+}
+
+function supportsNativeSlashCompact(agent) {
+  const normalized = normalizeAgent(agent);
+  return normalized === 'claude' || normalized === 'codex';
+}
+
 function getRuntimeSessionId(session) {
   if (!session) return null;
-  return getSessionAgent(session) === 'codex'
-    ? (session.codexThreadId || null)
-    : (session.claudeSessionId || null);
+  const agent = getSessionAgent(session);
+  if (agent === 'codex') return session.codexThreadId || null;
+  if (agent === 'agy') return session.agyConversationId || null;
+  return session.claudeSessionId || null;
 }
 
 function setRuntimeSessionId(session, runtimeId) {
   if (!session) return;
-  if (getSessionAgent(session) === 'codex') {
+  const agent = getSessionAgent(session);
+  if (agent === 'codex') {
     session.codexThreadId = runtimeId || null;
+  } else if (agent === 'agy') {
+    session.agyConversationId = runtimeId || null;
   } else {
     session.claudeSessionId = runtimeId || null;
   }
@@ -3066,13 +3335,19 @@ function sendSessionList(ws) {
             // Codex 侧同理：~/.codex/sessions 下 rollout jsonl 的文件名（codex thread id），
             // 侧栏 Codex 会话项的标题下方展示这一行。
             codexThreadId: s.codexThreadId || '',
+            agyConversationId: s.agyConversationId || '',
             model: sessionModelLabel(s) || '',
             effort: s.effort || '',
             codexGateway: s.codexGateway || '',
           };
           sessionSummaryCache.set(f, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
         }
-        sessions.push({ ...summary, isRunning: isSessionRunning(summary.id) });
+        // 等待模型目录/代理就绪的请求还没登记 activeProcesses，但会话确实在跑一轮；
+        // 列表不反映它，切走再打开时前端会把待启动会话显示成空闲、没有停止按钮。
+        sessions.push({
+          ...summary,
+          isRunning: activeProcesses.has(summary.id) || hasPendingRunForSession(summary.id),
+        });
       } catch {}
     }
     // 会话删除后同步丢掉缓存条目，避免 Map 随删除次数无限增长
@@ -3256,18 +3531,18 @@ function runSessionLoop(sessionId) {
   scheduleSessionLoop(sessionId);
 
   const ws = getSessionSocket(sessionId);
-  if (activeProcesses.has(sessionId)) {
+  if (activeProcesses.has(sessionId) || hasPendingRunForSession(sessionId)) {
     wsSend(ws, { type: 'system_message', message: `◎ Loop · 当前任务仍在运行，已跳过本轮；下次 ${formatLoopInterval(intervalMs)} 后重试。` });
     return;
   }
 
   wsSend(ws, { type: 'system_message', message: `◎ Loop · 正在执行周期提示：${prompt}` });
-  handleMessage(ws, {
+  runAsyncWsHandler(ws, 'loop_run', handleMessage(ws, {
     text: prompt,
     sessionId,
     mode: session.permissionMode || 'yolo',
     agent: getSessionAgent(session),
-  }, { hideInHistory: true });
+  }, { hideInHistory: true, preserveViewSeq: true }));
 }
 
 function restoreSessionLoops() {
@@ -3286,8 +3561,8 @@ function restoreSessionLoops() {
 /**
  * 增量 tail 文件，遇到完整行回调 onLine。
  *
- * 双保险机制：fs.watch() 监听 + 500ms 备份轮询。按字节偏移只读新内容，
- * 缓冲半截 JSON 行直到 newline。
+ * 双保险机制：fs.watch() 监听 + 备份轮询（500ms；watcher 建不起来时 100ms）。
+ * 按字节偏移只读新内容，缓冲半截 JSON 行直到 newline。
  *
  * 主要用途：tail sessions/<id>-run/output.jsonl 把 Claude/Codex 流式输出
  * 推回前端。详见 docs/RUNTIME.md "FileTailer"。
@@ -3312,10 +3587,12 @@ class FileTailer {
       });
       this.watcher.on('error', () => {});
     } catch {}
-    // Backup poll every 500ms (fs.watch not always reliable on all systems)
+    // Backup poll: fs.watch not always reliable on all systems. When the watcher
+    // cannot be created at all (e.g. inotify watch limit reached), poll faster so
+    // events still arrive in order instead of landing in one batched read.
     this.interval = setInterval(() => {
       if (!this.stopped) this.readNew();
-    }, 500);
+    }, this.watcher ? 500 : 100);
   }
 
   readNew() {
@@ -3437,12 +3714,19 @@ function usageTotalsEqual(left, right) {
 
 function completedTurnStats(entry, completedAtMs) {
   if (!entry?.lastUsage) return null;
-  const agent = entry.agent === 'codex' ? 'codex' : 'claude';
-  const startMs = Number(entry.startedAtMs);
-  const completedMs = Number(completedAtMs);
-  const turnStartMs = Number(entry.turnStartedAtMs);
-  const turnEndMs = Number.isFinite(completedMs) ? completedMs : Number(entry.turnEndedAtMs);
-  const hasTurnWindow = Number.isFinite(turnStartMs) && Number.isFinite(turnEndMs) && turnEndMs >= turnStartMs;
+  const agent = normalizeAgent(entry.agent);
+  // null/'' 不能进 Number()：Number(null) === 0 会被当成 1970 年起点，
+  // 4 秒的进程就能算出几十年的时长。
+  const toFiniteMs = (value) => (
+    value === null || value === undefined || value === '' ? NaN : Number(value)
+  );
+  const startMs = toFiniteMs(entry.startedAtMs);
+  const completedMs = toFiniteMs(completedAtMs);
+  const turnStartMs = toFiniteMs(entry.turnStartedAtMs);
+  const turnEndMs = Number.isFinite(completedMs) ? completedMs : toFiniteMs(entry.turnEndedAtMs);
+  // 事件同批读取时 turn.started 与 turn.completed 会落在同一时刻，窗口为 0ms；
+  // 0 不能当测速依据，回退到进程时长（来源改成 process_wall_time）。
+  const hasTurnWindow = Number.isFinite(turnStartMs) && Number.isFinite(turnEndMs) && turnEndMs > turnStartMs;
   const processEndMs = Number.isFinite(completedMs) ? completedMs : Number(entry.turnEndedAtMs);
   const hasProcessWindow = Number.isFinite(startMs) && Number.isFinite(processEndMs) && processEndMs >= startMs;
 
@@ -3459,6 +3743,10 @@ function completedTurnStats(entry, completedAtMs) {
     durationIncludesToolWait = false;
   } else if (agent === 'codex' && hasTurnWindow) {
     durationSource = 'codex_turn_started_to_completed';
+  } else if (agent === 'agy' && Number(entry.turnDurationMs) > 0) {
+    durationMs = Number(entry.turnDurationMs);
+    durationSource = 'agy_turn_duration';
+    durationIncludesToolWait = true;
   }
 
   return createTurnStats({
@@ -3469,7 +3757,7 @@ function completedTurnStats(entry, completedAtMs) {
     durationIncludesToolWait,
     usageSource: entry.usageSource || (agent === 'claude'
       ? (entry.claudeUsageFromResult ? 'claude_result' : 'claude_assistant')
-      : 'codex_turn_completed'),
+      : (agent === 'agy' ? 'agy_result' : 'codex_turn_completed')),
     completedAt: Number.isFinite(turnEndMs) ? new Date(turnEndMs).toISOString() : new Date().toISOString(),
   });
 }
@@ -3869,9 +4157,31 @@ function formatRuntimeError(agent, raw, context = {}) {
   const condensed = condenseRuntimeError(raw);
   const exitInfo = typeof context.exitCode === 'number' ? `（退出码 ${context.exitCode}）` : '';
   if (!condensed) {
-    return agent === 'codex'
-      ? `Codex 任务异常结束${exitInfo}，但 CLI 没有返回更多错误信息。`
-      : `Claude 任务异常结束${exitInfo}，但 CLI 没有返回更多错误信息。`;
+    if (agent === 'codex') return `Codex 任务异常结束${exitInfo}，但 CLI 没有返回更多错误信息。`;
+    if (agent === 'agy') return `Antigravity 任务异常结束${exitInfo}，但 CLI 没有返回更多错误信息。`;
+    return `Claude 任务异常结束${exitInfo}，但 CLI 没有返回更多错误信息。`;
+  }
+
+  if (agent === 'agy') {
+    if (/ENOENT|not found|No such file/i.test(condensed)) {
+      return '找不到 Antigravity CLI。请检查 AGY_PATH 配置，或确认 `/opt/antigravity/bin/agy` 与系统 PATH 中可直接运行 `agy`。';
+    }
+    if (/unexpected argument|unknown flag|flag provided but not defined|Usage:\s*agy/i.test(raw || '')) {
+      return `Antigravity CLI 参数不兼容：${firstMeaningfulLine(condensed)}。建议检查当前 agy 版本与 cc-web 的参数约定是否匹配。`;
+    }
+    if (/permission denied|EACCES|EPERM/i.test(condensed)) {
+      return 'Antigravity CLI 启动失败：当前环境没有足够权限执行该命令或访问目标目录。';
+    }
+    if (/authentication|unauthorized|forbidden|api key|credential|\b401\b|\b403\b/i.test(condensed)) {
+      return 'Antigravity 鉴权失败。请检查网关 API Key 或 `~/.agents/antigravity.env` 配置是否有效。';
+    }
+    if (/rate limit|too many requests|\b429\b|quota|billing|credits/i.test(condensed)) {
+      return 'Antigravity 请求被额度或速率限制拦截。请检查网关配额或稍后重试。';
+    }
+    if (/network|timed out|timeout|ECONNRESET|ENOTFOUND|TLS|certificate|fetch failed/i.test(condensed)) {
+      return 'Antigravity 运行时网络请求失败。请检查当前网络、网关地址或证书环境后重试。';
+    }
+    return `Antigravity 任务失败${exitInfo}：${condensed}`;
   }
 
   if (agent === 'codex') {
@@ -3924,15 +4234,15 @@ function compactDoneMessage(agent) {
 }
 
 function initStartMessage(agent) {
-  return agent === 'codex'
-    ? '正在分析项目并生成 AGENTS.md ...'
-    : '正在分析项目并生成 CLAUDE.md ...';
+  if (agent === 'codex' || agent === 'agy') return '正在分析项目并生成 AGENTS.md ...';
+  return '正在分析项目并生成 CLAUDE.md ...';
 }
 
-function buildCodexInitPrompt(cwd) {
+function buildCodexInitPrompt(cwd, agent = 'codex') {
   const targetPath = path.join(cwd || process.cwd(), 'AGENTS.md');
+  const agentName = agent === 'agy' ? 'Antigravity' : 'Codex';
   return [
-    'You are running cc-web\'s /init for a Codex session.',
+    `You are running cc-web's /init for a ${agentName} session.`,
     'Analyze the current workspace and create or update AGENTS.md at the repository root.',
     `The file path to write is: ${targetPath}`,
     'Requirements:',
@@ -4307,17 +4617,18 @@ function handleProcessComplete(sessionId, exitCode, signal) {
       ? (actionableStderr || null)
       : null
   );
+  const sessionAgent = entry.agent || 'claude';
   const hasProcessFailure = !!(
     rawCompletionError
     || entry.claudeResultIsError
     || (typeof exitCode === 'number' && exitCode !== 0)
     || signal
   );
+  const contextLimitSource = sessionAgent === 'agy'
+    ? (rawCompletionError ? `${stderrSnippet || ''}\n${rawCompletionError}` : '')
+    : `${entry.fullText || ''}\n${stderrSnippet || ''}\n${rawCompletionError || ''}`;
   contextLimitExceeded = (!intentionalAbort && hasProcessFailure)
-    ? isContextLimitError(
-      entry.agent || 'claude',
-      `${entry.fullText || ''}\n${stderrSnippet || ''}\n${rawCompletionError || ''}`,
-    )
+    ? isContextLimitError(sessionAgent, contextLimitSource)
     : false;
   let completionError = rawCompletionError ? formatRuntimeError(entry.agent || 'claude', rawCompletionError, { exitCode, signal }) : null;
   if (!entry.lastError && rawCompletionError) entry.lastError = rawCompletionError;
@@ -4428,6 +4739,13 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   let compactAutoTrigger = 'error';
   let midRunLimitReached = false;
   let autoCompactLimitReached = false;
+  // 自动续跑链（compact 重试 / 运行中熔断续跑）随后会拉起新的 handleMessage；
+  // 状态归属 id 在这里统一分配，写状态和发起续跑用同一个，取消时才能精确清理。
+  let continuationOwnerId = null;
+  const takeContinuationOwnerId = () => {
+    if (!continuationOwnerId) continuationOwnerId = nextPendingRunOwnerId();
+    return continuationOwnerId;
+  };
 
   // Compact/replay is a logical continuation of the failed turn, not a UI-only
   // action. Decide it before checking WebSocket state so a detached task can
@@ -4444,7 +4762,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
       }
     }
   }
-  if (contextLimitExceeded && !pendingSlash && !midRunCompactAbort && !userAbort && session && getRuntimeSessionId(session)) {
+  if (contextLimitExceeded && !pendingSlash && !midRunCompactAbort && !userAbort && session && getRuntimeSessionId(session) && supportsNativeSlashCompact(entry.agent)) {
     // A hidden mid-run continuation can itself hit P0 repeatedly. Count those
     // compactions against the same budget as proactive mid-run interruptions.
     const isMidRunContinuation = !!entry.midRunContinuation;
@@ -4462,6 +4780,8 @@ function handleProcessComplete(sessionId, exitCode, signal) {
           hideInHistory: true,
           skipUserHistory: true,
           rootTaskText: pendingRetry?.rootTaskText || entry.rootTaskText,
+          ownerId: takeContinuationOwnerId(),
+          fixedRoute: pendingRetry?.fixedRoute || entry.fixedRoute || null,
         });
         shouldAutoCompact = true;
       }
@@ -4479,6 +4799,8 @@ function handleProcessComplete(sessionId, exitCode, signal) {
           hideInHistory: pendingRetry?.hideInHistory || entry.hideInHistory,
           skipUserHistory: true,
           rootTaskText: pendingRetry?.rootTaskText || entry.rootTaskText,
+          ownerId: takeContinuationOwnerId(),
+          fixedRoute: pendingRetry?.fixedRoute || entry.fixedRoute || null,
         });
         shouldAutoCompact = true;
       }
@@ -4503,6 +4825,10 @@ function handleProcessComplete(sessionId, exitCode, signal) {
           reason: 'auto',
           trigger: 'midrun',
           hideInHistory: true,
+          ownerId: takeContinuationOwnerId(),
+          // 运行中熔断后的重放同样沿用本轮实际启动的网关/模型；缺了这份快照，
+          // 默认模型或 agy 空网关会在重放时退回磁盘上下一轮的配置。
+          fixedRoute: entry.fixedRoute || null,
           skipUserHistory: true,
         });
         shouldAutoCompact = true;
@@ -4671,7 +4997,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
       if (!notifyCfg.provider || notifyCfg.provider === 'off') return;
       if ((notifyCfg.summary?.trigger || 'background') !== 'always') return;
       const sess = loadSession(sessionId);
-      buildNotifyContent(entry, sess, completionError, contextLimitExceeded).then(({ title: ntitle, content }) => {
+      buildNotifyContent(entry, sess, completionError, contextLimitExceeded, shouldAutoCompact).then(({ title: ntitle, content }) => {
         sendNotification(ntitle, content);
       });
     })();
@@ -4685,7 +5011,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
       // Process completed while browser was disconnected — notify all connected clients
       const sess = broadcastBackgroundDone(sessionId, entry);
       // Push notification (background task)
-      buildNotifyContent(entry, sess, completionError, contextLimitExceeded).then(({ title: ntitle, content }) => {
+      buildNotifyContent(entry, sess, completionError, contextLimitExceeded, shouldAutoCompact).then(({ title: ntitle, content }) => {
         sendNotification(ntitle, content);
       });
     }
@@ -4693,22 +5019,32 @@ function handleProcessComplete(sessionId, exitCode, signal) {
 
   if (retryCodexWithoutResume && entry.ws && entry.ws.readyState === 1 && session) {
     wsSend(entry.ws, { type: 'system_message', message: '当前 Codex 线程包含无法由 cc-web 回放的宿主工具调用，已自动新建上下文并重试本次请求。' });
-    handleMessage(entry.ws, {
+    runAsyncWsHandler(entry.ws, 'codex_resume_fallback', handleMessage(entry.ws, {
       text: entry.inputText,
       sessionId,
       mode: entry.mode || session.permissionMode || 'yolo',
       agent: 'codex',
-    }, { hideInHistory: true, codexResumeFallbackAttempted: true });
+    }, {
+      hideInHistory: true,
+      codexResumeFallbackAttempted: true,
+      preserveViewSeq: true,
+      fixedRoute: entry.fixedRoute || null,
+    }));
     return;
   }
 
   if (shouldRetryCodexEmptyFinal && entry.ws && entry.ws.readyState === 1 && session) {
-    handleMessage(entry.ws, {
+    runAsyncWsHandler(entry.ws, 'codex_empty_final_retry', handleMessage(entry.ws, {
       text: CODEX_EMPTY_FINAL_RETRY_PROMPT,
       sessionId,
       mode: entry.mode || session.permissionMode || 'yolo',
       agent: 'codex',
-    }, { hideInHistory: true, codexEmptyFinalRetry: true });
+    }, {
+      hideInHistory: true,
+      codexEmptyFinalRetry: true,
+      preserveViewSeq: true,
+      fixedRoute: entry.fixedRoute || null,
+    }));
     return;
   }
 
@@ -4727,7 +5063,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
       const retry = pendingCompactRetries.get(sessionId);
       if (retry?.text) {
         pendingCompactRetries.delete(sessionId);
-        handleMessage(
+        runAsyncWsHandler(continuationWs, 'compact_retry_replay', handleMessage(
           continuationWs,
           { text: retry.text, sessionId, mode: retry.mode || session.permissionMode || 'yolo' },
           {
@@ -4736,16 +5072,31 @@ function handleProcessComplete(sessionId, exitCode, signal) {
             isCompactReplay: true,
             midRunContinuation: !!retry.hideInHistory,
             rootTaskText: retry.rootTaskText || null,
+            preserveViewSeq: true,
+            // 原消息重放沿用本轮压缩时已校验的网关/模型。
+            fixedRoute: retry.fixedRoute || null,
           },
-        );
+        ));
       }
       return;
     }
   }
 
   if (shouldAutoCompact && session) {
-    pendingSlashCommands.set(sessionId, { kind: 'compact' });
-    handleMessage(continuationWs, { text: '/compact', sessionId, mode: session.permissionMode || 'yolo' }, { hideInHistory: true });
+    // 续跑状态归属 id 跟随上面写入重试条目时分配的那个；这里只发 /compact，
+    // 万一同会话另一标签页取消自己的请求，不能顺手清掉这条链。
+    const ownerId = pendingCompactRetries.get(sessionId)?.ownerId || takeContinuationOwnerId();
+    pendingSlashCommands.set(sessionId, { kind: 'compact', ownerId });
+    runAsyncWsHandler(continuationWs, 'auto_compact', handleMessage(
+      continuationWs,
+      { text: '/compact', sessionId, mode: session.permissionMode || 'yolo' },
+      {
+        hideInHistory: true,
+        preserveViewSeq: true,
+        pendingStateOwnerId: ownerId,
+        fixedRoute: pendingCompactRetries.get(sessionId)?.fixedRoute || entry.fixedRoute || null,
+      },
+    ));
     return;
   }
 
@@ -4844,16 +5195,25 @@ function recoverProcesses() {
       }
 
       const pid = parseInt(fs.readFileSync(pidPath, 'utf8'));
+      const runIdPath = path.join(dir, 'run-id');
       let runStartedAtMs = null;
       let outputCompletedAtMs = null;
       try { runStartedAtMs = fs.statSync(pidPath).mtimeMs; } catch {}
       try { outputCompletedAtMs = fs.statSync(outputPath).mtimeMs; } catch {}
+      let runId = '';
+      try {
+        if (fs.existsSync(runIdPath)) runId = fs.readFileSync(runIdPath, 'utf8').trim();
+      } catch {}
+      if (!runId) {
+        runId = runStartedAtMs ? `pid_${pid}_${Math.round(runStartedAtMs)}` : `pid_${pid}`;
+      }
 
       if (isProcessRunning(pid)) {
         console.log(`[recovery] Re-attaching to session ${sessionId} (PID ${pid})`);
         plog('INFO', 'recovery_alive', { sessionId: sessionId.slice(0, 8), pid, agent });
         const entry = {
           pid,
+          runId,
           ws: null,
           agent,
           fullText: '',
@@ -4925,6 +5285,7 @@ function recoverProcesses() {
         if (fs.existsSync(outputPath)) {
           const tempEntry = {
             pid: 0,
+            runId,
             ws: null,
             agent,
             fullText: '',
@@ -4993,7 +5354,19 @@ function recoverProcesses() {
               }
             }
             if (tempEntry.lastCost) session.totalCost = (session.totalCost || 0) + tempEntry.lastCost;
-            if (tempEntry.lastUsage) session.totalUsage = recoveredSessionUsage(session, tempEntry);
+            if (tempEntry.lastUsage) {
+              if (session.agent === 'agy') {
+                const countedIds = Array.isArray(session.agyCountedRunIds) ? session.agyCountedRunIds : [];
+                if (!tempEntry.runId || !countedIds.includes(tempEntry.runId)) {
+                  session.totalUsage = recoveredSessionUsage(session, tempEntry);
+                  if (tempEntry.runId) {
+                    session.agyCountedRunIds = [...countedIds.slice(-31), tempEntry.runId];
+                  }
+                }
+              } else {
+                session.totalUsage = recoveredSessionUsage(session, tempEntry);
+              }
+            }
             if (!tempEntry.lastError) {
               session.lastTurnStats = completedTurnStats(tempEntry, outputCompletedAtMs);
             }
@@ -5244,9 +5617,9 @@ wss.on('connection', (ws, req) => {
     switch (msg.type) {
       case 'message':
         if (msg.text && msg.text.trim().startsWith('/') && !/^\/goal(?:\s|$)/i.test(msg.text.trim())) {
-          handleSlashCommand(ws, msg.text.trim(), msg.sessionId, msg.agent);
+          runAsyncWsHandler(ws, 'slash_command', handleSlashCommand(ws, msg.text.trim(), msg.sessionId, msg.agent));
         } else {
-          handleMessage(ws, msg);
+          runAsyncWsHandler(ws, 'message', handleMessage(ws, msg));
         }
         break;
       case 'claude_recovery_choice':
@@ -5256,7 +5629,7 @@ wss.on('connection', (ws, req) => {
         handleAbort(ws);
         break;
       case 'new_session':
-        handleNewSession(ws, msg);
+        runAsyncWsHandler(ws, 'new_session', handleNewSession(ws, msg));
         break;
       case 'load_session':
         handleLoadSession(ws, msg.sessionId);
@@ -5268,7 +5641,7 @@ wss.on('connection', (ws, req) => {
         handleRenameSession(ws, msg.sessionId, msg.title);
         break;
       case 'audit_session_titles':
-        handleAuditSessionTitles(ws);
+        runAsyncWsHandler(ws, 'audit_session_titles', handleAuditSessionTitles(ws));
         break;
       case 'apply_session_titles':
         handleApplySessionTitles(ws, msg.changes);
@@ -5277,10 +5650,10 @@ wss.on('connection', (ws, req) => {
         handleSetMode(ws, msg.sessionId, msg.mode);
         break;
       case 'set_session_gateway':
-        handleSetSessionGateway(ws, msg.sessionId, msg.gateway);
+        runAsyncWsHandler(ws, 'set_session_gateway', handleSetSessionGateway(ws, msg.sessionId, msg.gateway));
         break;
       case 'list_models':
-        handleListModels(ws);
+        runAsyncWsHandler(ws, 'list_models', handleListModels(ws, msg));
         break;
       case 'list_sessions':
         sendSessionList(ws);
@@ -5551,7 +5924,7 @@ function handleSaveModelConfig(ws, newConfig) {
       const sessionId = file.slice(0, -5);
       try {
         const session = loadSession(sessionId);
-        if (!session?.model || session.agent === 'codex') continue;
+        if (!session?.model || !isClaudeSession(session)) continue;
         const tier = modelToTier.get(session.model);
         if (tier && MODEL_MAP[tier] !== session.model) {
           session.model = MODEL_MAP[tier];
@@ -5648,13 +6021,19 @@ function handleSaveCodexConfig(ws, newConfig) {
 // 优先对齐终端 claude CLI：三个别名槽位按真实模型名显示，登记项里与槽位重复的不再列一遍；
 // 没登记时回落到网关全量，网关也不可用时回落到 MODEL_MAP 的别名，保证选择器始终有内容。
 // codexModels 是 Codex agent 专用的候选，与 claude 的列表互不影响。
-async function handleListModels(ws) {
+async function handleListModels(ws, msg = {}) {
   // ~/.claude/settings.json can change while the process is running. Refresh
   // slots on every request so /model never shows the startup snapshot.
   applyModelConfig();
+  const requestedAgent = msg?.agent ? normalizeAgent(msg.agent) : '';
+  const shouldQueryAgy = !requestedAgent || requestedAgent === 'agy';
   const picker = loadClaudePickerModels();
-  const gateway = picker.length > 0 ? null : await fetchGatewayModels('llmproxy');
-  const codexModels = await loadCodexModelOptions();
+  const [gateway, codexModels, agyModels] = await Promise.all([
+    picker.length > 0 ? Promise.resolve(null) : fetchGatewayModels('llmproxy'),
+    loadCodexModelOptions(),
+    shouldQueryAgy ? loadAgyModelOptions() : Promise.resolve(getCachedAgyCatalogModels()),
+  ]);
+  const agyDefaultModel = agyModels[0]?.value || '';
   // 槽位对应的真实模型名，去掉 [1m] 后缀，与终端 /model 的显示口径一致
   const aliasModels = {};
   for (const [k, v] of Object.entries(MODEL_MAP)) aliasModels[k] = String(v).replace(/\[1m\]$/, '');
@@ -5666,6 +6045,9 @@ async function handleListModels(ws) {
     type: 'model_options',
     models,
     codexModels,
+    agyModels,
+    agyDefaultModel,
+    agyModelsQueried: shouldQueryAgy,
     aliases: Object.keys(MODEL_MAP),
     aliasModels,
     efforts: CLAUDE_EFFORT_LEVELS,
@@ -5827,6 +6209,16 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
   switch (cmd) {
     case '/clear': {
       if (session) {
+        // 先取消还在等启动的请求，再清上下文：取消动作只标记 token，
+        // 具体收尾由该请求自己的检查点完成。
+        cancelPendingRunsForSession(session.id);
+        // /clear 清空上下文，压缩/重放链里保存的仍是清空前的消息；留着的话，
+        // 清空后新消息完成时会按旧标记把清空前的提示再发一遍。
+        pendingCompactRetries.delete(session.id);
+        pendingSlashCommands.delete(session.id);
+        preemptCompactGuard.delete(session.id);
+        autoCompactReplayCounts.delete(session.id);
+        midRunCompactCounts.delete(session.id);
         stopSessionLoop(session.id);
         session.loop = null;
         if (activeProcesses.has(sessionId)) {
@@ -5900,7 +6292,7 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
 
     case '/model': {
       // Resolve aliases from the current settings/model config, not startup state.
-      if (agent !== 'codex') applyModelConfig();
+      if (agent === 'claude') applyModelConfig();
       const modelInput = parts[1];
       if (agent === 'codex') {
         if (!modelInput) {
@@ -5912,8 +6304,49 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
             session.updated = new Date().toISOString();
             saveSession(session);
           }
-          wsSend(ws, { type: 'model_changed', model: modelInput });
+          wsSend(ws, { type: 'model_changed', model: modelInput, sessionId: session?.id || '', agent });
           wsSend(ws, { type: 'system_message', message: `Codex 模型已切换为: ${modelInput}` });
+        }
+      } else if (agent === 'agy') {
+        if (!modelInput) {
+          // 只读展示：用已缓存的目录，不为一句提示阻塞 `agy models` 子进程。
+          const current = session?.model || resolveDefaultAgyModel() || '默认模型';
+          wsSend(ws, {
+            type: 'system_message',
+            message: `当前 Antigravity 模型: ${current}（effort: ${session?.effort || '默认'}）\n用法: /model <模型名> [effort]`,
+          });
+        } else {
+          const effortInput = parts[2] ? parts[2].toLowerCase() : '';
+          if (effortInput && effortInput !== 'default' && !CLAUDE_EFFORT_LEVELS.includes(effortInput)) {
+            wsSend(ws, {
+              type: 'system_message',
+              message: `无效 effort: ${parts[2]}\n可选: ${CLAUDE_EFFORT_LEVELS.join(', ')}, default`,
+            });
+            break;
+          }
+          // 目录只用于提示，且只读缓存，绝不能 await：session 是函数入口加载的旧对象，
+          // 等待期间用户可能已完成一轮对话，返回后整份写回会把那一轮覆盖掉。
+          const catalog = getCachedAgyCatalogModels();
+          if (catalog.length > 0 && !catalog.some((m) => m.value === modelInput)) {
+            const knownIds = catalog.map((m) => m.value).slice(0, 8).join(', ');
+            wsSend(ws, {
+              type: 'system_message',
+              message: `提示：模型 "${modelInput}" 不在当前 Antigravity 可用列表（${knownIds}）中，仍按该模型设置；若执行失败请使用 /model 切换回可用模型。`,
+            });
+          }
+          if (session) {
+            session.model = modelInput;
+            if (effortInput === 'default') session.effort = '';
+            else if (effortInput) session.effort = effortInput;
+            session.updated = new Date().toISOString();
+            saveSession(session);
+          }
+          const effLabel = session?.effort || '默认';
+          wsSend(ws, { type: 'model_changed', model: modelInput, effort: session?.effort || '', sessionId: session?.id || '', agent });
+          wsSend(ws, {
+            type: 'system_message',
+            message: `Antigravity 模型已切换为: ${modelInput}（effort: ${effLabel}）`,
+          });
         }
       } else if (!modelInput) {
         const current = session?.model ? modelShortName(session.model) || session.model : 'opus (默认)';
@@ -5929,7 +6362,33 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         // 别名也要按解析后的真实模型校验，避免切换成功后才在上游报
         // model_not_found。网关列表不可用时放行，避免暂时不可达阻塞切换。
         const model = aliased || modelInput;
-        const modelCheck = await validateClaudeModelForRoute(session, model);
+        let modelCheck = await validateClaudeModelForRoute(session, model);
+        // validateClaudeModelForRoute 会 await 网关模型列表，入口加载的 session 可能已过期。
+        // 重新加载后只更新 model / effort，避免把等待期间完成的轮次整份写回覆盖。
+        let latestSession = sessionId ? loadSession(sessionId) : null;
+        // 等待期间会话可能已被删除；目标不存在时不能回成功，否则前端会把
+        // 当前页的模型徽标改成一个根本没保存的模型。
+        if (sessionId && !latestSession) {
+          wsSend(ws, { type: 'system_message', message: '目标会话已不存在，模型未切换。' });
+          break;
+        }
+        // 校验用的是入口 session 的网关；等待期间网关被切换的话，旧网关的结论
+        // （通过或拒绝都算）不能套到新网关，需要按新网关重新确认。
+        // 典型场景：llmproxy 拒绝的模型在用户切到的 APIRouter 里可用。
+        const validatedGateway = modelCheck.route?.gateway || '';
+        if (latestSession && resolveClaudeRoute(latestSession).gateway !== validatedGateway) {
+          modelCheck = await validateClaudeModelForRoute(latestSession, model);
+          const confirmed = sessionId ? loadSession(sessionId) : null;
+          if (sessionId && !confirmed) {
+            wsSend(ws, { type: 'system_message', message: '目标会话已不存在，模型未切换。' });
+            break;
+          }
+          if (confirmed && resolveClaudeRoute(confirmed).gateway !== (modelCheck.route?.gateway || '')) {
+            wsSend(ws, { type: 'system_message', message: '会话网关刚刚发生变化，模型未切换，请重试。' });
+            break;
+          }
+          latestSession = confirmed;
+        }
         if (!modelCheck.ok) {
           const aliasPrefix = aliased ? `别名 ${modelKey} 对应模型 ${model}。\n` : '';
           wsSend(ws, { type: 'system_message', message: aliasPrefix + modelCheck.message });
@@ -5951,17 +6410,17 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
           });
           break;
         }
-        if (session) {
-          session.model = model;
-          if (effortInput === 'default') session.effort = '';
-          else if (effortInput) session.effort = effortInput;
-          session.updated = new Date().toISOString();
-          saveSession(session);
+        if (latestSession) {
+          latestSession.model = model;
+          if (effortInput === 'default') latestSession.effort = '';
+          else if (effortInput) latestSession.effort = effortInput;
+          latestSession.updated = new Date().toISOString();
+          saveSession(latestSession);
         }
         const label = aliased ? modelKey : model;
-        // 保存后以 session.effort 为准，'default' 已被归一化成空串
-        const effLabel = session?.effort || '默认';
-        wsSend(ws, { type: 'model_changed', model: label, effort: session?.effort || '' });
+        // 保存后以 latestSession.effort 为准，'default' 已被归一化成空串
+        const effLabel = latestSession?.effort || '默认';
+        wsSend(ws, { type: 'model_changed', model: label, effort: latestSession?.effort || '', sessionId: latestSession?.id || '', agent });
         wsSend(ws, {
           type: 'system_message',
           message: `模型已切换为: ${label}（effort: ${effLabel}）`,
@@ -6002,7 +6461,7 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         session.updated = new Date().toISOString();
         saveSession(session);
       }
-      wsSend(ws, { type: 'effort_changed', effort: isReset ? '' : effortInput });
+      wsSend(ws, { type: 'effort_changed', effort: isReset ? '' : effortInput, sessionId: session?.id || '', agent });
       wsSend(ws, {
         type: 'system_message',
         message: isReset ? 'effort 已恢复默认（不传 --effort）' : `effort 已切换为: ${effortInput}`,
@@ -6011,7 +6470,7 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
     }
 
     case '/cost': {
-      if (agent === 'codex') {
+      if (usesTokenUsageAccounting(agent)) {
         const usage = session?.totalUsage || { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
         wsSend(ws, {
           type: 'system_message',
@@ -6025,6 +6484,13 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
     }
 
     case '/compact': {
+      if (!supportsNativeSlashCompact(agent)) {
+        wsSend(ws, {
+          type: 'system_message',
+          message: 'Antigravity CLI 非交互模式暂不支持手动 `/compact`，其运行时会在内部自动管理上下文；若需彻底清空历史请新建会话或使用 `/clear`。',
+        });
+        break;
+      }
       if (!sessionId || !session) {
         wsSend(ws, { type: 'system_message', message: '当前没有可压缩的会话。请先进入一个已进行过对话的会话后再执行 /compact。' });
         break;
@@ -6037,19 +6503,27 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
       if (!runtimeId) {
         wsSend(ws, {
           type: 'system_message',
-          message: agent === 'codex'
-            ? '当前会话尚未建立 Codex 上下文，暂时无需压缩。'
-            : '当前会话尚未建立 Claude 上下文，暂时无需压缩。',
+          message: `当前会话尚未建立 ${getAgentLabel(agent)} 上下文，暂时无需压缩。`,
         });
         break;
       }
 
+      const compactOwnerId = nextPendingRunOwnerId();
+      // 待启动检查在 handleMessage 里，同一会话可能正等模型目录。先按会话占用
+      // 挡一次，避免先报「正在执行 /compact」再被拒，也避免压缩标记提前写进去。
+      if (hasPendingRunForSession(session.id)) {
+        wsSend(ws, { type: 'system_message', message: '当前会话正在处理中，请先等待完成或点击停止，再执行 /compact。' });
+        break;
+      }
       wsSend(ws, { type: 'system_message', message: compactStartMessage(agent) });
       preemptCompactGuard.delete(session.id); // 手动 /compact 会重置水位，解除预防压缩护栏
       midRunCompactCounts.delete(session.id);
       autoCompactReplayCounts.delete(session.id);
-      pendingSlashCommands.set(session.id, { kind: 'compact' });
-      handleMessage(ws, { text: '/compact', sessionId: session.id, mode: session.permissionMode || 'yolo' }, { hideInHistory: true });
+      runAsyncWsHandler(ws, 'compact', handleMessage(
+        ws,
+        { text: '/compact', sessionId: session.id, mode: session.permissionMode || 'yolo' },
+        { hideInHistory: true, pendingStateOwnerId: compactOwnerId, pendingSlashKind: 'compact' },
+      ));
       break;
     }
 
@@ -6063,12 +6537,12 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         break;
       }
       wsSend(ws, { type: 'system_message', message: initStartMessage(agent) });
-      pendingSlashCommands.set(session.id, { kind: 'init' });
-      handleMessage(ws, {
-        text: agent === 'codex' ? buildCodexInitPrompt(session.cwd) : '/init',
+      const initOwnerId = nextPendingRunOwnerId();
+      runAsyncWsHandler(ws, 'init', handleMessage(ws, {
+        text: (agent === 'codex' || agent === 'agy') ? buildCodexInitPrompt(session.cwd, agent) : '/init',
         sessionId: session.id,
         mode: session.permissionMode || 'yolo',
-      }, { hideInHistory: true });
+      }, { hideInHistory: true, pendingStateOwnerId: initOwnerId, pendingSlashKind: 'init' }));
       break;
     }
 
@@ -6093,12 +6567,12 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         '',
         `用户指令：${ghArgs}`,
       ].join('\n');
-      pendingSlashCommands.set(session.id, { kind: 'github' });
-      handleMessage(ws, {
+      const ghOwnerId = nextPendingRunOwnerId();
+      runAsyncWsHandler(ws, 'github', handleMessage(ws, {
         text: ghPrompt,
         sessionId: session.id,
         mode: session.permissionMode || 'yolo',
-      }, { hideInHistory: true });
+      }, { hideInHistory: true, pendingStateOwnerId: ghOwnerId, pendingSlashKind: 'github' }));
       break;
     }
 
@@ -6125,12 +6599,12 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         '',
         `用户指令：${sshArgs}`,
       ].join('\n');
-      pendingSlashCommands.set(session.id, { kind: 'ssh' });
-      handleMessage(ws, {
+      const sshOwnerId = nextPendingRunOwnerId();
+      runAsyncWsHandler(ws, 'ssh', handleMessage(ws, {
         text: sshPrompt,
         sessionId: session.id,
         mode: session.permissionMode || 'yolo',
-      }, { hideInHistory: true });
+      }, { hideInHistory: true, pendingStateOwnerId: sshOwnerId, pendingSlashKind: 'ssh' }));
       break;
     }
 
@@ -6173,12 +6647,12 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         '',
         `用户指令：${cfArgs}`,
       ].join('\n');
-      pendingSlashCommands.set(session.id, { kind: 'cf' });
-      handleMessage(ws, {
+      const cfOwnerId = nextPendingRunOwnerId();
+      runAsyncWsHandler(ws, 'cf', handleMessage(ws, {
         text: cfPrompt,
         sessionId: session.id,
         mode: session.permissionMode || 'yolo',
-      }, { hideInHistory: true });
+      }, { hideInHistory: true, pendingStateOwnerId: cfOwnerId, pendingSlashKind: 'cf' }));
       break;
     }
 
@@ -6217,14 +6691,19 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         '/ssh [指令] — SSH 远程操作（读取开发者配置后执行）\n' +
         '/cf [指令] — Cloudflare API 操作（如 /cf 查看 example.com 的 DNS 记录）\n' +
         '/help — 显示本帮助';
-      wsSend(ws, {
-        type: 'system_message',
-        message: agent === 'codex'
-          ? base + '\n/model [名称] — 查看/切换 Codex 模型（自由输入）\n/compact — 执行 Codex /compact 压缩上下文\n/init — 分析项目并生成/更新 AGENTS.md'
-          : base + `\n/model [名称] [effort] — 查看/切换模型，可同时设定 effort（别名: ${Object.keys(MODEL_MAP).join(', ')}，或填网关模型名）`
-            + `\n/effort [级别] — 查看/切换思考强度（${CLAUDE_EFFORT_LEVELS.join(', ')}）`
-            + '\n/compact — 执行 Claude 原生上下文压缩（保留压缩计划并可自动续跑）\n/init — 分析项目并生成/更新 CLAUDE.md',
-      });
+      let agentHelp;
+      if (agent === 'codex') {
+        agentHelp = base + '\n/model [名称] — 查看/切换 Codex 模型（自由输入）\n/compact — 执行 Codex /compact 压缩上下文\n/init — 分析项目并生成/更新 AGENTS.md';
+      } else if (agent === 'agy') {
+        agentHelp = base + '\n/model [名称] [effort] — 查看/切换 Antigravity 模型与思考强度'
+          + `\n/effort [级别] — 查看/切换思考强度（${CLAUDE_EFFORT_LEVELS.join(', ')}）`
+          + '\n/init — 分析项目并生成/更新 AGENTS.md';
+      } else {
+        agentHelp = base + `\n/model [名称] [effort] — 查看/切换模型，可同时设定 effort（别名: ${Object.keys(MODEL_MAP).join(', ')}，或填网关模型名）`
+          + `\n/effort [级别] — 查看/切换思考强度（${CLAUDE_EFFORT_LEVELS.join(', ')}）`
+          + '\n/compact — 执行 Claude 原生上下文压缩（保留压缩计划并可自动续跑）\n/init — 分析项目并生成/更新 CLAUDE.md';
+      }
+      wsSend(ws, { type: 'system_message', message: agentHelp });
       break;
     }
 
@@ -6234,15 +6713,18 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
 }
 
 // === Session Handlers ===
-function handleNewSession(ws, msg) {
+async function handleNewSession(ws, msg) {
   const rawCwd = (msg && msg.cwd) ? String(msg.cwd).trim() : '';
+  // 前端生成的创建请求 id：原样带回 session_info，供前端只让这次请求接收
+  // 欢迎页队列 / 提示状态；用户切页后服务端不再回包。
+  const requestId = typeof msg?.requestId === 'string' ? msg.requestId.trim().slice(0, 80) : '';
   const cwd = rawCwd ? expandUserPath(rawCwd) : null;
   const agent = normalizeAgent(msg?.agent);
   const requestedMode = ['default', 'plan', 'yolo'].includes(msg?.mode) ? msg.mode : 'yolo';
   // 会话级网关由新建弹窗选择；未显式传入时按 agent 取不同的默认路由。
   const requestedGateway = String(msg?.codexGateway || '').trim();
   const codexGateway = requestedGateway
-    ? normalizeGateway(requestedGateway)
+    ? normalizeGatewayForAgent(agent, requestedGateway)
     : defaultNewSessionGateway(agent);
   const taskMode = msg?.taskMode === 'remote' ? 'remote' : 'local';
   const sshHostId = String(msg?.sshHostId || '').trim();
@@ -6256,11 +6738,13 @@ function handleNewSession(ws, msg) {
     try { stat = fs.statSync(cwd); } catch { /* 不存在 / 无权限 */ }
     if (!stat || !stat.isDirectory()) {
       const hint = cwd === rawCwd ? '' : `（输入 ${rawCwd} 展开而来）`;
-      return wsSend(ws, { type: 'error', message: `工作目录不存在或不是目录：${cwd}${hint}` });
+      // 带上 requestId：前端只让发起这次创建的请求收尾，不能顺手清掉另一个
+      // 还在等 session_info 的待建请求（否则它落成后接不到欢迎页队列）。
+      return wsSend(ws, { type: 'error', requestId: requestId || undefined, message: `工作目录不存在或不是目录：${cwd}${hint}` });
     }
   }
 
-  let resolvedCwd = cwd || (agent === 'claude' ? (process.env.HOME || process.env.USERPROFILE || process.cwd()) : null);
+  let resolvedCwd = cwd || ((agent === 'claude' || agent === 'agy') ? (process.env.HOME || process.env.USERPROFILE || process.cwd()) : null);
   let hostInfo = null;
 
   // Remote task: create host-specific directory and inject host info
@@ -6274,7 +6758,11 @@ function handleNewSession(ws, msg) {
     }
   }
 
+  const viewSeq = ws ? bumpWsViewSeq(ws) : 0;
   const id = crypto.randomUUID();
+  const defaultModel = agent === 'codex'
+    ? resolveDefaultCodexModel()
+    : (agent === 'agy' ? await resolveDefaultAgyModelAsync() : MODEL_MAP.opus);
   const session = {
     id,
     title: 'New Chat',
@@ -6284,7 +6772,8 @@ function handleNewSession(ws, msg) {
     agent,
     claudeSessionId: null,
     codexThreadId: null,
-    model: agent === 'codex' ? resolveDefaultCodexModel() : MODEL_MAP.opus,
+    agyConversationId: null,
+    model: defaultModel,
     codexGateway,
     permissionMode: requestedMode,
     totalCost: 0,
@@ -6296,40 +6785,46 @@ function handleNewSession(ws, msg) {
     remoteCwd: taskMode === 'remote' ? remoteCwd : '',
   };
   saveSession(session);
-  // 摘掉本 ws 在旧进程上的挂载，语义与 handleLoadSession 的那段完全一致：
-  // 缺了它，新建空白会话时旧会话的 text_delta/tool_* 会继续推到这个 ws，
-  // 新会话会显示别的会话的流式内容，并被置成生成态导致消息发不出去。
-  for (const [, entry] of activeProcesses) {
-    if (entry.ws === ws) entry.ws = null;
+  const viewStillCurrent = isWsViewCurrent(ws, viewSeq);
+  if (viewStillCurrent) {
+    // 摘掉本 ws 在旧进程上的挂载，语义与 handleLoadSession 的那段完全一致：
+    // 缺了它，新建空白会话时旧会话的 text_delta/tool_* 会继续推到这个 ws，
+    // 新会话会显示别的会话的流式内容，并被置成生成态导致消息发不出去。
+    for (const [, entry] of activeProcesses) {
+      if (entry.ws === ws) entry.ws = null;
+    }
+    stopImportedSync(ws);
+    wsSessionMap.set(ws, id);
+    wsSend(ws, {
+      type: 'session_info',
+      sessionId: id,
+      requestId: requestId || undefined,
+      messages: [],
+      title: session.title,
+      mode: session.permissionMode,
+      model: sessionModelLabel(session),
+      effort: session.effort || '',
+      agent,
+      // 会话级 Codex 网关（原始值，空表示该会话未单独指定，取值口径见前端 updateGatewayBadge）
+      codexGateway: session.codexGateway || '',
+      cwd: session.cwd,
+      totalCost: 0,
+      totalUsage: session.totalUsage,
+      lastTurnStats: session.lastTurnStats || null,
+      updated: session.updated,
+      hasUnread: false,
+      historyPending: false,
+      isRunning: false,
+      taskMode: session.taskMode,
+      sshHostId: session.sshHostId,
+      remoteCwd: session.remoteCwd,
+    });
   }
-  stopImportedSync(ws);
-  wsSessionMap.set(ws, id);
-  wsSend(ws, {
-    type: 'session_info',
-    sessionId: id,
-    messages: [],
-    title: session.title,
-    mode: session.permissionMode,
-    model: sessionModelLabel(session),
-    effort: session.effort || '',
-    agent,
-    // 会话级 Codex 网关（原始值，空表示该会话未单独指定，取值口径见前端 updateGatewayBadge）
-    codexGateway: session.codexGateway || '',
-    cwd: session.cwd,
-    totalCost: 0,
-    totalUsage: session.totalUsage,
-    lastTurnStats: session.lastTurnStats || null,
-    updated: session.updated,
-    hasUnread: false,
-    historyPending: false,
-    isRunning: false,
-    taskMode: session.taskMode,
-    sshHostId: session.sshHostId,
-    remoteCwd: session.remoteCwd,
-  });
-  sendSessionList(ws);
+  if (ws && ws.readyState === 1) {
+    sendSessionList(ws);
+  }
 
-  // Inject initial prompt for remote sessions
+  // Inject initial prompt for remote sessions; if user already switched away, run in background without hijacking ws.
   if (taskMode === 'remote' && hostInfo) {
     const authType = hostInfo.authType || 'key';
     const authInfo = authType === 'password'
@@ -6349,11 +6844,15 @@ function handleNewSession(ws, msg) {
       `连接命令：${sshCmd}`,
       '严格禁止在回复中打印任何密钥或密码内容。',
     ].join('\n');
-    handleMessage(ws, {
-      text: initPrompt,
-      sessionId: id,
-      mode: requestedMode,
-    }, { hideInHistory: true });
+    runAsyncWsHandler(viewStillCurrent ? ws : null, 'new_session_remote_init', handleMessage(
+      viewStillCurrent ? ws : null,
+      {
+        text: initPrompt,
+        sessionId: id,
+        mode: requestedMode,
+      },
+      { hideInHistory: true, preserveViewSeq: true },
+    ));
   }
 }
 
@@ -6371,15 +6870,46 @@ function handleLoadSession(ws, sessionId) {
     }
   }
   // Refresh native CLI history before sending the session snapshot.
-  if (!isSessionRunning(sessionId)) {
+  if (!activeProcesses.has(sessionId) && !hasPendingRunForSession(sessionId)) {
     const { session: synced } = syncImportedSession(sessionId);
     if (synced) Object.assign(session, synced);
   }
 
   const { recentMessages, olderChunks } = splitHistoryMessages(session.messages);
+  // 待启动请求的用户消息要等 spawn 前才落盘；重连或切回的新页面在这段时间里
+  // load_session 只能读到旧历史，随后的回答却会推过来。把 token 上暂存的那条
+  // 补进最新一段快照，页面无需刷新就能按序看到用户消息和回答。
+  let pendingUserMessage = null;
+  // 本会话当前轮次的请求标识：待启动请求取最新的未取消 token，已启动进程取
+  // 启动时记录的 requestId。重连或切页后前端据此忽略上一轮迟到的取消终态，
+  // 不会拿旧 done 结束正在等待的新一轮。
+  let turnRequestId = '';
+  if (!activeProcesses.has(sessionId)) {
+    const pendingTokens = pendingRunSessions.get(sessionId);
+    if (pendingTokens) {
+      let latestToken = null;
+      for (const token of pendingTokens.values()) {
+        if (token.cancelled) continue;
+        if (!latestToken || token.id > latestToken.id) latestToken = token;
+      }
+      if (latestToken) {
+        pendingUserMessage = latestToken.pendingUserMessage || null;
+        turnRequestId = latestToken.requestId || '';
+      }
+    }
+  } else {
+    turnRequestId = activeProcesses.get(sessionId).requestId || '';
+  }
+  // 快照数组单独构造，不能往 recentMessages 里 push：短历史时 splitHistoryMessages
+  // 返回的就是 session.messages 本身，push 会提前把待启动消息写进内存历史，
+  // 随后清未读的 saveSession 把它落盘，取消后重开还能看到未执行的消息。
+  const snapshotMessages = pendingUserMessage
+    ? recentMessages.concat([pendingUserMessage])
+    : recentMessages;
   const effectiveCwd = session.cwd || activeProcesses.get(sessionId)?.cwd || null;
 
   // Detach ws from any previous session's process
+  bumpWsViewSeq(ws);
   for (const [, entry] of activeProcesses) {
     if (entry.ws === ws) entry.ws = null;
   }
@@ -6398,7 +6928,7 @@ function handleLoadSession(ws, sessionId) {
   wsSend(ws, {
     type: 'session_info',
     sessionId: session.id,
-    messages: recentMessages,
+    messages: snapshotMessages,
     title: session.title,
     mode: session.permissionMode || 'yolo',
     model: sessionModelLabel(session),
@@ -6411,11 +6941,15 @@ function handleLoadSession(ws, sessionId) {
     totalCost: session.totalCost || 0,
     totalUsage: session.totalUsage || null,
     lastTurnStats: session.lastTurnStats || null,
-    historyTotal: session.messages.length,
-    historyBuffered: recentMessages.length,
+    historyTotal: session.messages.length + (pendingUserMessage ? 1 : 0),
+    historyBuffered: snapshotMessages.length,
     historyPending: olderChunks.length > 0,
     updated: session.updated,
-    isRunning: isSessionRunning(sessionId),
+    // 当前这一轮的请求标识：前端用它区分“观察到的轮次”和“本页刚发出的请求”，
+    // 切页/重连后仍能过滤同一会话里上一轮迟到的 done。
+    turnRequestId: turnRequestId || undefined,
+    // 待启动请求同样算运行中：切回或重连后前端要保留停止按钮，abort 才有入口。
+    isRunning: activeProcesses.has(sessionId) || hasPendingRunForSession(sessionId),
     // 断线补齐数据源：运行中任务的实时全量输出（内存 fullText，尚未落盘）。
     // undefined 时 JSON.stringify 自动省略该键，无任务的 load_session 行为与旧版完全一致
     activeOutput: activeProcesses.has(sessionId) ? (activeProcesses.get(sessionId).fullText || '') : undefined,
@@ -6452,7 +6986,7 @@ function handleLoadSession(ws, sessionId) {
       toolCalls: entry.toolCalls || [],
       segments: entry.segments || [],
     });
-  } else if ((inFlightMessageSpawns.get(sessionId) || 0) > 0) {
+  } else if (hasPendingRunForSession(sessionId)) {
     wsSend(ws, {
       type: 'resume_generating',
       sessionId,
@@ -6582,7 +7116,7 @@ function deleteSessionCleanup(sessionId) {
       removedDbRows: result.removedDbRows,
       childThreads: result.childThreadIds.length,
     });
-  } else {
+  } else if (sessionAgent === 'claude') {
     deleteClaudeLocalSession(session?.claudeSessionId || null);
   }
 }
@@ -6590,6 +7124,10 @@ function deleteSessionCleanup(sessionId) {
 function handleDeleteSession(ws, sessionId) {
   try {
     stopImportedSync(ws, sessionId);
+    if (wsSessionMap.get(ws) === sessionId) {
+      wsSessionMap.delete(ws);
+      bumpWsViewSeq(ws);
+    }
     deleteSessionCleanup(sessionId);
     sendSessionList(ws);
   } catch {
@@ -6603,12 +7141,46 @@ function handleDeleteSession(ws, sessionId) {
 async function handleSetSessionGateway(ws, sessionId, gateway) {
   const session = sessionId ? loadSession(sessionId) : null;
   if (!session) return wsSend(ws, { type: 'error', message: '会话不存在，无法切换网关' });
-  const nextGateway = normalizeGateway(gateway);
-  const check = await validateClaudeModelForRoute({ ...session, codexGateway: nextGateway });
-  if (!check.ok) return wsSend(ws, { type: 'error', message: check.message });
-  session.codexGateway = nextGateway;
-  saveSession(session);
-  wsSend(ws, { type: 'session_gateway', sessionId: session.id, codexGateway: session.codexGateway });
+  const agent = getSessionAgent(session);
+  if (agent !== 'agy' && String(gateway || '').trim() === CLI_DEFAULT_GATEWAY) {
+    return wsSend(ws, { type: 'error', message: '只有 Antigravity 会话可以切换为 CLI / 默认配置' });
+  }
+  const nextGateway = normalizeGatewayForAgent(agent, gateway);
+  let latest = session;
+  if (agent === 'claude') {
+    // 校验会 await 网关模型列表，期间其他标签页可能改了模型。校验的是“模型 + 目标网关”
+    // 的组合，模型变了旧结论就作废：按最新模型重新校验，直到校验用的模型仍是当前模型。
+    // 校验失败同样要先重读：旧模型不支持目标网关、等待期间已换成两个网关都支持的
+    // 模型时，拿旧模型的失败结论直接返回会把合法切换拒掉。
+    for (let attempt = 0; ; attempt += 1) {
+      const checkedModel = latest.model;
+      const check = await validateClaudeModelForRoute({ ...latest, codexGateway: nextGateway });
+      // 重读后再判结论：等待期间其他标签页可能改了模型或删除了会话。
+      const confirmed = loadSession(session.id);
+      if (!confirmed) {
+        return wsSend(ws, { type: 'error', message: '会话已被删除，网关未切换' });
+      }
+      const modelChanged = confirmed.model !== checkedModel;
+      if (!modelChanged) {
+        if (!check.ok) return wsSend(ws, { type: 'error', message: check.message });
+        latest = confirmed;
+        break;
+      }
+      if (attempt >= 2) {
+        return wsSend(ws, { type: 'error', message: '会话模型在切换网关期间持续变化，请稍后重试' });
+      }
+      latest = confirmed;
+    }
+  } else {
+    // 非 Claude 会话没有模型路由校验，只需要重读，避免旧快照覆盖等待期间的新内容。
+    latest = loadSession(session.id);
+    if (!latest) {
+      return wsSend(ws, { type: 'error', message: '会话已被删除，网关未切换' });
+    }
+  }
+  latest.codexGateway = nextGateway;
+  saveSession(latest);
+  wsSend(ws, { type: 'session_gateway', sessionId: latest.id, codexGateway: latest.codexGateway });
 }
 
 function handleRenameSession(ws, sessionId, title) {
@@ -6650,6 +7222,7 @@ function handleDisconnect(ws, wsId) {
     }
   }
   wsSessionMap.delete(ws);
+  bumpWsViewSeq(ws);
   stopImportedSync(ws);
   plog('INFO', 'ws_disconnect', { wsId, activeProcessesAffected: affectedSessions });
 }
@@ -6663,28 +7236,75 @@ function handleDetachView(ws) {
   }
   stopImportedSync(ws);
   wsSessionMap.delete(ws);
+  bumpWsViewSeq(ws);
+}
+
+// 当前页面挂载在哪个 ws 上：发起请求的 ws 可能已切走或断开，启动后要把流接到
+// 用户此刻真正打开的页面，否则待启动期间切回再等代理就绪，输出不会出现在页面上。
+function findWsForSession(sessionId) {
+  if (!sessionId) return null;
+  let found = null;
+  for (const [candidate, sid] of wsSessionMap) {
+    if (sid === sessionId && candidate.readyState === 1) found = candidate;
+  }
+  return found;
+}
+
+// 同一会话可能同时开在多个标签页。取消、失败这类终态只发给其中一个页面，
+// 其余页面会一直停在生成态；统一按会话找出全部挂载页。
+function findAllWsForSession(sessionId) {
+  const list = [];
+  if (!sessionId) return list;
+  for (const [candidate, sid] of wsSessionMap) {
+    if (sid === sessionId && candidate.readyState === 1) list.push(candidate);
+  }
+  return list;
+}
+
+// 会话还没有页面挂载（新会话尚未发出 session_info）时，回退到发起请求的页面。
+function sendToSessionViews(sessionId, payload, fallbackWs = null) {
+  const targets = findAllWsForSession(sessionId);
+  if (targets.length === 0 && fallbackWs && fallbackWs.readyState === 1) {
+    targets.push(fallbackWs);
+  }
+  for (const target of targets) wsSend(target, payload);
 }
 
 function handleAbort(ws) {
   const sessionId = wsSessionMap.get(ws);
-  if (!sessionId) return;
-  const entry = activeProcesses.get(sessionId);
-  if (!entry) {
-    if ((inFlightMessageSpawns.get(sessionId) || 0) > 0) {
-      abortedPendingSpawns.add(sessionId);
-      pendingCompactRetries.delete(sessionId);
-      pendingSlashCommands.delete(sessionId);
-      plog('INFO', 'user_abort_pending_spawn', { sessionId: sessionId.slice(0, 8) });
-    }
+  const entry = sessionId ? activeProcesses.get(sessionId) : null;
+  if (entry) {
+    plog('INFO', 'user_abort', { sessionId: sessionId.slice(0, 8), pid: entry.pid });
+    entry.abortedByUser = true;
+    clearMidRunGraceTimer(entry.contextGuard);
+    sendGracefulSignalLadder(sessionId, entry);
+    // handleProcessComplete will be triggered by the PID monitor
     return;
   }
-
-  abortedPendingSpawns.delete(sessionId);
-  plog('INFO', 'user_abort', { sessionId: sessionId.slice(0, 8), pid: entry.pid });
-  entry.abortedByUser = true;
-  clearMidRunGraceTimer(entry.contextGuard);
-  sendGracefulSignalLadder(sessionId, entry);
-  // handleProcessComplete will be triggered by the PID monitor
+  // 还没有 activeProcesses（例如欢迎页首条消息正在等默认模型）：取消待启动的请求，
+  // 由 handleMessage 在下一个检查点收尾并回 done。
+  // 切走再打开或断线重连后，发起请求的旧 WS 已不在 pendingRuns 上；按当前挂载的
+  // 会话定位待启动请求，否则新页面点停止找不到取消 token，请求仍会拉起 CLI。
+  // 同一 WS 从待启动会话 A 切到 B 时，pendingRuns 上仍是 A 的 token：只能取消
+  // 属于当前会话的那个，否则在 B 点停止会把 A 停掉、B 照常启动。
+  // 归属必须严格一致：页面挂在会话 B 上时，不能因为 token 属于 A（或属于
+  // 欢迎页某个还没确定会话的请求）就把它取消。只有页面还停在欢迎页
+  // （sessionId 为空）时，无会话 id 的 token 才算属于这个页面。
+  const pendingToken = ws ? pendingRuns.get(ws) : null;
+  const tokenBelongsToView = pendingToken
+    && !pendingToken.cancelled
+    && (sessionId
+      ? pendingToken.sessionId === sessionId
+      : !pendingToken.sessionId);
+  if (tokenBelongsToView) {
+    pendingToken.cancelled = true;
+    plog('INFO', 'user_abort_pending', { sessionId: sessionId ? sessionId.slice(0, 8) : null });
+    return;
+  }
+  if (sessionId && pendingRunSessions.has(sessionId)) {
+    cancelPendingRunsForSession(sessionId);
+    plog('INFO', 'user_abort_pending_session', { sessionId: sessionId.slice(0, 8) });
+  }
 }
 
 // === Runtime Message Handler ===
@@ -6701,6 +7321,17 @@ function handleAbort(ws) {
  * @param {object} [options={}] - { hideInHistory }
  */
 async function handleMessage(ws, msg, options = {}) {
+  // 没有页面挂载（后台 /loop、断线后的续跑链）同样要有会话占用：忙判断只看
+  // sessionId，取消只看 pendingRuns（只有有 WS 时才登记）。
+  const pendingRun = beginPendingRun(ws, msg?.sessionId);
+  try {
+    return await handleMessageRun(ws, msg, options, pendingRun);
+  } finally {
+    endPendingRun(ws, pendingRun);
+  }
+}
+
+async function handleMessageRun(ws, msg, options, pendingRun) {
   const { text, sessionId, mode } = msg;
   const {
     hideInHistory = false,
@@ -6710,10 +7341,60 @@ async function handleMessage(ws, msg, options = {}) {
     codexEmptyFinalRetry = false,
     midRunContinuation = false,
     rootTaskText = null,
+    preserveViewSeq = false,
+    pendingStateOwnerId = null,
+    // 斜杠命令的压缩/任务标记由调用方指定，但要等这次请求真正占住会话、
+    // 确定要拉起 CLI 时才写入。写在 handleMessage 之前的话，请求被待启动检查
+    // 拒绝后标记还留在会话上，下一次普通消息收尾会把别人的压缩状态吃掉。
+    pendingSlashKind = null,
+    // 同一请求内部续跑（如预防压缩先跑 /compact）会再进一次 handleMessage，
+    // 此时外层请求的待启动占用仍登记在同一会话上，必须显式放行。
+    parentPendingRun = null,
+    // 同一条用户消息内部的压缩/重放沿用外层已校验的网关与模型，避免等待期间
+    // 另一个标签页切了网关后，压缩轮和重放轮各自读到新组合。
+    fixedRoute = null,
   } = options;
   const textValue = typeof text === 'string' ? text : '';
   const attachments = Array.isArray(msg.attachments) ? msg.attachments.slice(0, MAX_MESSAGE_ATTACHMENTS) : [];
   const normalizedText = textValue.trim();
+  // 前端生成的创建请求 id：session_info / 待启动取消的 done 原样带回，
+  // 前端据此只让发起请求的那次会话创建接收欢迎页队列与 /goal 状态。
+  const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim().slice(0, 80) : '';
+  // 待启动 token 上带请求 id：重连/切页后 load_session 把它当作本会话当前轮次
+  // 标识下发，前端才能忽略上一轮迟到的取消终态。
+  if (pendingRun) pendingRun.requestId = requestId;
+  const pendingCancelled = () => isPendingRunCancelled(pendingRun);
+  // 本次请求拥有的压缩状态 id。调用方在拉起本请求前已经写好状态（斜杠命令、
+  // 自动压缩续跑）时会显式传入，保证“写状态的人”和“有权清理的人”是同一个。
+  const stateOwnerId = pendingStateOwnerId || (pendingRun ? pendingRun.id : nextPendingRunOwnerId());
+  // 已有会话的 id 前端本来就知道；新会话要等 session_info 发出才算「已告知」。
+  let sessionAnnounced = Boolean(sessionId);
+  const finishPendingCancelled = (sessionForCancel) => {
+    const cancelSessionId = sessionForCancel?.id || '';
+    // 只清理本次请求自己登记的压缩/重放状态：同一会话可能有另一个标签页
+    // 刚发起自己的压缩链，按 sessionId 无条件删除会把它的状态一起抹掉，
+    // 导致那条链路压缩完成后原消息不再重放。斜杠命令的标记在拉起 CLI 前
+    // 才登记，这里同样只按归属清。
+    clearPendingStateOwnedBy(cancelSessionId, stateOwnerId);
+    plog('INFO', 'user_abort_pending_done', {
+      sessionId: cancelSessionId ? cancelSessionId.slice(0, 8) : null,
+    });
+    // abort 之后用户可能已经切走（甚至在新页面发了新请求）。这条 done 只属于
+    // 发起请求时的视图；但断线重连或切回后，新页面同样在等这一轮的终态，
+    // 只发旧 ws 会让新页面一直停在生成态。同一会话开在多个标签页时都要补发。
+    // 新会话还没发 session_info 时没有页面挂载，回退到仍停在本轮的发起页。
+    // 带上 requestId：前端据此忽略已经过期的终态，不结束新请求的生成态。
+    sendToSessionViews(cancelSessionId, {
+      type: 'done',
+      sessionId: sessionAnnounced ? cancelSessionId : '',
+      agent: sessionForCancel ? getSessionAgent(sessionForCancel) : normalizeAgent(msg.agent),
+      requestId: requestId || undefined,
+      willContinue: false,
+      // 取消的轮次没有落盘：前端缓存的快照里仍带着刚发出的用户气泡，
+      // 切回该会话会命中缓存显示一条磁盘上不存在的消息。
+      cancelled: true,
+    }, isWsViewCurrent(ws, viewSeq) ? ws : null);
+  };
   const resolvedAttachments = resolveMessageAttachments(attachments);
   if (attachments.length > 0 && resolvedAttachments.length === 0) {
     return wsSend(ws, { type: 'error', message: '图片附件已过期或不可用，请重新上传后再发送。' });
@@ -6731,9 +7412,44 @@ async function handleMessage(ws, msg, options = {}) {
     storageState: attachment.storageState,
   }));
 
-  if (sessionId && isSessionRunning(sessionId)) {
-    return wsSend(ws, { type: 'error', message: '正在处理中，请先点击停止按钮。' });
+  // 手动发送与 /loop 共用同一份会话占用：已拉起进程、或另一条请求还在等
+  // 模型目录/网关校验（尚未 activeProcesses），都算忙。只查 activeProcesses
+  // 会让“/loop 先开始校验、手动消息随后到”这种时序叠出两个进程。
+  // 同一请求内部的续跑（parentPendingRun）和本次请求自己的 token 不算冲突。
+  if (sessionId && (activeProcesses.has(sessionId)
+      || hasPendingRunForSession(sessionId, [pendingRun, parentPendingRun]))) {
+    if (pendingStateOwnerId) clearPendingStateOwnedBy(sessionId, pendingStateOwnerId);
+    const busyTargetWs = preserveViewSeq && wsSessionMap.get(ws) !== sessionId ? null : ws;
+    // reason:'busy' 标明这是被占用检查拒绝的请求；前端不能把它当成正在执行
+    // 那一轮的失败，否则会收掉停止按钮并暂停队列。
+    return wsSend(busyTargetWs, {
+      type: 'error',
+      message: '正在处理中，请先点击停止按钮。',
+      reason: 'busy',
+      sessionId: sessionId || undefined,
+      // 带回被拒请求的 id：前端据此只撤销这一次请求的生成态，
+      // 不能把同一会话里另一条仍在执行的请求一起收掉。
+      requestId: requestId || undefined,
+    });
   }
+  // 确认本次请求占住了会话，才把它登记为该 ws 上可取消的那一个。
+  attachPendingRunWs(ws, pendingRun);
+
+  // 用户消息先不落盘：模型校验、代理就绪这些 await 期间用户可能点停止，
+  // 取消的轮次不该留在历史里（RUNTIME.md 承诺 CLI 启动前停止不留历史）。
+  // session_info 仍要带上这一条，否则前端按快照重建时用户气泡会消失；
+  // 真正拉起 CLI 前再和 session 一起写入。
+  // 必须在第一个 await 之前挂到 token 上：重连页面在等待期间 load_session
+  // 要靠它补出用户气泡，挂晚了就只能看到随后的回答。
+  const pendingUserMessage = (!hideInHistory && !skipUserHistory)
+    ? {
+      role: 'user',
+      content: textValue,
+      attachments: savedAttachments,
+      timestamp: new Date().toISOString(),
+    }
+    : null;
+  if (pendingRun) pendingRun.pendingUserMessage = pendingUserMessage;
 
   const derivedTitle = normalizedText
     ? textValue.slice(0, 60).replace(/\n/g, ' ')
@@ -6741,11 +7457,25 @@ async function handleMessage(ws, msg, options = {}) {
 
   let session;
   if (sessionId) session = loadSession(sessionId);
+  // 新建会话还没有落盘，只能整份写入；已有会话在 await 之后保存时必须重读，
+  // 否则会把这期间另一标签页已生效的网关/模型/effort 用旧快照覆盖回去。
+  const createdNow = !session;
+  const viewSeq = ws ? (preserveViewSeq ? (ws._ccwebViewSeq || 0) : bumpWsViewSeq(ws)) : 0;
+  const isCurrentViewTarget = () => Boolean(
+    ws
+    && isWsViewCurrent(ws, viewSeq)
+    && (!preserveViewSeq || !session?.id || wsSessionMap.get(ws) === session.id),
+  );
   if (!session) {
     const id = crypto.randomUUID();
     const agent = normalizeAgent(msg.agent);
     const requestedGateway = String(msg?.codexGateway || '').trim();
-    const resolvedCwd = agent === 'claude' ? (process.env.HOME || process.env.USERPROFILE || process.cwd()) : null;
+    const resolvedCwd = (agent === 'claude' || agent === 'agy') ? (process.env.HOME || process.env.USERPROFILE || process.cwd()) : null;
+    const defaultModel = agent === 'codex'
+      ? resolveDefaultCodexModel()
+      : (agent === 'agy' ? await resolveDefaultAgyModelAsync() : null);
+    // 等待模型目录期间用户可能已经点了停止；此时会话还没创建，直接收尾。
+    if (pendingCancelled()) return finishPendingCancelled(null);
 	    session = {
 	      id,
 	      title: derivedTitle,
@@ -6755,10 +7485,11 @@ async function handleMessage(ws, msg, options = {}) {
 	      agent,
 	      claudeSessionId: null,
 	      codexThreadId: null,
+	      agyConversationId: null,
 	      codexProvider: '',
-	      model: agent === 'codex' ? resolveDefaultCodexModel() : null,
+	      model: defaultModel,
 	      codexGateway: requestedGateway
-	        ? normalizeGateway(requestedGateway)
+	        ? normalizeGatewayForAgent(agent, requestedGateway)
 	        : defaultNewSessionGateway(agent),
 	      permissionMode: mode || 'yolo',
 	      totalCost: 0,
@@ -6772,23 +7503,66 @@ async function handleMessage(ws, msg, options = {}) {
     midRunCompactCounts.delete(session.id);
     autoCompactReplayCounts.delete(session.id);
   }
-  if (!isClaudeSession(session) && prepareCodexThreadProvider(session)) saveSession(session);
+  if (isCodexSession(session) && prepareCodexThreadProvider(session)) {
+    // provider 只属于本会话的 rollout 解析结果，按字段写回，不覆盖别的标签页
+    // 在等待期间已生效的网关/模型/effort（新建会话这时还没落盘，必须整份写）。
+    if (createdNow) {
+      saveSession(session);
+    } else {
+      const storedProvider = loadSession(session.id);
+      if (storedProvider && storedProvider.codexProvider !== session.codexProvider) {
+        storedProvider.codexProvider = session.codexProvider;
+        saveSession(storedProvider);
+      }
+    }
+  }
 
   if (normalizedText.startsWith('/') && !/^\/goal(?:\s|$)/i.test(normalizedText) && resolvedAttachments.length > 0) {
-    return wsSend(ws, { type: 'error', message: '命令消息暂不支持同时附带图片。请先发送图片说明，再单独使用 /model 或 /mode。' });
+    return wsSend(isCurrentViewTarget() ? ws : null, { type: 'error', message: '命令消息暂不支持同时附带图片。请先发送图片说明，再单独使用 /model 或 /mode。' });
   }
 
   if (mode && ['default', 'plan', 'yolo'].includes(mode)) {
     session.permissionMode = mode;
   }
 
+  // 本轮要用的网关和模型在第一次 await 之前固定：等待模型目录或代理就绪期间
+  // 另一个标签页切换了网关/模型时，当前这轮仍按提交时的组合启动，下一次请求
+  // 才用新选项；磁盘上的新选择保留不动。只固定网关会出现“旧网关 + 新网关
+  // 独有模型”的错配。
+  // 旧会话的 codexGateway 为空表示跟随全局默认，这里先解析成具体网关再固定：
+  // 否则校验、代理健康检查与 spawn 各自在 await 之后重读全局，等待期间改默认
+  // 会让本轮走未校验的新网关，或跳过原路由的代理就绪检查。
+  // fixedRoute 用于同一条用户消息内部的压缩与重放，沿用外层已固定的组合。
+  // 只有 Claude/Codex 的空会话网关才表示「跟随 Codex 全局默认」；agy 的空字符串
+  // 是 CLI 默认路由，不能拿全局值覆盖，否则默认请求会走错网关。
+  const inheritsGlobalGateway = session.agent === 'claude' || session.agent === 'codex';
+  // fixedRoute 用属性存在性判断而不是 ||：空模型（CLI 默认）和 agy 空网关都是
+  // 有效值，用 || 会在压缩/重放时退回磁盘上已被下一轮改掉的配置。
+  const roundGateway = fixedRoute
+    ? fixedRoute.gateway
+    : (session.codexGateway || (inheritsGlobalGateway ? loadCodexConfig().gateway : ''));
+  const roundModel = fixedRoute ? fixedRoute.model : session.model;
+  // 同一条用户消息内部的压缩/重放与进程守护都读这一份快照。
+  const roundRoute = { gateway: roundGateway, model: roundModel };
+
   if (isClaudeSession(session)) {
-    const modelCheck = await awaitWithPendingSpawn(session.id, () => validateClaudeModelForRoute(session));
-    if (abortedPendingSpawns.delete(session.id)) {
-      const targetWs = resolveSessionWs(session.id, ws);
-      wsSend(targetWs, { type: 'done', sessionId: session.id, costUsd: null, willContinue: false });
-      if (targetWs) sendSessionList(targetWs);
-      return;
+    // 校验也用这个固定组合。若校验期间重读磁盘换成新组合再校验，本轮就会
+    // 悄悄改用用户刚选的模型，和“等待期固定组合”的语义冲突。
+    const modelCheck = await validateClaudeModelForRoute(session, roundModel, roundGateway);
+    // 校验会 await 网关模型列表，期间用户可能已经点了停止。取消优先于校验失败：
+    // 本轮不会再启动 CLI，也不该把页面切成“任务出错”。
+    if (pendingCancelled()) return finishPendingCancelled(session);
+    // 新建会话这时还没落盘（下面才写），前端也不知道它的 id，不可能有别的
+    // 标签页在这期间删除它；已有会话则要确认没被删。
+    if (!createdNow && !loadSession(session.id)) {
+      cleanRunDir(session.id);
+      return sendToSessionViews(session.id, {
+        type: 'error',
+        message: '会话已被删除，本轮消息未发送。',
+        sessionId: session.id,
+        requestId: requestId || undefined,
+        resetHistory: true,
+      }, isCurrentViewTarget() ? ws : null);
     }
     if (!modelCheck.ok) {
       if (hideInHistory || isCompactReplay) {
@@ -6797,11 +7571,20 @@ async function handleMessage(ws, msg, options = {}) {
       }
       plog('WARN', 'claude_model_route_mismatch', {
         sessionId: session.id.slice(0, 8),
-        model: session.model,
+        model: roundModel,
         gateway: modelCheck.route.gateway,
         upstream: modelCheck.route.upstream,
       });
-      return wsSend(resolveSessionWs(session.id, ws), { type: 'error', message: modelCheck.message });
+      // 消息尚未落盘，带 resetHistory 让所有挂载页按磁盘重载、撤掉临时气泡。
+      // 新建会话这时还没发 session_info：sessionId 留空，前端按发起请求的
+      // requestId 结束欢迎页的生成态。
+      return sendToSessionViews(session.id, {
+        type: 'error',
+        message: modelCheck.message,
+        sessionId: sessionAnnounced ? session.id : '',
+        requestId: requestId || undefined,
+        resetHistory: true,
+      }, isCurrentViewTarget() ? ws : null);
     }
   }
 
@@ -6814,11 +7597,20 @@ async function handleMessage(ws, msg, options = {}) {
     && session.claudeSessionId
     && !locateClaudeSessionJsonl(session.claudeSessionId)
   ) {
-    if (hideInHistory || isCompactReplay) {
-      pendingSlashCommands.delete(session.id);
-      pendingCompactRetries.delete(session.id);
-    }
-    return requestClaudeRecovery(resolveSessionWs(session.id, ws) || ws, session, textValue, attachments, session.permissionMode || 'yolo', { hideInHistory });
+    // 等待模型目录/代理期间可能已经断线并由新页面接管：恢复提示发给所有
+    // 挂载该会话的页面，原发起页仍当前可见时也作为回退目标。
+    const recoveryTargets = findAllWsForSession(session.id);
+    const fallbackRecoveryWs = isCurrentViewTarget() ? ws : null;
+    if (recoveryTargets.length === 0 && !fallbackRecoveryWs) return;
+    return requestClaudeRecovery(
+      fallbackRecoveryWs,
+      session,
+      textValue,
+      attachments,
+      session.permissionMode || 'yolo',
+      { hideInHistory, requestId },
+      recoveryTargets,
+    );
   }
 
   // === P2 预防性水位压缩（仅 Claude transcript）===
@@ -6848,8 +7640,6 @@ async function handleMessage(ws, msg, options = {}) {
       if (usageTokens !== null
           && shouldPreemptiveCompact(usageTokens, context.model, AUTOCOMPACT_PCT, context.disable1m)) {
         preemptCompactGuard.add(session.id);
-        session.updated = new Date().toISOString();
-        saveSession(session);
         plog('INFO', 'preemptive_compact', {
           sessionId: session.id.slice(0, 8),
           usageTokens,
@@ -6858,144 +7648,271 @@ async function handleMessage(ws, msg, options = {}) {
           model: session.model || 'default',
           agent: getSessionAgent(session),
         });
-        wsSend(ws, { type: 'system_message', kind: 'compact', message: '◎ 检测到上下文接近上限，先执行压缩再发送您的消息' });
+        const targetWs = isCurrentViewTarget() ? ws : null;
+        wsSend(targetWs, { type: 'system_message', kind: 'compact', message: '◎ 检测到上下文接近上限，先执行压缩再发送您的消息' });
         // 与 handleProcessComplete 的 auto 分支完全一致的注入方式：
         // reason:'auto' 的重试条目 + kind:'compact' 的 slash 标记 + /compact 走 handleMessage spawn
-        pendingCompactRetries.set(session.id, { text: normalizedText, mode: session.permissionMode || 'yolo', reason: 'auto', trigger: 'preemptive' });
-        pendingSlashCommands.set(session.id, { kind: 'compact' });
-        handleMessage(ws, { text: '/compact', sessionId: session.id, mode: session.permissionMode || 'yolo' }, { hideInHistory: true });
+        pendingCompactRetries.set(session.id, {
+          text: normalizedText,
+          mode: session.permissionMode || 'yolo',
+          reason: 'auto',
+          trigger: 'preemptive',
+          ownerId: stateOwnerId,
+          fixedRoute: roundRoute,
+        });
+        pendingSlashCommands.set(session.id, { kind: 'compact', ownerId: stateOwnerId });
+        runAsyncWsHandler(targetWs, 'preemptive_compact', handleMessage(
+          targetWs,
+          { text: '/compact', sessionId: session.id, mode: session.permissionMode || 'yolo' },
+          {
+            hideInHistory: true,
+            preserveViewSeq: true,
+            pendingStateOwnerId: stateOwnerId,
+            parentPendingRun: pendingRun,
+            fixedRoute: roundRoute,
+          },
+        ));
         return;
       }
     } catch {}
   }
 
   if (!hideInHistory && normalizedText !== '/compact' && getRuntimeSessionId(session)) {
-    pendingCompactRetries.set(session.id, { text: normalizedText, mode: session.permissionMode || 'yolo', reason: 'normal' });
+    pendingCompactRetries.set(session.id, {
+      text: normalizedText,
+      mode: session.permissionMode || 'yolo',
+      reason: 'normal',
+      ownerId: stateOwnerId,
+      fixedRoute: roundRoute,
+    });
   }
 
-  if (session.title === 'New Chat' || session.title === 'Untitled') {
+  // 首条消息的标题先记在内存里给 session_info 用；落盘等 spawn 前的那次重读，
+  // 否则会覆盖另一个标签页在这期间已生效的网关/模型。
+  const titleFromPrompt = session.title === 'New Chat' || session.title === 'Untitled';
+  if (titleFromPrompt) {
     session.title = derivedTitle;
     session.titleSource = 'prompt';
   }
 
-  if (!hideInHistory && !skipUserHistory) {
-    session.messages.push({
-      role: 'user',
-      content: textValue,
-      attachments: savedAttachments,
-      timestamp: new Date().toISOString(),
-    });
+  // 已有会话这里不写盘：标题、mode 都随 spawn 前的那次重读一起落盘。
+  // 新建会话必须立刻落盘，后面所有接口都按 id 读文件。
+  if (createdNow) {
+    session.updated = new Date().toISOString();
+    saveSession(session);
   }
-  session.updated = new Date().toISOString();
-  saveSession(session);
 
   const currentSessionId = session.id;
+  attachPendingRunSession(pendingRun, currentSessionId);
 
-  if (ws && ws.readyState === 1) {
+  const shouldAttachWs = isCurrentViewTarget();
+  if (shouldAttachWs) {
     for (const [, entry] of activeProcesses) {
       if (entry.ws === ws) entry.ws = null;
     }
     wsSessionMap.set(ws, currentSessionId);
+
+    if (!sessionId) {
+      wsSend(ws, {
+        type: 'session_info',
+        sessionId: currentSessionId,
+        requestId: requestId || undefined,
+        messages: pendingUserMessage ? session.messages.concat(pendingUserMessage) : session.messages,
+        title: session.title,
+        mode: session.permissionMode || 'yolo',
+        model: sessionModelLabel(session),
+        effort: session.effort || '',
+        agent: getSessionAgent(session),
+        codexGateway: session.codexGateway || '',
+        cwd: session.cwd || null,
+        totalCost: session.totalCost || 0,
+        totalUsage: session.totalUsage || null,
+        lastTurnStats: session.lastTurnStats || null,
+        updated: session.updated,
+        hasUnread: false,
+        historyPending: false,
+        // 这条 session_info 只发给欢迎页首条消息（确认创建会话），此时本轮
+        // 正在等模型目录/代理就绪。标成运行中，前端才会保留刚显示的停止按钮。
+        isRunning: true,
+        taskMode: session.taskMode || 'local',
+        sshHostId: session.sshHostId || '',
+        remoteCwd: session.remoteCwd || '',
+      });
+      sessionAnnounced = true;
+    }
+  }
+  if (ws && ws.readyState === 1) {
+    sendSessionList(ws);
   }
 
-  if (!sessionId) {
-    wsSend(ws, {
-      type: 'session_info',
-      sessionId: currentSessionId,
-      messages: session.messages,
-      title: session.title,
-      mode: session.permissionMode || 'yolo',
-      model: sessionModelLabel(session),
-      effort: session.effort || '',
-      agent: getSessionAgent(session),
-      cwd: session.cwd || null,
-      totalCost: session.totalCost || 0,
-      totalUsage: session.totalUsage || null,
-      lastTurnStats: session.lastTurnStats || null,
-      updated: session.updated,
-      hasUnread: false,
-      historyPending: false,
-      isRunning: false,
-      taskMode: session.taskMode || 'local',
-      sshHostId: session.sshHostId || '',
-      remoteCwd: session.remoteCwd || '',
-    });
-  }
-  sendSessionList(ws);
-
-  const codexGoalMatch = getSessionAgent(session) === 'codex'
+  const sessionAgent = getSessionAgent(session);
+  const nonNativeGoalMatch = (sessionAgent === 'codex' || sessionAgent === 'agy')
     ? normalizedText.match(/^\/goal(?:\s+(.+))?$/i)
     : null;
-  const spawnText = codexGoalMatch
-    ? (codexGoalMatch[1]
-      ? `Create and persist a durable goal for this thread: ${codexGoalMatch[1].trim()}\n\nWork autonomously toward this goal now. Keep the goal updated with meaningful progress, and only mark it complete when the stated condition is satisfied.`
+  const spawnText = nonNativeGoalMatch
+    ? (nonNativeGoalMatch[1]
+      ? `Create and persist a durable goal for this thread: ${nonNativeGoalMatch[1].trim()}\n\nWork autonomously toward this goal now. Keep the goal updated with meaningful progress, and only mark it complete when the stated condition is satisfied.`
       : 'Clear the durable goal for this thread. Confirm that it has been removed.')
     : textValue;
-  const route = gatewayParts(session.codexGateway);
-  if (route.transport === 'proxy') {
+  // 网关/模型已在第一次 await 前固定（roundGateway/roundModel），这里只按
+  // 本轮的网关决定是否需要托管代理；持久化仍保留磁盘上的新选择。
+  const route = gatewayParts(sessionAgent === 'agy'
+    ? normalizeGatewayForAgent('agy', roundGateway)
+    : roundGateway);
+  // Claude 切到 custom 模板时，CLI 用模板自带的 base URL，不经过 Codex 托管
+  // 代理；此时等代理就绪只会让本来可用的会话因代理未起而失败。
+  const claudeUsesCustomTemplate = sessionAgent === 'claude'
+    && loadModelConfig().mode === 'custom';
+  if (sessionAgent !== 'agy' && !claudeUsesCustomTemplate && route.transport === 'proxy') {
     try {
-      activeCodexProxyBaseUrl = await awaitWithPendingSpawn(session.id, () => codexProxyManager.ensureReady());
+      activeCodexProxyBaseUrl = await codexProxyManager.ensureReady();
       if (!activeCodexProxyBaseUrl) {
         throw new Error('代理托管已禁用');
       }
     } catch (error) {
-      if (abortedPendingSpawns.delete(session.id)) {
-        const targetWs = resolveSessionWs(currentSessionId, ws);
-        wsSend(targetWs, { type: 'done', sessionId: currentSessionId, costUsd: null, willContinue: false });
-        if (targetWs) sendSessionList(targetWs);
-        return;
-      }
-      if (hideInHistory || isCompactReplay) {
-        pendingSlashCommands.delete(currentSessionId);
-        pendingCompactRetries.delete(currentSessionId);
-      }
+      // 代理就绪检查同样会 await：用户在这期间点了停止时，本轮已经取消，
+      // 不能再用“代理未就绪”把页面切成任务出错。
+      if (pendingCancelled()) return finishPendingCancelled(session);
       plog('ERROR', 'codex_proxy_unavailable', {
         sessionId: session.id.slice(0, 8),
-        gateway: session.codexGateway,
+        gateway: roundGateway,
         error: error.message,
       });
-      return wsSend(resolveSessionWs(currentSessionId, ws), {
+      // 等代理期间用户可能已经重连/切回：终态要发给当前挂载该会话的页面，
+      // 只发发起请求的旧 ws 会让新页面一直停在生成态。消息尚未落盘，带
+      // resetHistory 让页面按磁盘重载，撤掉临时用户气泡。
+      return sendToSessionViews(session.id, {
         type: 'error',
         message: `codex_api_proxy 未就绪，代理请求未发送：${error.message}`,
-      });
-    }
-    if (abortedPendingSpawns.delete(session.id)) {
-      const targetWs = resolveSessionWs(currentSessionId, ws);
-      wsSend(targetWs, { type: 'done', sessionId: currentSessionId, costUsd: null, willContinue: false });
-      if (targetWs) sendSessionList(targetWs);
-      return;
+        sessionId: session.id,
+        requestId: requestId || undefined,
+        resetHistory: true,
+      }, isCurrentViewTarget() ? ws : null);
     }
   }
+  // 等待网关校验期间用户可能已经点了停止；真正拉起 CLI 之前再确认一次。
+  if (pendingCancelled()) return finishPendingCancelled(session);
+
+  // 模型校验和代理就绪都会 await。等待期间另一个标签页可能已经成功切换网关、
+  // 模型或 effort（界面已提示成功），也可能删除了会话。这里重读一次，只写回本
+  // 请求负责的字段（本轮用户消息、显式传入的 mode），其它字段以磁盘最新值为准；
+  // 否则把这期间读到的旧快照整份保存，会把对方已生效的切换静默回滚。
+  const latestBeforeSpawn = loadSession(currentSessionId);
+  if (!latestBeforeSpawn) {
+    cleanRunDir(currentSessionId);
+    return sendToSessionViews(currentSessionId,
+      {
+        type: 'error',
+        message: '会话已被删除，本轮消息未发送。',
+        sessionId: currentSessionId,
+        requestId: requestId || undefined,
+        resetHistory: true,
+      },
+      isCurrentViewTarget() ? ws : null);
+  }
+  session = latestBeforeSpawn;
+  // 重读时以磁盘为准；显式传入的 mode 属于本请求，照常写回。
+  if (mode && ['default', 'plan', 'yolo'].includes(mode)) session.permissionMode = mode;
+  if (titleFromPrompt && (session.title === 'New Chat' || session.title === 'Untitled')) {
+    session.title = derivedTitle;
+    session.titleSource = 'prompt';
+  }
+  // 到这里已经确定要拉起 CLI，但 spawn 参数还没构建。用户消息仍不落盘：
+  // 网关缺凭据等错误会让 CLI 一次都不启动，那条消息也不该留在历史里。
+  session.updated = new Date().toISOString();
+  saveSession(session);
+  // 斜杠命令的压缩/任务标记同样等确认要跑才登记：请求在待启动检查或模型校验
+  // 阶段被拒时不会有标记残留，也就不会影响同一会话里的其它消息收尾。
+  if (pendingSlashKind) {
+    const current = pendingSlashCommands.get(currentSessionId);
+    if (!current || current.ownerId === stateOwnerId) {
+      pendingSlashCommands.set(currentSessionId, { kind: pendingSlashKind, ownerId: stateOwnerId });
+    }
+  }
+
   const dir = runDir(currentSessionId);
   fs.mkdirSync(dir, { recursive: true });
-  const spawnSpec = isClaudeSession(session)
-    ? buildClaudeSpawnSpec(session, {
+  const runId = crypto.randomUUID();
+  // spawn 用本轮开始时固定的网关（roundGateway），其余字段用磁盘最新值；
+  // 磁盘上的新网关选项已经随上面的 saveSession 保留，不会被这一轮覆盖回去。
+  const spawnSession = roundGateway === session.codexGateway && roundModel === session.model
+    ? session
+    : { ...session, codexGateway: roundGateway, model: roundModel };
+  let spawnSpec;
+  if (sessionAgent === 'claude') {
+    spawnSpec = buildClaudeSpawnSpec(spawnSession, {
       attachments: resolvedAttachments,
       settingsPath: path.join(dir, 'claude-settings.json'),
-    })
-    : buildCodexSpawnSpec(session, { attachments: resolvedAttachments });
+    });
+  } else if (sessionAgent === 'codex') {
+    spawnSpec = buildCodexSpawnSpec(spawnSession, { attachments: resolvedAttachments });
+  } else {
+    spawnSpec = buildAgySpawnSpec(spawnSession, { attachments: resolvedAttachments });
+  }
   if (spawnSpec?.error) {
     cleanRunDir(currentSessionId);
-    if (hideInHistory || isCompactReplay) {
-      pendingSlashCommands.delete(currentSessionId);
-      pendingCompactRetries.delete(currentSessionId);
-    }
-    return wsSend(resolveSessionWs(currentSessionId, ws), { type: 'error', message: spawnSpec.error });
+    // 消息没有落盘；带上 resetHistory，前端据此丢弃含临时用户气泡的缓存快照。
+    // 重连后的新页面同样要收到这条失败终态。
+    return sendToSessionViews(currentSessionId, {
+      type: 'error',
+      message: spawnSpec.error,
+      sessionId: currentSessionId,
+      requestId: requestId || undefined,
+      resetHistory: true,
+    }, isCurrentViewTarget() ? ws : null);
   }
   if (spawnSpec.settingsEnv) {
     fs.writeFileSync(spawnSpec.settingsPath, JSON.stringify({ env: spawnSpec.settingsEnv }), { mode: 0o600 });
     try { fs.chmodSync(spawnSpec.settingsPath, 0o600); } catch {}
   }
+  // spawn 参数已确认可用，这时才把用户消息写进历史。
+  if (pendingUserMessage) session.messages.push(pendingUserMessage);
+  // 已经从内存写回磁盘，后续 load_session 不会再补这一条，避免重复。
+  if (pendingRun) pendingRun.pendingUserMessage = null;
   saveSession(session);
+
+  // 进程从未真正启动（spawn 同步抛错或异步 ENOENT）：撤回刚写进历史的用户消息，
+  // 并向所有挂载页发同一个失败终态。否则其他标签页只收到完成通知，历史里还会
+  // 留下一条从未执行的输入。
+  const failSpawnBeforeStart = (err) => {
+    const stored = loadSession(currentSessionId);
+    const last = stored?.messages?.[stored.messages.length - 1];
+    if (pendingUserMessage && last
+      && JSON.stringify(last) === JSON.stringify(pendingUserMessage)) {
+      stored.messages.pop();
+      stored.updated = new Date().toISOString();
+      saveSession(stored);
+    }
+    pendingSlashCommands.delete(currentSessionId);
+    cleanRunDir(currentSessionId);
+    const fallbackView = isCurrentViewTarget() ? ws : null;
+    sendToSessionViews(currentSessionId, {
+      type: 'error',
+      message: formatRuntimeError(getSessionAgent(session), err.message, { exitCode: null, signal: null }),
+      sessionId: currentSessionId,
+      requestId: requestId || undefined,
+      resetHistory: true,
+    }, fallbackView);
+    // 失败终态之外仍补一条普通 done：旧前端与重连页面都靠 done 结束生成态，
+    // 只发 error 会让它们停在“运行中”。不带 requestId，避免被当成某一轮的终态。
+    sendToSessionViews(currentSessionId, {
+      type: 'done',
+      sessionId: currentSessionId,
+      agent: getSessionAgent(session),
+      willContinue: false,
+    }, fallbackView);
+  };
 
   // === Detached process with file-based I/O ===
   const inputPath = path.join(dir, 'input.txt');
   const outputPath = path.join(dir, 'output.jsonl');
   const errorPath = path.join(dir, 'error.log');
 
-  const useStreamJson = isClaudeSession(session) && resolvedAttachments.length > 0;
+  const useClaudeStreamJson = isClaudeSession(session) && resolvedAttachments.length > 0;
+  const useAgyStreamJson = spawnSpec.stdinFormat === 'agy-stream-json';
+  const usePipeStdin = useClaudeStreamJson || useAgyStreamJson;
 
-  if (useStreamJson) {
+  if (useClaudeStreamJson) {
     const content = [];
     if (spawnText) content.push({ type: 'text', text: spawnText });
     for (const attachment of resolvedAttachments) {
@@ -7016,10 +7933,29 @@ async function handleMessage(ws, msg, options = {}) {
         content,
       },
     })}\n`);
+  } else if (useAgyStreamJson) {
+    let agyText = spawnText || '';
+    if (resolvedAttachments.length > 0) {
+      const attachmentList = resolvedAttachments
+        .map((attachment) => `- ${attachment.path} (${attachment.filename || 'image'})`)
+        .join('\n');
+      const attachmentNote = `[用户附带本地图片文件，请使用 view_file 工具查看]\n${attachmentList}`;
+      agyText = agyText ? `${agyText}\n\n${attachmentNote}` : attachmentNote;
+    }
+    fs.writeFileSync(inputPath, `${JSON.stringify({
+      event: 'user',
+      message: {
+        content: [{ type: 'text', text: agyText }],
+      },
+    })}\n`);
   } else {
     fs.writeFileSync(inputPath, spawnText);
   }
 
+  if (pendingCancelled()) {
+    cleanRunDir(currentSessionId);
+    return finishPendingCancelled(session);
+  }
   const outputFd = fs.openSync(outputPath, 'w');
   const errorFd = fs.openSync(errorPath, 'w');
 
@@ -7027,8 +7963,8 @@ async function handleMessage(ws, msg, options = {}) {
   let proc;
   try {
     let stdinSource;
-    if (useStreamJson) {
-      // stream-json requires an open pipe (not a closed file) so Claude doesn't exit on EOF
+    if (usePipeStdin) {
+      // stream-json requires an open pipe (not a closed file) so CLI doesn't exit on EOF prematurely
       stdinSource = 'pipe';
     } else {
       stdinSource = fs.openSync(inputPath, 'r');
@@ -7040,26 +7976,47 @@ async function handleMessage(ws, msg, options = {}) {
       detached: !IS_WIN,
       windowsHide: true,
     });
-    if (useStreamJson) {
-      // Write the stream-json message then close stdin so Claude knows input is done
-      proc.stdin.write(fs.readFileSync(inputPath));
-      proc.stdin.end();
+    if (usePipeStdin) {
+      // Attach stdin error handler before writing so early child exit (EPIPE) cannot
+      // bubble as an unhandled stream error and crash the whole cc-web server.
+      if (proc.stdin) {
+        proc.stdin.on('error', (stdinErr) => {
+          plog('WARN', 'process_stdin_error', {
+            sessionId: currentSessionId.slice(0, 8),
+            code: stdinErr?.code || null,
+            error: stdinErr?.message || String(stdinErr),
+          });
+          const active = activeProcesses.get(currentSessionId);
+          if (active && active.pid === proc.pid && !active.lastError && stdinErr?.code !== 'EPIPE') {
+            active.lastError = stdinErr?.message || '写入子进程输入失败';
+          }
+        });
+        try {
+          proc.stdin.write(fs.readFileSync(inputPath));
+          proc.stdin.end();
+        } catch (stdinErr) {
+          plog('WARN', 'process_stdin_write_exception', {
+            sessionId: currentSessionId.slice(0, 8),
+            code: stdinErr?.code || null,
+            error: stdinErr?.message || String(stdinErr),
+          });
+        }
+      }
     } else {
       fs.closeSync(stdinSource);
     }
   } catch (err) {
     fs.closeSync(outputFd);
     fs.closeSync(errorFd);
-    cleanRunDir(currentSessionId);
     plog('ERROR', 'process_spawn_fail', { sessionId: currentSessionId.slice(0, 8), error: err.message });
-    const agent = getSessionAgent(session);
-    return wsSend(ws, { type: 'error', message: formatRuntimeError(agent, err.message, { exitCode: null, signal: null }) });
+    return failSpawnBeforeStart(err);
   }
 
   fs.closeSync(outputFd);
   fs.closeSync(errorFd);
 
   fs.writeFileSync(path.join(dir, 'pid'), String(proc.pid));
+  fs.writeFileSync(path.join(dir, 'run-id'), runId);
   proc.unref(); // Process survives Node.js exit
 
   plog('INFO', 'process_spawn', {
@@ -7067,7 +8024,8 @@ async function handleMessage(ws, msg, options = {}) {
     pid: proc.pid,
     agent: getSessionAgent(session),
     mode: spawnSpec.mode,
-    model: session.model || 'default',
+    // 记录实际传给 CLI 的模型，而不是磁盘上可能已被下一轮切换的新值。
+    model: spawnSession.model || 'default',
     resume: spawnSpec.resume,
     codexHomeDir: spawnSpec.codexHomeDir || null,
     codexRuntimeKey: spawnSpec.codexRuntimeKey || null,
@@ -7084,13 +8042,12 @@ async function handleMessage(ws, msg, options = {}) {
       error: err.message,
     });
     const failed = activeProcesses.get(currentSessionId);
-    if (!failed) {
-      cleanRunDir(currentSessionId);
-      wsSend(ws, { type: 'error', message: formatRuntimeError(getSessionAgent(session), err.message, { exitCode: null, signal: null }) });
-      return;
+    if (failed) {
+      clearMidRunGraceTimer(failed.contextGuard);
+      if (failed.tailer) failed.tailer.stop();
+      activeProcesses.delete(currentSessionId);
     }
-    failed.lastError = err.message;
-    handleProcessComplete(currentSessionId, null, null);
+    failSpawnBeforeStart(err);
   });
 
   // Fast exit detection (while Node.js is running)
@@ -7121,14 +8078,24 @@ async function handleMessage(ws, msg, options = {}) {
     }, 300);
   });
 
-  const liveWs = sessionId ? resolveSessionWs(currentSessionId, ws) : ws;
+  const streamWs = shouldAttachWs
+    && isWsViewCurrent(ws, viewSeq)
+    && wsSessionMap.get(ws) === currentSessionId
+    ? ws
+    // 等待代理/模型校验期间用户切走又切回（或断线重连）时，发起请求的 ws 已不再是
+    // 当前页面；把流接到此刻挂载该会话的 ws，页面才能继续收到本轮输出。
+    : findWsForSession(currentSessionId);
+
   const entry = {
     pid: proc.pid,
-    ws: liveWs,
+    runId,
+    ws: streamWs,
     agent: getSessionAgent(session),
     cwd: spawnSpec.cwd,
     inputText: spawnText,
     claudeFreshContext: isClaudeSession(session) && !session.claudeSessionId,
+    agyFreshContext: isAgySession(session) && !session.agyConversationId,
+    agySeenToolSteps: new Set(),
     mode: session.permissionMode || 'yolo',
     codexResumed: !!spawnSpec.resume,
     codexResumeFallbackAttempted: !!options.codexResumeFallbackAttempted,
@@ -7155,10 +8122,18 @@ async function handleMessage(ws, msg, options = {}) {
     codexRuntimeKey: spawnSpec.codexRuntimeKey || '',
     codexProvider: spawnSpec.codexProvider || '',
     tailer: null,
-    contextGuard: createContextGuard(session, processStartedAtMs, initialClaudeSnap, false),
+    // 本轮的网关/模型快照与请求 id：上下文守护按实际启动模型算阈值，重连页
+    // 也能据此识别“当前这一轮”的终态归属。
+    fixedRoute: roundRoute,
+    requestId: requestId || '',
+    // 守护必须按实际启动的模型初始化：等待期间磁盘上的会话可能已切到新模型，
+    // 用新模型算 1M/普通阈值会把运行中压缩的 820K/170K 判反。
+    contextGuard: createContextGuard(spawnSession, processStartedAtMs, initialClaudeSnap, false),
   };
   activeProcesses.set(currentSessionId, entry);
-  if (liveWs) sendSessionList(liveWs);
+  if (ws && ws.readyState === 1) {
+    sendSessionList(ws);
+  }
 
   // Tail the output file for real-time streaming
   entry.tailer = new FileTailer(outputPath, (line) => {
@@ -7200,19 +8175,24 @@ function sanitizeToolInput(toolName, input) {
 }
 
 const {
+  sanitizeAgentChildEnv,
   buildClaudeSpawnSpec,
   buildCodexSpawnSpec,
+  buildAgySpawnSpec,
   processClaudeEvent,
   processCodexEvent,
+  processAgyEvent,
   processRuntimeEvent,
 } = createAgentRuntime({
   processEnv: process.env,
   resolveCodexGatewayEnv,
   resolveAnthropicGateway,
+  resolveAgyDefaultGateway,
   codexProxyBaseUrl,
   gatewayParts,
   CLAUDE_PATH,
   CODEX_PATH,
+  AGY_PATH,
   MODEL_MAP,
   loadModelConfig,
   applyCustomTemplateToSettings,
@@ -7379,7 +8359,7 @@ function locateClaudeTranscriptSnapshot(session) {
   return { snapshotPath: transcriptPath, content, sha256: digest };
 }
 
-function requestClaudeRecovery(ws, session, text, attachments, mode, options) {
+function requestClaudeRecovery(ws, session, text, attachments, mode, options, extraTargets = []) {
   const now = Date.now();
   for (const [token, pending] of pendingClaudeRecoveries) {
     if (pending.expiresAt <= now) pendingClaudeRecoveries.delete(token);
@@ -7395,6 +8375,9 @@ function requestClaudeRecovery(ws, session, text, attachments, mode, options) {
     attachments,
     mode,
     hideInHistory: !!options.hideInHistory,
+    // 恢复后的重放仍属于原请求：在途 token 与重连快照都要用它标识这一轮，
+    // 否则上一轮迟到的取消终态会被当成当前轮次收尾。
+    requestId: typeof options.requestId === 'string' ? options.requestId : '',
     expiresAt: now + CLAUDE_RECOVERY_TTL_MS,
   });
   const snapshot = locateClaudeTranscriptSnapshot(session);
@@ -7403,14 +8386,31 @@ function requestClaudeRecovery(ws, session, text, attachments, mode, options) {
     claudeSessionId: session.claudeSessionId,
     snapshotAvailable: !!snapshot,
   });
-  wsSend(ws, {
-    type: 'claude_recovery_required',
-    sessionId: session.id,
-    recoveryToken,
-    claudeSessionId: session.claudeSessionId,
-    snapshotAvailable: !!snapshot,
-    snapshotPath: snapshot?.snapshotPath || null,
-  });
+  // 同一会话可能开在多个标签页（或原页断线后由新页接管）。恢复提示必须送到
+  // 此刻挂载该会话的所有页面，否则接管页既看不到恢复选项，也没有失败终态。
+  // recoveryToken 只生成一份，所有页面共用，避免后发的提示把先发的作废。
+  const targets = [];
+  for (const target of [ws, ...(Array.isArray(extraTargets) ? extraTargets : [])]) {
+    if (target && target.readyState === 1 && !targets.includes(target)) targets.push(target);
+  }
+  for (const target of targets) {
+    wsSend(target, {
+      type: 'claude_recovery_required',
+      sessionId: session.id,
+      recoveryToken,
+      claudeSessionId: session.claudeSessionId,
+      snapshotAvailable: !!snapshot,
+      snapshotPath: snapshot?.snapshotPath || null,
+    });
+  }
+}
+
+// 恢复 token 是同一会话所有挂载页共用的：任一页面完成恢复或取消后，其他页面
+// 必须关闭同一个弹窗，否则会拿已消费的 token 再发一次，或把已发送的内容退回草稿。
+function broadcastClaudeRecoverySettled(sessionId, recoveryToken, action) {
+  for (const target of findAllWsForSession(sessionId)) {
+    wsSend(target, { type: 'claude_recovery_settled', sessionId, recoveryToken, action });
+  }
 }
 
 function handleClaudeRecoveryChoice(ws, msg) {
@@ -7421,12 +8421,18 @@ function handleClaudeRecoveryChoice(ws, msg) {
     return wsSend(ws, { type: 'error', message: 'Claude 会话恢复选项已过期，请重新发送消息。' });
   }
   const action = msg.action;
-  if (msg.sessionId !== pending.sessionId || !['restore_snapshot', 'new_context'].includes(action)) {
+  if (msg.sessionId !== pending.sessionId || !['restore_snapshot', 'new_context', 'cancel'].includes(action)) {
     return wsSend(ws, { type: 'error', message: '无效的 Claude 会话恢复选项。' });
+  }
+  if (action === 'cancel') {
+    pendingClaudeRecoveries.delete(token);
+    broadcastClaudeRecoverySettled(pending.sessionId, token, 'cancelled');
+    return;
   }
   const session = loadSession(pending.sessionId);
   if (!session || !isClaudeSession(session) || !session.claudeSessionId) {
     pendingClaudeRecoveries.delete(token);
+    broadcastClaudeRecoverySettled(pending.sessionId, token, 'cancelled');
     return wsSend(ws, { type: 'error', message: '待恢复的 Claude 会话已不存在。' });
   }
   if (activeProcesses.has(session.id)) {
@@ -7473,12 +8479,15 @@ function handleClaudeRecoveryChoice(ws, msg) {
   }
 
   pendingClaudeRecoveries.delete(token);
+  broadcastClaudeRecoverySettled(session.id, token, 'recovered');
+  bumpWsViewSeq(ws);
   wsSessionMap.set(ws, session.id);
   handleMessage(ws, {
     text: pending.text,
     sessionId: session.id,
     mode: pending.mode,
     attachments: pending.attachments,
+    requestId: pending.requestId || undefined,
   }, { hideInHistory: pending.hideInHistory, recoveryReplay: true });
 }
 
@@ -7945,6 +8954,7 @@ function handleImportNativeSession(ws, msg) {
   };
   saveSession(session);
   stopImportedSync(ws);
+  bumpWsViewSeq(ws);
   wsSessionMap.set(ws, id);
   wsSend(ws, {
     type: 'session_info',
@@ -8055,6 +9065,7 @@ function handleImportCodexSession(ws, msg) {
 
   saveSession(session);
   stopImportedSync(ws);
+  bumpWsViewSeq(ws);
   wsSessionMap.set(ws, id);
   wsSend(ws, {
     type: 'session_info',

@@ -259,7 +259,10 @@ function readStdin() {
 
   if (!isContextLimitPrompt || state.compacted) {
     // Keep a measurable turn window for cc-web's turn.started -> turn.completed speed.
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    // The gap must exceed the FileTailer poll interval used when fs.watch is
+    // unavailable (100ms); otherwise both lines land in one batched read and the
+    // server computes a 0ms duration.
+    await new Promise((resolve) => setTimeout(resolve, 200));
     process.stdout.write(`${JSON.stringify({
     type: 'turn.completed',
     usage: { input_tokens: 10, cached_input_tokens: 2, output_tokens: 5 },

@@ -11,17 +11,17 @@
 | 类型 | 用途 |
 |---|---|
 | `auth` | 鉴权握手（独立分支，在 WS `message` 事件回调顶部，switch 之前）。负载可选 `password` 或 `token`，两者其一即可 |
-| `message` | 用户消息（含文本/图片/斜杠命令） |
-| `claude_recovery_choice { recoveryToken, sessionId, action }` | Claude transcript 缺失后的恢复选择。`action=restore_snapshot` 校验并恢复本地快照；`action=new_context` 清除失效 `claudeSessionId`。两者都会重放同一条原消息 |
-| `abort` | 中断当前生成（**服务端 kill 整个进程组**，详见 [RUNTIME.md](./RUNTIME.md)） |
-| `new_session` | 新建会话（local/remote） |
+| `message` | 用户消息（含文本/图片/斜杠命令）。可选 `requestId`（前端生成的请求 id）：新会话首条消息用它绑定欢迎页队列与 `/goal` 的归属；已有会话的普通发送、队列派发和历史重发也会带它，服务端忙时原样回传，前端据此只撤销这次没启动的请求 |
+| `claude_recovery_choice { recoveryToken, sessionId, action }` | Claude transcript 缺失后的恢复选择。`action=restore_snapshot` 校验并恢复本地快照；`action=new_context` 清除失效 `claudeSessionId`。两者都会重放同一条原消息；`action=cancel` 放弃本次恢复，不启动 CLI、不写历史，并通知其他页面关闭同一弹窗 |
+| `abort` | 中断当前生成。已拉起的进程由服务端 kill 整个进程组；请求还在等待模型目录/网关校验、尚未拉起 CLI 时，取消这次待启动请求，由服务端在下一个检查点回 `done`（`willContinue: false`），并同步给当前挂载该会话的全部页面。停止只作用于页面当前挂载的会话：同一连接上属于其他会话（或欢迎页尚未确定会话）的待启动 token 不会被取消。详见 [RUNTIME.md](./RUNTIME.md) |
+| `new_session` | 新建会话（local/remote）。可选 `requestId`：服务端在对应 `session_info` 中原样回传，前端据此只让发起请求的那次创建接收队列/Goal |
 | `load_session` | 加载会话 |
 | `delete_session` | 删除会话 |
 | `rename_session` | 重命名会话 |
 | `audit_session_titles` | 扫描由首条用户消息派生的会话标题，并按可用模型配置生成内容型标题建议 |
 | `apply_session_titles { changes }` | 备份后批量更新标题。每项含 `id` / `oldTitle` / `newTitle`；任一会话正在运行或标题已变化时整批拒绝 |
 | `set_mode` | 切换 permissionMode |
-| `set_session_gateway { sessionId, gateway }` | 切换会话级四路由；`gateway` 为 `proxy-apirouter` / `proxy-llmproxy` / `direct-apirouter` / `direct-llmproxy`，下一轮生效 |
+| `set_session_gateway { sessionId, gateway }` | 切换会话级四路由；`gateway` 为 `proxy-apirouter` / `proxy-llmproxy` / `direct-apirouter` / `direct-llmproxy`，下一轮生效。Antigravity 会话额外接受 `cli-default`（CLI / 默认配置，落盘为 `''`），且只支持 `direct-*`；其他 agent 传 `cli-default` 会收到 `error` |
 | `list_sessions` | 拉取会话列表 |
 | `search_session_bodies { requestId, query, regex }` | 按需扫描会话 JSON 中 user / assistant 的正文。`regex=false` 为 Unicode 不区分大小写子串，`regex=true` 为 Unicode 不区分大小写正则；返回会话 id、命中数和首个命中片段。工具调用、工具输出、system、压缩摘要和本地命令不参与匹配 |
 | `detach_view` | 关闭查看模式 |
@@ -51,26 +51,27 @@
 | 类型 | 用途 |
 |---|---|
 | `auth_result` | 鉴权结果。失败时含 `reason`（`invalid_password` / `session_expired` / `auth_failed`，3 类收敛值）+ 可选 `banned: true` |
-| `error` | 错误 |
+| `error` | 错误。启动前失败（模型校验不通过、代理未就绪、spawn 参数错误）时消息尚未落盘，带 `resetHistory: true`，前端应使该会话缓存失效并按磁盘重载，撤掉临时用户气泡；同会话的所有挂载页都会收到。`reason: 'busy'` 表示会话已有另一轮在运行（或仍在等待启动），回执带 `sessionId` 与 `requestId`，前端只撤销对应请求的生成态，不影响正在运行的那一轮和消息队列 |
 | `system_message` | 系统消息（含 `kind: 'goal_feedback'` / `'compact'` 等，未知 kind 走默认渲染，见下方示例） |
 | `session_list` | 会话列表。每个会话对象含 `group` 字段（所属分组 id，`''`=未分组） |
 | `group_list` | 分组列表 `[{ id, name }]`。①每个客户端 auth 成功后推一次 ②任何分组增删改名/归组后向**所有已认证连接**广播（随发 `group_list` + `session_list`，多设备同步） |
-| `session_info` | 会话元信息。运行中会话额外附带 `activeOutput`（string，内存实时全量输出，用于断线补齐，见 [RUNTIME.md](./RUNTIME.md#ws-心跳与断线内容补齐)）；任务结束后该键省略 |
+| `session_info` | 会话元信息。运行中会话额外附带 `activeOutput`（string，内存实时全量输出，用于断线补齐，见 [RUNTIME.md](./RUNTIME.md#ws-心跳与断线内容补齐)）；任务结束后该键省略。由 `message` / `new_session` 创建会话时原样回传该请求的 `requestId`。会话存在进行中的轮次（含尚未拉起 CLI 的待启动轮次）时附带 `turnRequestId`：这是该轮次自己的 `requestId`，供刚重连或切页的观察者区分「当前这一轮」与迟到的旧终态；没有进行中轮次时省略 |
 | Session `assistant` message | 正常回复含 `content` / `toolCalls`；`kind: 'codex-empty-final'` 表示 Codex 工具已完成但两次都没有最终文本，前端保留工具记录并显示不完整提示 |
 | `session_history_chunk` | 历史分块（懒加载，详见 [RUNTIME.md](./RUNTIME.md#懒加载历史)） |
 | `resume_generating` | 恢复生成态 |
-| `claude_recovery_required` | 检测到 Claude `claudeSessionId` 对应的原生 transcript 已不存在。含 `sessionId`、短时 `recoveryToken`、`snapshotAvailable` 和可选 `snapshotPath`；此时本轮消息未写入历史，也未启动 CLI |
+| `claude_recovery_required` | 检测到 Claude `claudeSessionId` 对应的原生 transcript 已不存在。含 `sessionId`、短时 `recoveryToken`、`snapshotAvailable` 和可选 `snapshotPath`；此时本轮消息未写入历史，也未启动 CLI。同一会话只生成一份 token，并广播给当前挂载该会话的全部页面 |
+| `claude_recovery_settled` | 恢复 token 已在服务端消费。含 `sessionId`、`recoveryToken`、`action`（`recovered` 表示已按原消息重放，`cancelled` 表示放弃恢复）。广播给当前挂载该会话的全部页面，其他页面据此关闭同一弹窗；对已消费的 token 再次选择会返回「恢复选项已过期」错误 |
 | `session_renamed` | 重命名通知。`source: 'manual'` 表示用户命名，`source: 'auto'` 表示每轮完成后的自动整理 |
 | `session_title_audit` | 标题体检结果。含 `candidates`、`aiStatus`（`ready` / `partial` / `unavailable` / `failed` / `empty` / `error`）和 `aiMessage`；候选附带历史用户意图、助手结论与可选 `suggestion`。标题建议按每批最多 8 个候选请求模型；批次截断或漏项时，对缺失候选按 4 / 2 / 1 逐级拆分重试，仍缺项时保留成功结果并标记 `partial` |
 | `session_titles_applied` | 标题批量更新回执。成功时含 `count` 与备份目录 `backupDir`；失败时不写入 |
 | `session_body_search_result` | 正文搜索结果。原样返回 `requestId`、`query`、`regex`，并含 `ok`、`error` 与 `results`；每项结果含 `sessionId`、`matchCount`、`matchCountCapped`、`snippet`、`snippetStart`、`snippetEnd` |
-| `mode_changed` / `model_changed` | 模式/模型切换通知 |
-| `session_gateway` | 会话级网关回执 `{ sessionId, codexGateway }`，前端同步徽标和本地快照 |
+| `mode_changed` / `model_changed` / `effort_changed` | 模式/模型/effort 切换通知。`model_changed` 含 `model`、可选 `effort`，`effort_changed` 含 `effort`；两者都带 `sessionId` 与 `agent`。前端按 `sessionId` 只更新该会话的缓存与徽标；`sessionId` 为空表示命令是在欢迎页执行的（还没有会话），只更新同一 `agent` 且仍停在欢迎页的视图，迟到的回包不会改到已切走的页面。`/model` 等待网关目录期间会话被切到另一个网关时，按新网关重新校验；目标会话被删除时不回 `model_changed`，改回 `system_message` 说明模型未切换 |
+| `session_gateway` | 会话级网关回执 `{ sessionId, codexGateway }`，前端同步徽标和本地快照；Antigravity 的 CLI / 默认配置回执为 `codexGateway: ''` |
 | `text_delta` | 文本流增量（**经 DOMPurify sanitize 后注入 DOM**，详见 [ARCHITECTURE.md](./ARCHITECTURE.md)） |
 | `tool_start` / `tool_end` | 工具调用起止 |
 | `cost` / `usage` | 成本/用量更新 |
 | `turn_stats` | 最近一轮的缓存命中率与输出速度。含 `sessionId`、`stats`：`usage`（本轮 `inputTokens` / `cachedInputTokens` / `cacheCreationInputTokens` / `outputTokens`）、`cacheHitRate`、`outputTokensPerSecond`、`durationMs`、`durationSource`、`durationIncludesToolWait`、`usageSource`。Claude 速度优先取 `duration_api_ms`；Codex 优先取 rollout 的 `token_usage_record.payload.turn_token_usage`，速度取 `turn.started` 至 `turn.completed`。上游未提供缓存字段时 `cacheHitRate=null`，UI 显示 `--` |
-| `done` | 一轮进程结束。`willContinue: true` 表示服务端还会自动重试或续跑（含 Codex 空最终回答的一次恢复），前端不应在该事件后立即发送排队消息 |
+| `done` | 一轮进程结束。正常轮次的 `done` 发给**当前挂载该会话的连接**（运行期间可能已重连或换标签页，不一定是发起请求的那条连接）；视图已 `detach_view` 或连接已断开时不发。待启动请求在拉起 CLI 前被 `abort` 时也会回 `done`（`willContinue: false`），这类 `done` 发给**当前挂载该会话的全部连接**（多标签页都会收到）；若会话由这条消息新建、`session_info` 尚未发出，则回退到发起请求的页面并令 `sessionId` 为 `''`，同时带 `agent` 供前端匹配对应 Agent 的欢迎页。终态字段分两类：普通结束的 `done` 不带 `cancelled`；待启动轮次在拉起 CLI 前被 `abort` 时带 `cancelled: true`，表示本轮未启动、未写入历史，前端应撤掉临时用户气泡并暂停该会话队列。`requestId` 只在能归属到具体轮次或创建请求时回传：待启动取消的 `done` 带该轮请求 ID；普通完成 `done` **不带** `requestId`；启动前失败走 `error`，已知请求 ID 时回传。`session_info` 仅对发起创建请求的那次回传 `requestId`；`session_info.turnRequestId` 则告诉刚重连或切页的观察者当前应跟踪哪一轮，仅在会话有待启动或运行中轮次时出现。前端按「回传 ID 与 `turnRequestId` 一致」判断终态归属，据此忽略已过期的终态（例如取消 A 后已经开始 B），不结束新请求的生成态，也不触发队列派发。启动前的真实失败（模型校验、代理未就绪、spawn 参数错误、CLI 不存在）走 `error`（含 `sessionId`、已知时带 `requestId`、`resetHistory: true`），不用 `done` 表达；CLI 不存在时服务端会撤回 spawn 前落盘的用户消息，重载后历史与未启动结果一致。`willContinue: true` 表示服务端还会自动重试或续跑（含 Codex 空最终回答的一次恢复），前端不应在该事件后立即发送排队消息 |
 | `background_done` | 后台完成（推送通知触发） |
 | `notify_config` / `notify_test_result` | 通知配置回执 |
 | `password_changed` | 改密通知。成功时返回新 `token`，前端必须用新 token 替换旧 token；改密副作用：**踢掉所有其他已认证 WS 连接**（详见 [CONFIG.md](./CONFIG.md#鉴权与安全)） |

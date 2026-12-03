@@ -49,13 +49,15 @@ Claude Code 会按 `cleanupPeriodDays` 清理 `~/.claude/projects/<project>/<ses
 
 | 字段 | 含义 |
 |---|---|
-| `agent` | `'claude'` 或 `'codex'` |
+| `agent` | `'claude'` / `'codex'` / `'agy'`（Antigravity） |
 | `claudeSessionId` | Claude resume 句柄 |
 | `codexThreadId` | Codex resume 线程 id |
+| `agyConversationId` | Antigravity resume 句柄（以 CLI 的 init 事件回填，等价于 Claude 的 `claudeSessionId`） |
+| `agyCountedRunIds` | 已计入 `totalUsage` 的 Antigravity runId 列表（保留最近 32 个）；重启恢复已完成任务时按它去重，避免同一轮用量被重复累加 |
 | `codexHomeDir` | Codex 隔离 profile 目录（CODEX_HOME） |
 | `codexRuntimeKey` | Codex runtime 认证 key |
 | `codexProvider` | Codex thread 在 `session_meta` 中记录的 provider 名；resume 时复用，路由切换只更新对应 provider 的 `base_url` |
-| `codexGateway` | 会话级四路由：代理/直连 × APIRouter/llmproxy；旧值 `apirouter` / `localproxy` 自动迁移 |
+| `codexGateway` | 会话级四路由：代理/直连 × APIRouter/llmproxy；旧值 `apirouter` / `localproxy` 自动迁移。Antigravity 会话为 `''` 表示 CLI / 默认配置 |
 | `permissionMode` | cc-web 内部值：`'default'` / `'plan'` / `'yolo'`（= `dangerously_skip_permissions`）。默认 `'yolo'`。Claude/Codex 各自 CLI 参数映射见 [ARCHITECTURE.md](./ARCHITECTURE.md#权限模式映射) |
 | `model` | 当前会话使用的模型（Codex 创建时设默认，Claude 从模板解析） |
 | `cwd` | 工作目录 |
@@ -137,11 +139,10 @@ handleProcessComplete                  ← server.js
 
 ### 中断进程（killProcess）
 
-用户点停止按钮 / 发 abort 时，`killProcess(pid)` 杀**整个进程组**而不是单进程：
+用户点停止按钮 / 发 abort 时按请求所处阶段分两条路径：
 
-- spawn 时 detached child 自动成为 pgid leader（同 pid）
-- Linux 用 `process.kill(-pid, signal)`，负数 pid 表示进程组
-- **关键含义**：claude/codex 子进程如果再 spawn 了孙子进程（如 bash 执行工具调用），中断时这些孙子进程会随组一起死，不会变孤儿继续烧 token
+- **已拉起 CLI**：`killProcess(pid)` 杀**整个进程组**而不是单进程。spawn 时 detached child 自动成为 pgid leader（同 pid），Linux 用 `process.kill(-pid, signal)`，负数 pid 表示进程组。**关键含义**：claude/codex 子进程如果再 spawn 了孙子进程（如 bash 执行工具调用），中断时这些孙子进程会随组一起死，不会变孤儿继续烧 token。
+- **尚未拉起 CLI**（欢迎页首条消息仍在等默认模型目录，或消息还在等网关模型列表校验）：不涉及子进程，只取消该连接**当前挂载会话**的待启动请求。停止按会话 ID 归属，而不是按发起请求的连接：连接上残留的旧 token 若属于另一个会话，不会被这次停止取消；欢迎页请求按发起视图匹配。`handleMessage` 在下一个检查点（模型校验返回、会话创建后、spawn 前）看到取消标记即收尾，向**当前挂载该会话的全部连接**回 `done`（`cancelled: true`、`willContinue: false`），本轮用户消息不写入历史。同一会话的等待占用按 sessionId 汇总，另一标签页或 `/loop` 到点时会看到「正在处理中」，不会在等待窗口内叠加第二轮。
 
 ### 修改时必须验证
 
