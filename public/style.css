@@ -4001,6 +4001,7 @@ mark.search-hit.current {
   display: flex;
   min-width: 0;
   min-height: 132px;
+  align-items: stretch;
   flex-direction: column;
   padding: 14px 16px 13px;
   border: 0;
