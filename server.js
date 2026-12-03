@@ -4873,6 +4873,10 @@ function recoverProcesses() {
           lastError: null,
           errorSent: false,
           tailer: null,
+          // 回放期间置 true：跳过逐事件的 loadSession/saveSession。一个长回合的
+          // output.jsonl 可达十几万行，每行重读重写 1MB+ 的 session JSON 会把启动
+          // 卡在恢复阶段几十分钟（此时 server.listen 还没执行）。与死进程分支一致。
+          recoveryReplay: true,
           contextGuard: createContextGuard(session, runStartedAtMs, null, true),
           guardReplay: true,
         };
@@ -4900,6 +4904,17 @@ function recoverProcesses() {
             } catch {}
           });
           entry.tailer.start();
+        }
+        // 回放是同步的，start() 返回时历史事件已全部喂完；从这里开始走正常持久化路径。
+        // 回放中跳过的 runtime 句柄写入在这里补一次，避免后续 resume 拿到旧句柄。
+        entry.recoveryReplay = false;
+        const recoveredRuntimeId = entry.recoveredRuntimeSessionId;
+        if (recoveredRuntimeId && session) {
+          const currentRuntimeId = agent === 'codex' ? session.codexThreadId : session.claudeSessionId;
+          if (currentRuntimeId !== recoveredRuntimeId) {
+            setRuntimeSessionId(session, recoveredRuntimeId);
+            saveSession(session);
+          }
         }
         entry.guardReplay = false;
         evaluateMidRunContextGuard(sessionId, entry, 'recovery');
@@ -8075,8 +8090,8 @@ function handleListCwdSuggestions(ws) {
 }
 
 // === Startup ===
-recoverProcesses();
-restoreSessionLoops();
+// 恢复要同步回放残留 run 目录里的 output.jsonl，耗时随回合长度增长。放到 listen
+// 回调里执行：端口先绑好、SIGTERM/SIGINT 处理器已注册，恢复拖慢时服务仍可控。
 
 // WS 心跳（ws 库官方 heartbeat 模式）：每轮先把客户端标记为待验证并发 ping；
 // 下一轮仍见 isAlive===false（无 pong 回应）判定为死连接，terminate 释放。
@@ -8202,4 +8217,6 @@ process.on('unhandledRejection', (reason) => {
 server.listen(PORT, HOST, () => {
   ensureAuthLoaded();
   console.log(`CC-Web server listening on ${HOST}:${PORT}`);
+  recoverProcesses();
+  restoreSessionLoops();
 });
