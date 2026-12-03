@@ -1,0 +1,44 @@
+{
+  "id": "4142f384-c70f-463b-a489-189b4c377497",
+  "title": "接口变更公告草稿",
+  "created": "2026-12-22T05:50:00.000Z",
+  "updated": "2026-12-22T06:10:00.000Z",
+  "agent": "claude",
+  "claudeSessionId": "f1a3edca-a70f-4f54-a4a4-b740e05cf1dd",
+  "codexThreadId": null,
+  "model": "claude-sonnet-5-5",
+  "effort": "medium",
+  "codexGateway": "direct-llmproxy",
+  "permissionMode": "default",
+  "totalCost": 0,
+  "totalUsage": {
+    "inputTokens": 0,
+    "cachedInputTokens": 0,
+    "outputTokens": 0
+  },
+  "lastTurnStats": null,
+  "messages": [
+    {
+      "role": "user",
+      "content": "写一段接口变更公告，说明导出接口新增分页参数。",
+      "attachments": [],
+      "timestamp": "2026-12-22T05:50:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "草稿写好了，重点写了兼容策略：不传分页参数时保持原有行为。",
+      "timestamp": "2026-12-22T06:10:00.000Z",
+      "toolCalls": []
+    }
+  ],
+  "cwd": "/home/example/projects/api-docs",
+  "taskMode": "local",
+  "sshHostId": "",
+  "remoteCwd": "",
+  "codexHomeDir": "",
+  "codexRuntimeKey": "",
+  "group": "g_doc",
+  "hasUnread": false,
+  "titleSource": "manual",
+  "loop": null
+}

@@ -1,0 +1,44 @@
+{
+  "id": "c5ece739-0c44-414b-b6cd-1b5d57c1107a",
+  "title": "灰度发布回滚记录",
+  "created": "2026-12-21T08:05:00.000Z",
+  "updated": "2026-12-21T08:40:00.000Z",
+  "agent": "codex",
+  "claudeSessionId": null,
+  "codexThreadId": "bd55e3af-c897-4472-bf93-d4102ba461db",
+  "model": "gpt-5.1-codex",
+  "effort": "",
+  "codexGateway": "proxy-llmproxy",
+  "permissionMode": "default",
+  "totalCost": 0,
+  "totalUsage": {
+    "inputTokens": 0,
+    "cachedInputTokens": 0,
+    "outputTokens": 0
+  },
+  "lastTurnStats": null,
+  "messages": [
+    {
+      "role": "user",
+      "content": "把这次灰度回滚的步骤和原因整理成记录。",
+      "attachments": [],
+      "timestamp": "2026-12-21T08:05:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "已整理：13:40 灰度 10%，13:52 出现 5xx 抬升，13:58 全量回滚，根因是连接池上限没跟着实例数调整。",
+      "timestamp": "2026-12-21T08:40:00.000Z",
+      "toolCalls": []
+    }
+  ],
+  "cwd": "/home/example/projects/order-gateway",
+  "taskMode": "local",
+  "sshHostId": "",
+  "remoteCwd": "",
+  "codexHomeDir": "",
+  "codexRuntimeKey": "",
+  "group": "g_biz",
+  "hasUnread": false,
+  "titleSource": "manual",
+  "loop": null
+}

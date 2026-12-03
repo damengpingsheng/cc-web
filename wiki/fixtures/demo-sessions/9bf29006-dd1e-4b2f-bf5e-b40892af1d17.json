@@ -1,0 +1,44 @@
+{
+  "id": "9bf29006-dd1e-4b2f-bf5e-b40892af1d17",
+  "title": "压测基线数据汇总",
+  "created": "2026-12-19T03:20:00.000Z",
+  "updated": "2026-12-19T03:50:00.000Z",
+  "agent": "codex",
+  "claudeSessionId": null,
+  "codexThreadId": "655a98da-68fb-47a0-aba5-55dd42b18286",
+  "model": "gpt-5.1-codex",
+  "effort": "",
+  "codexGateway": "proxy-llmproxy",
+  "permissionMode": "default",
+  "totalCost": 0,
+  "totalUsage": {
+    "inputTokens": 0,
+    "cachedInputTokens": 0,
+    "outputTokens": 0
+  },
+  "lastTurnStats": null,
+  "messages": [
+    {
+      "role": "user",
+      "content": "把三轮压测的基线数据汇总一下。",
+      "attachments": [],
+      "timestamp": "2026-12-19T03:20:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "汇总好了：吞吐 1.8k/s，P99 210ms，内存峰值 1.2G。",
+      "timestamp": "2026-12-19T03:50:00.000Z",
+      "toolCalls": []
+    }
+  ],
+  "cwd": "/home/example/projects/regression",
+  "taskMode": "local",
+  "sshHostId": "",
+  "remoteCwd": "",
+  "codexHomeDir": "",
+  "codexRuntimeKey": "",
+  "group": "g_qa",
+  "hasUnread": false,
+  "titleSource": "manual",
+  "loop": null
+}

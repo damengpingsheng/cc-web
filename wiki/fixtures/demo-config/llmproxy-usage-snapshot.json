@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "identity": {
+    "baseUrl": "http://127.0.0.1:18099",
+    "endUser": "demo-user",
+    "timezone": "Asia/Shanghai",
+    "historyStart": "2000-01-01"
+  },
+  "lastSyncedAt": "2026-12-03T09:30:07.400Z",
+  "todayKey": "2026-12-03",
+  "monthKey": "2026-12",
+  "recentRows": [],
+  "payload": {
+    "type": "llmproxy_usage",
+    "ok": true,
+    "endUser": "demo-user",
+    "timezone": "Asia/Shanghai",
+    "monthlyQuotaUsd": 2000,
+    "updatedAt": "2026-12-03T09:30:07.400Z",
+    "today": {
+      "spend": 0,
+      "totalTokens": 0,
+      "promptTokens": 0,
+      "completionTokens": 0,
+      "cacheReadTokens": 0,
+      "models": []
+    },
+    "monthToDate": {
+      "spend": 87.16,
+      "totalTokens": 971000,
+      "promptTokens": 911000,
+      "completionTokens": 60000,
+      "cacheReadTokens": 748000,
+      "models": [
+        {
+          "model": "claude-opus-4-6",
+          "calls": 4,
+          "spend": 61.31999999999999,
+          "totalTokens": 527600,
+          "promptTokens": 496000,
+          "completionTokens": 31600,
+          "cacheReadTokens": 411000
+        },
+        {
+          "model": "gpt-5.1-codex",
+          "calls": 2,
+          "spend": 15.65,
+          "totalTokens": 259000,
+          "promptTokens": 243000,
+          "completionTokens": 16000,
+          "cacheReadTokens": 202000
+        },
+        {
+          "model": "claude-sonnet-5-5",
+          "calls": 3,
+          "spend": 10.190000000000001,
+          "totalTokens": 184400,
+          "promptTokens": 172000,
+          "completionTokens": 12400,
+          "cacheReadTokens": 135000
+        }
+      ]
+    },
+    "history": {
+      "spend": 141.11,
+      "totalTokens": 1473400,
+      "promptTokens": 1382000,
+      "completionTokens": 91400,
+      "cacheReadTokens": 1141000,
+      "models": [
+        {
+          "model": "claude-opus-4-6",
+          "calls": 6,
+          "spend": 103.85,
+          "totalTokens": 871300,
+          "promptTokens": 818000,
+          "completionTokens": 53300,
+          "cacheReadTokens": 683000
+        },
+        {
+          "model": "gpt-5.1-codex",
+          "calls": 3,
+          "spend": 27.07,
+          "totalTokens": 417700,
+          "promptTokens": 392000,
+          "completionTokens": 25700,
+          "cacheReadTokens": 323000
+        },
+        {
+          "model": "claude-sonnet-5-5",
+          "calls": 3,
+          "spend": 10.190000000000001,
+          "totalTokens": 184400,
+          "promptTokens": 172000,
+          "completionTokens": 12400,
+          "cacheReadTokens": 135000
+        }
+      ]
+    },
+    "remainingUsd": 1912.84,
+    "usedPercent": 4.358
+  }
+}

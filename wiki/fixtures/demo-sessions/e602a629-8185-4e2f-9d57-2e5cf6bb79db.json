@@ -1,0 +1,44 @@
+{
+  "id": "e602a629-8185-4e2f-9d57-2e5cf6bb79db",
+  "title": "部署手册版本同步",
+  "created": "2026-12-20T01:10:00.000Z",
+  "updated": "2026-12-20T01:30:00.000Z",
+  "agent": "codex",
+  "claudeSessionId": null,
+  "codexThreadId": "8b4af074-4b0d-43f3-ad3c-ade784ebda39",
+  "model": "gpt-5.1-codex",
+  "effort": "",
+  "codexGateway": "direct-apirouter",
+  "permissionMode": "default",
+  "totalCost": 0,
+  "totalUsage": {
+    "inputTokens": 0,
+    "cachedInputTokens": 0,
+    "outputTokens": 0
+  },
+  "lastTurnStats": null,
+  "messages": [
+    {
+      "role": "user",
+      "content": "把部署手册里的镜像 tag 全部同步成当前版本。",
+      "attachments": [],
+      "timestamp": "2026-12-20T01:10:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "已替换 7 处 tag，并补了一条版本对应表。",
+      "timestamp": "2026-12-20T01:30:00.000Z",
+      "toolCalls": []
+    }
+  ],
+  "cwd": "/home/example/projects/api-docs",
+  "taskMode": "local",
+  "sshHostId": "",
+  "remoteCwd": "",
+  "codexHomeDir": "",
+  "codexRuntimeKey": "",
+  "group": "g_doc",
+  "hasUnread": false,
+  "titleSource": "manual",
+  "loop": null
+}

@@ -1,0 +1,44 @@
+{
+  "id": "9e252295-e5da-4428-8959-5cdf314db9bc",
+  "title": "订单导出限流参数调整",
+  "created": "2026-12-23T01:40:00.000Z",
+  "updated": "2026-12-23T02:20:00.000Z",
+  "agent": "claude",
+  "claudeSessionId": "49894483-e443-4e5e-b20d-0b0266c39fab",
+  "codexThreadId": null,
+  "model": "claude-sonnet-5-5",
+  "effort": "low",
+  "codexGateway": "direct-llmproxy",
+  "permissionMode": "default",
+  "totalCost": 0,
+  "totalUsage": {
+    "inputTokens": 0,
+    "cachedInputTokens": 0,
+    "outputTokens": 0
+  },
+  "lastTurnStats": null,
+  "messages": [
+    {
+      "role": "user",
+      "content": "订单导出接口晚高峰被限流了，阈值是不是定得太低？",
+      "attachments": [],
+      "timestamp": "2026-12-23T01:40:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "先看近一周的 QPS 分布，再按 P99 的 1.5 倍设阈值，别按峰值拍。",
+      "timestamp": "2026-12-23T02:20:00.000Z",
+      "toolCalls": []
+    }
+  ],
+  "cwd": "/home/example/projects/order-gateway",
+  "taskMode": "local",
+  "sshHostId": "",
+  "remoteCwd": "",
+  "codexHomeDir": "",
+  "codexRuntimeKey": "",
+  "group": "g_biz",
+  "hasUnread": false,
+  "titleSource": "manual",
+  "loop": null
+}

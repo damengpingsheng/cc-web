@@ -1,0 +1,44 @@
+{
+  "id": "2ed64c77-2dcb-4fdf-b052-e933c58960ee",
+  "title": "回归用例集整理",
+  "created": "2026-12-23T06:40:00.000Z",
+  "updated": "2026-12-23T07:05:00.000Z",
+  "agent": "claude",
+  "claudeSessionId": "11b427d8-fd19-4393-b230-cade264ffe75",
+  "codexThreadId": null,
+  "model": "claude-opus-4-6",
+  "effort": "high",
+  "codexGateway": "direct-llmproxy",
+  "permissionMode": "default",
+  "totalCost": 0,
+  "totalUsage": {
+    "inputTokens": 0,
+    "cachedInputTokens": 0,
+    "outputTokens": 0
+  },
+  "lastTurnStats": null,
+  "messages": [
+    {
+      "role": "user",
+      "content": "把散在几个文件里的回归用例合并成一份清单。",
+      "attachments": [],
+      "timestamp": "2026-12-23T06:40:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "合并完了，去重后 63 条，按模块分了 6 组。",
+      "timestamp": "2026-12-23T07:05:00.000Z",
+      "toolCalls": []
+    }
+  ],
+  "cwd": "/home/example/projects/regression",
+  "taskMode": "local",
+  "sshHostId": "",
+  "remoteCwd": "",
+  "codexHomeDir": "",
+  "codexRuntimeKey": "",
+  "group": "g_qa",
+  "hasUnread": false,
+  "titleSource": "manual",
+  "loop": null
+}

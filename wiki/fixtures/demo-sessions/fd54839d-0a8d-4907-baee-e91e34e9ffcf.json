@@ -1,0 +1,56 @@
+{
+  "id": "fd54839d-0a8d-4907-baee-e91e34e9ffcf",
+  "title": "线上偶发 connection reset 报错排查",
+  "created": "2026-12-29T12:10:00.000Z",
+  "updated": "2026-12-30T01:15:00.000Z",
+  "agent": "claude",
+  "claudeSessionId": "e1d7776c-10aa-4d93-a9e8-44323c82a749",
+  "codexThreadId": null,
+  "model": "claude-sonnet-5-5",
+  "effort": "medium",
+  "codexGateway": "direct-llmproxy",
+  "permissionMode": "default",
+  "totalCost": 0.184,
+  "totalUsage": {
+    "inputTokens": 51200,
+    "cachedInputTokens": 36400,
+    "outputTokens": 2410
+  },
+  "lastTurnStats": null,
+  "messages": [
+    {
+      "role": "user",
+      "content": "线上偶发 connection reset 报错排查：本地跑没问题，日志里只能看到连接被重置，帮我看看可能出在哪一层。",
+      "attachments": [],
+      "timestamp": "2026-12-29T12:10:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "先确认是网关侧还是上游服务侧断开。可以看三个地方：网关的 upstream 日志、连接的 keepalive 配置、以及上游服务的超时设置。",
+      "timestamp": "2026-12-29T12:12:00.000Z",
+      "toolCalls": []
+    },
+    {
+      "role": "user",
+      "content": "网关日志里 reset 出现的时间点，上游服务那边没有对应请求。",
+      "attachments": [],
+      "timestamp": "2026-12-30T01:02:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "那更像是网关到上游的连接被中间设备提前回收。建议把 keepalive_timeout 调到小于中间设备的空闲回收时间，并开启 TCP keepalive 探测。",
+      "timestamp": "2026-12-30T01:15:00.000Z",
+      "toolCalls": []
+    }
+  ],
+  "cwd": "/home/example/projects/order-gateway",
+  "taskMode": "local",
+  "sshHostId": "",
+  "remoteCwd": "",
+  "codexHomeDir": "",
+  "codexRuntimeKey": "",
+  "group": "g_qa",
+  "hasUnread": false,
+  "titleSource": "manual",
+  "loop": null
+}

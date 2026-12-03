@@ -1,0 +1,142 @@
+{
+  "id": "d9ef6bce-1fd6-49c2-880c-88c6ed4be8f9",
+  "title": "单元测试覆盖率补齐",
+  "created": "2026-12-28T07:02:00.000Z",
+  "updated": "2026-12-29T11:40:00.000Z",
+  "agent": "codex",
+  "claudeSessionId": null,
+  "codexThreadId": "d84373cd-1744-49d0-b157-6cfbe3a4d8cd",
+  "model": "gpt-5.1-codex",
+  "effort": "",
+  "codexGateway": "proxy-llmproxy",
+  "permissionMode": "default",
+  "totalCost": 0.196,
+  "totalUsage": {
+    "inputTokens": 61200,
+    "cachedInputTokens": 44800,
+    "outputTokens": 2760
+  },
+  "lastTurnStats": null,
+  "messages": [
+    {
+      "role": "user",
+      "content": "库存服务覆盖率只有 54%，先把库存扣减和回滚这两个核心路径补到 80%。",
+      "attachments": [],
+      "timestamp": "2026-12-28T07:02:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "先看覆盖率和未覆盖分支。",
+      "timestamp": "2026-12-28T07:03:00.000Z",
+      "toolCalls": [
+        {
+          "id": "item_10",
+          "name": "shell",
+          "kind": "command_execution",
+          "input": "{\"command\":\"npm test -- --coverage\"}",
+          "result": "File            | % Stmts | % Branch | % Funcs\nstock/decrease  |   48.2  |   41.7   |   50.0\nstock/rollback  |   51.9  |   38.1   |   60.0\nAll files       |   54.3  |   46.2   |   58.6",
+          "done": true,
+          "meta": {
+            "kind": "command_execution",
+            "title": "shell",
+            "subtitle": "npm test -- --coverage",
+            "status": "completed",
+            "exitCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "未覆盖集中在两处：库存不足的分支和回滚时的重试路径。先补库存不足。",
+      "timestamp": "2026-12-28T07:06:00.000Z",
+      "toolCalls": [
+        {
+          "id": "item_11",
+          "name": "open_file",
+          "kind": "file_change",
+          "input": "{\"path\":\"src/stock/decrease.ts\"}",
+          "result": "export async function decrease(sku, qty) {\n  const row = await lockRow(sku);\n  if (row.available < qty) throw new InsufficientStock();\n  return commit(row.available - qty);\n}",
+          "done": true,
+          "meta": {
+            "kind": "file_change",
+            "title": "open_file",
+            "subtitle": "src/stock/decrease.ts",
+            "status": "completed"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "新增用例覆盖 `available < qty` 和 `available === qty` 两个边界，回滚侧补一个锁冲突重试。",
+      "timestamp": "2026-12-28T07:09:00.000Z",
+      "toolCalls": []
+    },
+    {
+      "role": "user",
+      "content": "锁冲突那个分支现在是直接抛错吧？",
+      "attachments": [],
+      "timestamp": "2026-12-29T02:12:00.000Z"
+    },
+    {
+      "role": "assistant",
+      "content": "是，`lockRow` 超时会抛 `LockTimeout`，目前没有重试。测试我先按现状断言抛错，重试逻辑另行讨论。",
+      "timestamp": "2026-12-29T02:14:00.000Z",
+      "toolCalls": [
+        {
+          "id": "item_12",
+          "name": "Reasoning",
+          "kind": "reasoning",
+          "input": "",
+          "result": "",
+          "done": true,
+          "meta": {
+            "kind": "reasoning",
+            "title": "Reasoning",
+            "subtitle": "不要为测试改造生产逻辑，先固化现状",
+            "status": null
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "补完后覆盖率：",
+      "timestamp": "2026-12-29T11:40:00.000Z",
+      "toolCalls": [
+        {
+          "id": "item_13",
+          "name": "shell",
+          "kind": "command_execution",
+          "input": "{\"command\":\"npm test -- --coverage\"}",
+          "result": "File            | % Stmts | % Branch | % Funcs\nstock/decrease  |   86.4  |   81.2   |   85.7\nstock/rollback  |   84.1  |   80.0   |   88.9\nAll files       |   78.9  |   74.3   |   81.0",
+          "done": true,
+          "meta": {
+            "kind": "command_execution",
+            "title": "shell",
+            "subtitle": "npm test -- --coverage",
+            "status": "completed",
+            "exitCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "两条核心路径都过了 80%，整体 78.9%。锁冲突重试还没有实现，不在本轮范围。",
+      "timestamp": "2026-12-29T11:41:00.000Z",
+      "toolCalls": []
+    }
+  ],
+  "cwd": "/home/example/projects/inventory-service",
+  "taskMode": "local",
+  "sshHostId": "",
+  "remoteCwd": "",
+  "codexHomeDir": "",
+  "codexRuntimeKey": "",
+  "group": "g_qa",
+  "hasUnread": false,
+  "titleSource": "manual",
+  "loop": null
+}

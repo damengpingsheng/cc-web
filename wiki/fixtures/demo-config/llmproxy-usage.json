@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "baseUrl": "",
+  "endUser": "demo-user",
+  "monthlyQuotaUsd": 2000,
+  "timezone": "Asia/Shanghai",
+  "historyStart": "2000-01-01"
+}

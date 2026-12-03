@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "identity": {
+    "baseUrl": "http://127.0.0.1:18099",
+    "timezone": "Asia/Shanghai"
+  },
+  "payload": {
+    "type": "apirouter_usage",
+    "ok": true,
+    "key": {
+      "name": "团队共享 key",
+      "unlimitedQuota": true,
+      "available": null,
+      "granted": 0,
+      "used": 1880.4,
+      "expiresAt": null
+    },
+    "wallet": {
+      "available": 119.6,
+      "used": 1880.4
+    },
+    "subscription": {
+      "title": "团队标准版",
+      "total": 3000,
+      "used": 426.8,
+      "remaining": 2573.2,
+      "usedPercent": 14.226666666666668,
+      "billingSource": "subscription",
+      "observedAt": "2026-12-03T09:00:07.000Z"
+    },
+    "currency": "CNY",
+    "currencySymbol": "¥",
+    "timezone": "Asia/Shanghai",
+    "updatedAt": "2026-12-03T09:30:07.403Z"
+  }
+}
