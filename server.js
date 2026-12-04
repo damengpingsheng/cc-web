@@ -1034,6 +1034,9 @@ let MODEL_MAP = {
 
 // claude CLI 的 --effort 合法取值（来源：claude --help，传错值时 CLI 也会回显这份列表）
 const CLAUDE_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+// agy 的档位必须落在模型 ID 后缀里（gemini-4-<family>-<effort>），
+// 它没有 claude 的 max，也不接受 --model 与 --effort 同时传。
+const AGY_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'];
 
 // 网关模型列表缓存按上游分开。同一模型不一定同时存在于 APIRouter 和
 // llmproxy；不能用 ~/.claude/settings.json 当前指向的网关替代会话实际路由。
@@ -1064,7 +1067,7 @@ function formatAgyModelLabel(modelId) {
   if (id === 'gemini-pro-orchestrator') return 'Orchestrator (Carbon)';
   if (id === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)';
   if (id === 'gemini-pro-orchestrator-argon') return 'Orchestrator (Argon)';
-  const m = id.match(/^gemini-4-([a-z]+)-(low|medium|high|xhigh|max)$/i);
+  const m = id.match(/^gemini-4-([a-z]+)-(low|medium|high|xhigh)$/i);
   if (m) {
     const family = m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase();
     const effort = m[2].toLowerCase() === 'xhigh'
@@ -1073,6 +1076,54 @@ function formatAgyModelLabel(modelId) {
     return `Gemini 4 ${family} (${effort})`;
   }
   return id;
+}
+
+function splitAgyModelSpec(model) {
+  const raw = String(model || '').trim();
+  if (!raw) return { base: '', effort: '' };
+  const m = raw.match(/^(gemini-4-[a-z]+)-(low|medium|high|xhigh)$/i);
+  if (!m) return { base: raw, effort: '' };
+  return { base: m[1].toLowerCase(), effort: m[2].toLowerCase() };
+}
+
+function formatAgyFamilyLabel(modelId) {
+  const id = String(modelId || '').trim();
+  if (!id) return '';
+  if (id === 'gemini-pro-orchestrator') return 'Orchestrator (Carbon)';
+  if (id === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)';
+  if (id === 'gemini-pro-orchestrator-argon') return 'Orchestrator (Argon)';
+  const m = id.match(/^gemini-4-([a-z]+)$/i);
+  if (m) return `Gemini 4 ${m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase()}`;
+  return id;
+}
+
+// 给前端下发「基础模型 + 该模型实际存在的档位」，避免在 UI 上拼出不存在的组合。
+function buildAgyFamilies(models) {
+  const families = new Map();
+  for (const item of Array.isArray(models) ? models : []) {
+    const value = String(item?.value || '').trim();
+    if (!value) continue;
+    const { base, effort } = splitAgyModelSpec(value);
+    if (!families.has(base)) {
+      const label = String(item?.label || '')
+        .replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '')
+        .trim() || formatAgyFamilyLabel(base);
+      families.set(base, {
+        value: base,
+        label,
+        desc: item?.desc || 'Antigravity 托管模型',
+        efforts: [],
+      });
+    }
+    if (effort) {
+      const family = families.get(base);
+      if (!family.efforts.includes(effort)) family.efforts.push(effort);
+    }
+  }
+  for (const family of families.values()) {
+    family.efforts = AGY_EFFORT_LEVELS.filter((level) => family.efforts.includes(level));
+  }
+  return [...families.values()];
 }
 
 function readAgyAdminSettingsModels() {
@@ -6046,7 +6097,9 @@ async function handleListModels(ws, msg = {}) {
     models,
     codexModels,
     agyModels,
+    agyFamilies: buildAgyFamilies(agyModels),
     agyDefaultModel,
+    agyEfforts: AGY_EFFORT_LEVELS,
     agyModelsQueried: shouldQueryAgy,
     aliases: Object.keys(MODEL_MAP),
     aliasModels,
@@ -6311,41 +6364,88 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         if (!modelInput) {
           // 只读展示：用已缓存的目录，不为一句提示阻塞 `agy models` 子进程。
           const current = session?.model || resolveDefaultAgyModel() || '默认模型';
+          const currentEffort = splitAgyModelSpec(current).effort
+            || (AGY_EFFORT_LEVELS.includes(String(session?.effort || '')) ? session.effort : '');
           wsSend(ws, {
             type: 'system_message',
-            message: `当前 Antigravity 模型: ${current}（effort: ${session?.effort || '默认'}）\n用法: /model <模型名> [effort]`,
+            message: `当前 Antigravity 模型: ${current}（effort: ${currentEffort || '默认'}）\n`
+              + `用法: /model <模型名> [effort]，可选: ${AGY_EFFORT_LEVELS.join(', ')}`,
           });
         } else {
-          const effortInput = parts[2] ? parts[2].toLowerCase() : '';
-          if (effortInput && effortInput !== 'default' && !CLAUDE_EFFORT_LEVELS.includes(effortInput)) {
+          const effortArg = parts[2] ? parts[2].toLowerCase() : '';
+          // 'default' 对 agy 没有"不传"的含义，归一到模型目录里每个模型都有的 medium 档。
+          const normalizedEffort = effortArg === 'default' ? 'medium' : effortArg;
+          if (normalizedEffort && !AGY_EFFORT_LEVELS.includes(normalizedEffort)) {
             wsSend(ws, {
               type: 'system_message',
-              message: `无效 effort: ${parts[2]}\n可选: ${CLAUDE_EFFORT_LEVELS.join(', ')}, default`,
+              message: `无效 effort: ${parts[2]}\n可选: ${AGY_EFFORT_LEVELS.join(', ')}, default`,
             });
             break;
           }
-          // 目录只用于提示，且只读缓存，绝不能 await：session 是函数入口加载的旧对象，
+          // 目录只用于校验和提示，且只读缓存，绝不能 await：session 是函数入口加载的旧对象，
           // 等待期间用户可能已完成一轮对话，返回后整份写回会把那一轮覆盖掉。
           const catalog = getCachedAgyCatalogModels();
-          if (catalog.length > 0 && !catalog.some((m) => m.value === modelInput)) {
-            const knownIds = catalog.map((m) => m.value).slice(0, 8).join(', ');
-            wsSend(ws, {
-              type: 'system_message',
-              message: `提示：模型 "${modelInput}" 不在当前 Antigravity 可用列表（${knownIds}）中，仍按该模型设置；若执行失败请使用 /model 切换回可用模型。`,
-            });
+          const spec = splitAgyModelSpec(modelInput);
+          const isTieredFamily = /^gemini-4-[a-z]+$/i.test(spec.base);
+          let nextModel = modelInput;
+          let nextEffort = '';
+          if (isTieredFamily) {
+            const familyTiers = catalog
+              .map((m) => splitAgyModelSpec(m.value))
+              .filter((s) => s.base === spec.base && s.effort)
+              .map((s) => s.effort);
+            if (familyTiers.length > 0) {
+              // 模型与 effort 分开配置，落盘前合成目录里实际存在的合法模型 ID。
+              const desired = normalizedEffort
+                || spec.effort
+                || (AGY_EFFORT_LEVELS.includes(String(session?.effort || '')) ? session.effort : '')
+                || (familyTiers.includes('medium') ? 'medium' : familyTiers[0]);
+              const chosen = familyTiers.includes(desired)
+                ? desired
+                : (spec.effort && familyTiers.includes(spec.effort) ? spec.effort : familyTiers[0]);
+              nextEffort = chosen;
+              nextModel = `${spec.base}-${chosen}`;
+              if (desired !== chosen) {
+                wsSend(ws, {
+                  type: 'system_message',
+                  message: `${spec.base} 不支持 effort: ${desired}，已改用 ${chosen}\n可选: ${familyTiers.join(', ')}`,
+                });
+              }
+            } else {
+              // 目录里没有这个 family：按手动输入处理，不裁剪档位。
+              nextEffort = normalizedEffort || spec.effort;
+              nextModel = normalizedEffort ? `${spec.base}-${normalizedEffort}` : modelInput;
+              if (catalog.length > 0) {
+                const knownIds = catalog.map((m) => m.value).slice(0, 8).join(', ');
+                wsSend(ws, {
+                  type: 'system_message',
+                  message: `提示：模型 "${modelInput}" 不在当前 Antigravity 可用列表（${knownIds}）中，仍按该模型设置；若执行失败请使用 /model 切换回可用模型。`,
+                });
+              }
+            }
+          } else {
+            const known = catalog.some((m) => m.value === modelInput);
+            // Orchestrator 这类模型没有档位后缀，不保留 effort；未知手动模型维持原行为。
+            nextEffort = (catalog.length > 0 && known) ? '' : (normalizedEffort || spec.effort);
+            if (catalog.length > 0 && !known) {
+              const knownIds = catalog.map((m) => m.value).slice(0, 8).join(', ');
+              wsSend(ws, {
+                type: 'system_message',
+                message: `提示：模型 "${modelInput}" 不在当前 Antigravity 可用列表（${knownIds}）中，仍按该模型设置；若执行失败请使用 /model 切换回可用模型。`,
+              });
+            }
           }
           if (session) {
-            session.model = modelInput;
-            if (effortInput === 'default') session.effort = '';
-            else if (effortInput) session.effort = effortInput;
+            session.model = nextModel;
+            session.effort = nextEffort;
             session.updated = new Date().toISOString();
             saveSession(session);
           }
-          const effLabel = session?.effort || '默认';
-          wsSend(ws, { type: 'model_changed', model: modelInput, effort: session?.effort || '', sessionId: session?.id || '', agent });
+          const effLabel = nextEffort || '默认';
+          wsSend(ws, { type: 'model_changed', model: nextModel, effort: nextEffort, sessionId: session?.id || '', agent });
           wsSend(ws, {
             type: 'system_message',
-            message: `Antigravity 模型已切换为: ${modelInput}（effort: ${effLabel}）`,
+            message: `Antigravity 模型已切换为: ${nextModel}（effort: ${effLabel}）`,
           });
         }
       } else if (!modelInput) {
@@ -6436,6 +6536,59 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         wsSend(ws, {
           type: 'system_message',
           message: `Codex 的思考强度随模型一起设定（形如 gpt-5.5(high)）。\n当前: ${cur}\n请使用 /model 选择。`,
+        });
+        break;
+      }
+      if (agent === 'agy') {
+        // agy 的档位只能存在于模型 ID 后缀里，切换 effort 实际是换同 family 的模型。
+        const currentModel = String(session?.model || '').trim() || resolveDefaultAgyModel() || '';
+        const spec = splitAgyModelSpec(currentModel);
+        const isTieredFamily = /^gemini-4-[a-z]+$/i.test(spec.base);
+        const catalog = getCachedAgyCatalogModels();
+        const tiers = catalog
+          .map((m) => splitAgyModelSpec(m.value))
+          .filter((s) => s.base === spec.base && s.effort)
+          .map((s) => s.effort);
+        const effortArg = parts[1] ? parts[1].toLowerCase() : '';
+        if (!effortArg) {
+          wsSend(ws, {
+            type: 'system_message',
+            message: `当前 effort: ${spec.effort || 'medium（模型默认）'}\n`
+              + `可选: ${(tiers.length > 0 ? tiers : AGY_EFFORT_LEVELS).join(', ')}`,
+          });
+          break;
+        }
+        const normalizedEffort = effortArg === 'default' ? 'medium' : effortArg;
+        if (!AGY_EFFORT_LEVELS.includes(normalizedEffort)) {
+          wsSend(ws, {
+            type: 'system_message',
+            message: `无效 effort: ${parts[1]}\n可选: ${AGY_EFFORT_LEVELS.join(', ')}`,
+          });
+          break;
+        }
+        if (!isTieredFamily) {
+          wsSend(ws, {
+            type: 'system_message',
+            message: '当前 Antigravity 模型不支持单独设置 effort，请用 /model 选择带档位的模型。',
+          });
+          break;
+        }
+        const chosen = tiers.length > 0 && !tiers.includes(normalizedEffort)
+          ? (spec.effort && tiers.includes(spec.effort) ? spec.effort : tiers[0])
+          : normalizedEffort;
+        const nextModel = `${spec.base}-${chosen}`;
+        if (session) {
+          session.model = nextModel;
+          session.effort = chosen;
+          session.updated = new Date().toISOString();
+          saveSession(session);
+        }
+        wsSend(ws, { type: 'model_changed', model: nextModel, effort: chosen, sessionId: session?.id || '', agent });
+        wsSend(ws, {
+          type: 'system_message',
+          message: chosen === normalizedEffort
+            ? `effort 已切换为: ${chosen}（模型 ${nextModel}）`
+            : `${spec.base} 不支持 effort: ${normalizedEffort}，已保持 ${chosen}\n可选: ${tiers.join(', ')}`,
         });
         break;
       }
@@ -6696,7 +6849,7 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         agentHelp = base + '\n/model [名称] — 查看/切换 Codex 模型（自由输入）\n/compact — 执行 Codex /compact 压缩上下文\n/init — 分析项目并生成/更新 AGENTS.md';
       } else if (agent === 'agy') {
         agentHelp = base + '\n/model [名称] [effort] — 查看/切换 Antigravity 模型与思考强度'
-          + `\n/effort [级别] — 查看/切换思考强度（${CLAUDE_EFFORT_LEVELS.join(', ')}）`
+          + `\n/effort [级别] — 查看/切换思考强度（${AGY_EFFORT_LEVELS.join(', ')}）`
           + '\n/init — 分析项目并生成/更新 AGENTS.md';
       } else {
         agentHelp = base + `\n/model [名称] [effort] — 查看/切换模型，可同时设定 effort（别名: ${Object.keys(MODEL_MAP).join(', ')}，或填网关模型名）`

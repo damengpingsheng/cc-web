@@ -5112,6 +5112,14 @@ async function testAntigravityIntegration() {
     const modelOpts = await nextMessage(messages, ws, (msg) => msg.type === 'model_options');
     assert(Array.isArray(modelOpts.agyModels) && modelOpts.agyModels.length === 2, 'model_options must include agyModels');
     assert(modelOpts.agyDefaultModel === 'gemini-4-hydrogen-medium', 'agyDefaultModel must match admin_settings first model');
+    assert(Array.isArray(modelOpts.agyFamilies) && modelOpts.agyFamilies.length === 2,
+      'model_options must group agy variants into base families');
+    const carbonFamily = modelOpts.agyFamilies.find((f) => f.value === 'gemini-4-carbon');
+    assert(carbonFamily && carbonFamily.label === 'Gemini 4 Carbon'
+      && JSON.stringify(carbonFamily.efforts) === JSON.stringify(['high']),
+      `agy family must expose only tiers present in the catalog: ${JSON.stringify(carbonFamily)}`);
+    assert(Array.isArray(modelOpts.agyEfforts) && modelOpts.agyEfforts.join(',') === 'low,medium,high,xhigh',
+      'agyEfforts must not include claude-only max');
 
     // Requesting proxy-apirouter for agy must normalize to direct-apirouter.
     ws.send(JSON.stringify({ type: 'new_session', cwd: workDir, agent: 'agy', mode: 'plan', codexGateway: 'proxy-apirouter' }));
@@ -5152,8 +5160,12 @@ async function testAntigravityIntegration() {
     assert(customChanged.effort === 'medium', 'agy /model should still apply unknown model with effort');
 
     ws.send(JSON.stringify({ type: 'message', text: '/model gemini-4-carbon-high xhigh', sessionId, mode: 'plan', agent: 'agy' }));
+    const unsupportedEffort = await nextMessage(messages, ws,
+      (msg) => msg.type === 'system_message' && /不支持 effort: xhigh/.test(msg.message || ''));
+    assert(unsupportedEffort, 'agy /model must clamp an unsupported effort to a tier the family actually has');
     const modelChanged = await nextMessage(messages, ws, (msg) => msg.type === 'model_changed' && msg.model === 'gemini-4-carbon-high');
-    assert(modelChanged.model === 'gemini-4-carbon-high' && modelChanged.effort === 'xhigh', 'agy /model should update model and effort');
+    assert(modelChanged.model === 'gemini-4-carbon-high' && modelChanged.effort === 'high',
+      'agy /model must keep the model suffix tier when the requested effort is unavailable');
 
     // Saving Claude model config must NOT touch agy sessions.
     const modelCfgProbe = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sessionId}.json`), 'utf8'));
@@ -5198,7 +5210,8 @@ async function testAntigravityIntegration() {
     assert(/resume=true/.test(lastAssistant.content)
       && /syncDisabled=1/.test(lastAssistant.content)
       && /model=gemini-4-carbon-high/.test(lastAssistant.content)
-      && /effort=xhigh/.test(lastAssistant.content)
+      // 档位已编码在 --model 后缀里，spawn 不再单独传 --effort
+      && /effort=none/.test(lastAssistant.content)
       && /addDir=1/.test(lastAssistant.content)
       && /view_file/.test(lastAssistant.content),
       `Turn 2 assertions failed on content: ${lastAssistant.content}`);

@@ -85,6 +85,14 @@
     { value: 'max', label: 'max', desc: '最强推理，最慢最贵' },
   ];
 
+  // agy 没有 max，档位必须落在模型 ID 后缀里，因此不提供「默认（不传）」这一项。
+  const AGY_EFFORT_OPTIONS = [
+    { value: 'low', label: 'low', desc: '最省 token，适合简单改动' },
+    { value: 'medium', label: 'medium', desc: '中等推理强度（agy 默认档）' },
+    { value: 'high', label: 'high', desc: '较强推理，日常复杂任务' },
+    { value: 'xhigh', label: 'xhigh', desc: '最强推理，跨文件重构/排障' },
+  ];
+
   const MODE_PICKER_OPTIONS = [
     { value: 'yolo', label: 'YOLO', desc: '跳过所有权限检查' },
     { value: 'plan', label: 'Plan', desc: '执行前需确认计划' },
@@ -2754,15 +2762,23 @@
       return;
     }
     const raw = String(currentModel || '').trim();
-    const { base, level } = currentAgent === 'codex'
-      ? _splitCodexThinkingModel(raw)
-      : { base: raw, level: String(currentEffort || '').trim() };
+    let base = raw;
+    let level = String(currentEffort || '').trim();
+    if (currentAgent === 'codex') {
+      ({ base, level } = _splitCodexThinkingModel(raw));
+    } else if (currentAgent === 'agy') {
+      const split = _splitAgyThinkingModel(raw);
+      base = split.base;
+      // Orchestrator 这类模型没有档位，别把旧会话残留的 effort 显示成有效设置
+      level = split.level
+        || (getAgyEffortOptions(split.base).length > 0 ? String(currentEffort || '').trim() : '');
+    }
     // 服务端下发的 Claude 模型名是 opus/sonnet/haiku 槽位别名，这里用 model_options 带来的
     // aliasModels 还原成真实模型名（服务端已剥掉 [1m]，与终端 /model 的显示口径一致）。
     // 目录还没到、或本来就填的是完整模型名时，aliasModels 查不到，按原样显示。
     const aliasModels = currentAgent === 'claude' ? (modelCatalog?.aliasModels || {}) : {};
     // session.model 为空说明从没跑过 /model，会话用的是 CLI 自己的默认模型，服务端也不知道具体是哪个
-    const modelLabel = aliasModels[base] || base || '默认模型';
+    const modelLabel = (currentAgent === 'agy' ? (_agyFamilyLabel(base) || base) : (aliasModels[base] || base)) || '默认模型';
     // 没显式设过强度时也把这一段占住，徽标始终是「模型 · 强度」两段，不用悬停才知道
     const levelLabel = level || '默认';
     chatModelState.textContent = `${modelLabel} · ${levelLabel}`;
@@ -3387,6 +3403,20 @@
       msg.stale ? (msg.warning || '刷新失败，显示上次成功数据') : '模型 key',
     ].filter(Boolean).join(' · ');
   }
+
+	  function _splitAgyThinkingModel(model) {
+	    const raw = String(model || '').trim();
+	    if (!raw) return { base: '', level: '' };
+	    const m = raw.match(/^(gemini-4-[a-z]+)-(low|medium|high|xhigh)$/i);
+	    if (!m) return { base: raw, level: '' };
+	    return { base: m[1].toLowerCase(), level: m[2].toLowerCase() };
+	  }
+
+	  function _agyFamilyLabel(base) {
+	    const families = Array.isArray(modelCatalog?.agyFamilies) ? modelCatalog.agyFamilies : [];
+	    const hit = families.find((f) => f && f.value === base);
+	    return hit?.label || '';
+	  }
 
 	  function _splitCodexThinkingModel(model) {
 	    const raw = String(model || '').trim();
@@ -4290,6 +4320,8 @@
           ? {
             ...msg,
             agyModels: Array.isArray(modelCatalog.agyModels) ? modelCatalog.agyModels : [],
+            agyFamilies: Array.isArray(modelCatalog.agyFamilies) ? modelCatalog.agyFamilies : [],
+            agyEfforts: Array.isArray(modelCatalog.agyEfforts) ? modelCatalog.agyEfforts : [],
             agyDefaultModel: modelCatalog.agyDefaultModel || '',
           }
           : msg;
@@ -8303,8 +8335,19 @@
 	        appendSystemMessage('暂未获取到 Antigravity 模型列表，请直接输入 /model <模型名> [effort]。');
 	        return;
 	      }
-	      showOptionPicker('选择 Antigravity 模型', options, currentModel || modelCatalog?.agyDefaultModel || '', (value) => {
-	        showOptionPicker('选择思考强度 (effort)', getEffortOptions(), currentEffort || 'default', (eff) => {
+	      const currentBase = _splitAgyThinkingModel(currentModel || modelCatalog?.agyDefaultModel || '').base;
+	      showOptionPicker('选择 Antigravity 模型', options, currentBase, (value) => {
+	        const efforts = getAgyEffortOptions(value);
+	        if (efforts.length === 0) {
+	          // Orchestrator 这类模型没有档位后缀，直接切模型。
+	          send({ type: 'message', text: `/model ${value}`, sessionId: currentSessionId, mode: currentMode, agent: currentAgent });
+	          return;
+	        }
+	        const picked = _splitAgyThinkingModel(currentModel).level;
+	        const defaultEffort = currentBase === value && picked && efforts.some((e) => e.value === picked)
+	          ? picked
+	          : 'medium';
+	        showOptionPicker('选择思考强度 (effort)', efforts, defaultEffort, (eff) => {
 	          send({ type: 'message', text: `/model ${value} ${eff}`, sessionId: currentSessionId, mode: currentMode, agent: currentAgent });
 	        });
 	      });
@@ -8319,12 +8362,48 @@
   }
 
   function getAgyModelOptions() {
+    const families = Array.isArray(modelCatalog?.agyFamilies) ? modelCatalog.agyFamilies : [];
+    if (families.length > 0) {
+      return families.map((f) => ({
+        value: f.value,
+        label: f.label || f.value,
+        desc: f.desc || 'Antigravity 模型',
+      }));
+    }
+    // 服务端还没下发分类时，按模型 ID 后缀临时归并成基础模型
     const raw = Array.isArray(modelCatalog?.agyModels) ? modelCatalog.agyModels : [];
-    return raw.map((item) => (
-      item && typeof item === 'object'
-        ? { value: item.value, label: item.label || item.value, desc: item.desc || 'Antigravity 模型' }
-        : { value: String(item), label: String(item), desc: 'Antigravity 模型' }
-    ));
+    const seen = new Set();
+    const out = [];
+    raw.forEach((item) => {
+      const value = item && typeof item === 'object' ? String(item.value || '') : String(item || '');
+      if (!value) return;
+      const base = _splitAgyThinkingModel(value).base;
+      if (seen.has(base)) return;
+      seen.add(base);
+      out.push({ value: base, label: _agyFamilyLabel(base) || base, desc: 'Antigravity 模型' });
+    });
+    return out;
+  }
+
+  function getAgyEffortOptions(baseModel) {
+    const families = Array.isArray(modelCatalog?.agyFamilies) ? modelCatalog.agyFamilies : [];
+    const family = families.find((f) => f && f.value === baseModel);
+    let levels = family && Array.isArray(family.efforts) ? family.efforts : [];
+    if (!family) {
+      // 没有分类信息时从完整模型列表里捞同 family 的后缀
+      const raw = Array.isArray(modelCatalog?.agyModels) ? modelCatalog.agyModels : [];
+      const found = new Set();
+      raw.forEach((item) => {
+        const value = item && typeof item === 'object' ? String(item.value || '') : String(item || '');
+        const spec = _splitAgyThinkingModel(value);
+        if (spec.base === baseModel && spec.level) found.add(spec.level);
+      });
+      levels = AGY_EFFORT_OPTIONS.map((o) => o.value).filter((lvl) => found.has(lvl));
+    }
+    return levels.map((lvl) => {
+      const hit = AGY_EFFORT_OPTIONS.find((o) => o.value === lvl);
+      return { value: lvl, label: lvl, desc: hit ? hit.desc : '思考强度' };
+    });
   }
 
   // 模型候选：优先用服务端给的列表（settings.json 的 modelPicker 登记项，或网关全量），
@@ -8373,6 +8452,21 @@
   function showEffortPicker() {
     if (currentAgent === 'codex') {
       appendSystemMessage('Codex 的思考强度随模型一起设定（形如 gpt-5.5(high)），请使用 /model 选择。');
+      return;
+    }
+    if (currentAgent === 'agy') {
+      const currentBase = _splitAgyThinkingModel(currentModel || modelCatalog?.agyDefaultModel || '').base;
+      const efforts = getAgyEffortOptions(currentBase);
+      if (efforts.length === 0) {
+        appendSystemMessage('当前 Antigravity 模型没有可切换的思考强度，请使用 /model 选择带档位的模型。');
+        return;
+      }
+      const picked = _splitAgyThinkingModel(currentModel).level
+        || String(currentEffort || '').trim()
+        || 'medium';
+      showOptionPicker('选择思考强度 (effort)', efforts, picked, (eff) => {
+        send({ type: 'message', text: `/effort ${eff}`, sessionId: currentSessionId, mode: currentMode, agent: currentAgent });
+      });
       return;
     }
     showOptionPicker('选择思考强度 (effort)', getEffortOptions(), currentEffort || 'default', (eff) => {
