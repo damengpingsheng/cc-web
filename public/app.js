@@ -376,6 +376,9 @@
   const llmproxyUsageToday = $('#llmproxy-usage-today');
   const llmproxyUsageMonth = $('#llmproxy-usage-month');
   const llmproxyUsageHistory = $('#llmproxy-usage-history');
+  const llmproxyUsageTodayHighTier = $('#llmproxy-usage-today-high-tier');
+  const llmproxyUsageMonthHighTier = $('#llmproxy-usage-month-high-tier');
+  const llmproxyUsageHistoryHighTier = $('#llmproxy-usage-history-high-tier');
   const llmproxyUsageTodayModels = $('#llmproxy-usage-today-models');
   const llmproxyUsageMonthModels = $('#llmproxy-usage-month-models');
   const llmproxyUsageHistoryModels = $('#llmproxy-usage-history-models');
@@ -3206,6 +3209,34 @@
     return `${(amount / 1_000_000).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}M`;
   }
 
+  const HIGH_TIER_MODEL_PATTERNS = [
+    /^gpt-.*-astra$/i,
+    /^claude-fable-/i,
+    /^claude-opus-/i,
+    /^gemini-4-carbon$/i,
+  ];
+
+  function highTierModelSpend(models) {
+    if (!Array.isArray(models)) return null;
+    let total = 0;
+    for (const model of models) {
+      const name = String(model?.model || '')
+        .split('/').pop()
+        .replace(/\[[^\]]*\]$/, '')
+        .trim();
+      if (HIGH_TIER_MODEL_PATTERNS.some((pattern) => pattern.test(name))) {
+        total += Number(model?.spend) || 0;
+      }
+    }
+    return total;
+  }
+
+  function setHighTierSpend(el, models) {
+    if (!el) return;
+    const spend = highTierModelSpend(models);
+    el.textContent = spend === null ? '高阶模型费用 --' : `高阶模型费用 ${formatUsageUsd(spend)}`;
+  }
+
   function formatUsageUpdated(iso) {
     const date = new Date(iso);
     if (!Number.isFinite(date.getTime())) return '';
@@ -3278,6 +3309,9 @@
       setUsageModels(llmproxyUsageTodayModels, null);
       setUsageModels(llmproxyUsageMonthModels, null);
       setUsageModels(llmproxyUsageHistoryModels, null);
+      setHighTierSpend(llmproxyUsageTodayHighTier, null);
+      setHighTierSpend(llmproxyUsageMonthHighTier, null);
+      setHighTierSpend(llmproxyUsageHistoryHighTier, null);
       llmproxyUsageUpdated.textContent = formatUsageUpdated(msg?.updatedAt);
       return;
     }
@@ -3305,6 +3339,9 @@
     setUsageModels(llmproxyUsageTodayModels, msg.today?.models);
     setUsageModels(llmproxyUsageMonthModels, msg.monthToDate?.models);
     setUsageModels(llmproxyUsageHistoryModels, msg.history?.models);
+    setHighTierSpend(llmproxyUsageTodayHighTier, msg.today?.models);
+    setHighTierSpend(llmproxyUsageMonthHighTier, msg.monthToDate?.models);
+    setHighTierSpend(llmproxyUsageHistoryHighTier, msg.history?.models);
     llmproxyUsageUpdated.textContent = [
       formatUsageUpdated(msg.updatedAt),
       msg.stale ? (msg.warning || '刷新失败，显示上次成功数据') : (msg.endUser || ''),
@@ -8842,12 +8879,21 @@
   }, LLMPROXY_USAGE_REFRESH_INTERVAL);
 
   if (llmproxyUsageMeter) {
-    // 胶囊只用于悬停展示；点击不抢焦点，避免出现文本插入光标和悬停层粘住。
+    // pointerdown 阻止聚焦，避免胶囊出现文本插入光标；悬浮框固定改由 click 控制。
     llmproxyUsageMeter.addEventListener('pointerdown', (event) => event.preventDefault());
   }
   if (apirouterUsageMeter) {
     apirouterUsageMeter.addEventListener('pointerdown', (event) => event.preventDefault());
   }
+
+  // 左键点击胶囊固定悬浮框；点击胶囊外的任意区域（含另一个胶囊）取消。
+  document.addEventListener('click', (event) => {
+    const current = event.target instanceof Element ? event.target.closest('.llmproxy-usage') : null;
+    document.querySelectorAll('.llmproxy-usage.pinned').forEach((el) => {
+      if (el !== current) el.classList.remove('pinned');
+    });
+    if (current) current.classList.add('pinned');
+  }, true);
 
   // Split new-chat button
   newChatBtn.addEventListener('click', () => showNewSessionModal());

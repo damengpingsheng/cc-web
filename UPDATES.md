@@ -2,7 +2,7 @@
 
 本仓库是 [ZgDaniel/cc-web](https://github.com/ZgDaniel/cc-web) 的个人分叉，在继承上游
 `v1.5.1` 的基础上修改，`main` 分支保持上游镜像。下面列出的都是上游 `v1.5.1` 没有、
-而本分支 `my` 已有的功能。清单截至 2026-11-30。
+而本分支 `my` 已有的功能。清单截至 2026-12-04。
 
 准入规则：只收录界面上能看到或能操作的新增功能。
 
@@ -91,6 +91,9 @@ npm start            # 依赖已随包提供，无需 npm install
 
 - llmproxy 个人本月额度胶囊：按 `end_user` 聚合今日、本月与历史消费及 Token，默认 $2000 额度、进度条与明细（11-11）
 - llmproxy 用量明细支持按模型拆分调用次数、消费和 Token（11-13）
+- llmproxy 明细的今日、本月、历史各显示「高阶模型费用」，汇总 `gpt-*-astra`、`claude-fable-*`、`claude-opus-*`、`gemini-4-carbon` 的消费（12-04）
+- llmproxy 与 APIRouter 胶囊左键单击后固定悬浮框，点击胶囊外区域才关闭（12-04）
+- llmproxy 与 APIRouter 悬浮框内文字可选中复制（12-04）
 - APIRouter 用量面板（11-13）
 - 展示本轮缓存命中率与输出速度（11-26）
 
