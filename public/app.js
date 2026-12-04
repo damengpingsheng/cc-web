@@ -136,6 +136,10 @@
   // 收起的分组（含 ''=未分组）：localStorage 记忆，点击组头切换
   const COLLAPSED_GROUPS_KEY = 'cc-web-collapsed-groups';
   let collapsedGroups = new Set(JSON.parse(localStorage.getItem(COLLAPSED_GROUPS_KEY) || '[]'));
+  // 侧栏定位标记：只在「切回本标签页 / 打开或切换会话」时置位，由下一次
+  // renderSessionList 消费。普通 session_list 刷新（任务完成、改名、归组）
+  // 不碰滚动位置，避免用户正在翻列表时被拽回当前会话。
+  let pendingSidebarReveal = false;
   function toggleGroupCollapse(groupKey) {
     if (collapsedGroups.has(groupKey)) collapsedGroups.delete(groupKey);
     else collapsedGroups.add(groupKey);
@@ -2970,6 +2974,8 @@
     renderMessageQueue();
     syncComposerAction();
     highlightActiveSession();
+    // 会话快照只来自打开/切换/新建会话，这时把侧栏定位到当前会话
+    pendingSidebarReveal = true;
     renderSessionList();
     if (!options.skipCloseSidebar) closeSidebar();
     if (snapshot.hasUnread && !options.suppressUnreadToast) {
@@ -7743,9 +7749,31 @@
     updateCachedSession(sessionId, (snapshot) => { snapshot.isRunning = running; });
   }
 
+  // 把当前会话滚进侧栏可视区：只改列表容器的 scrollTop，不用 scrollIntoView
+  // （它会连带滚动 window 和整个侧栏）。已经完整可见时不动，免得每次切回
+  // 标签页都把用户微调过的位置重排。
+  function scrollActiveSessionIntoView() {
+    if (!currentSessionId) return;
+    const item = Array.from(sessionList.querySelectorAll('.session-item'))
+      .find((el) => el.dataset.id === currentSessionId);
+    if (!item) return;
+    const listRect = sessionList.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    if (itemRect.top >= listRect.top && itemRect.bottom <= listRect.bottom) return;
+    sessionList.scrollTop += (itemRect.top + itemRect.height / 2) - (listRect.top + listRect.height / 2);
+  }
+
   function renderSessionList() {
     updateSessionOverviewEntryCount();
     if (sessionOverviewOpen) renderSessionOverview();
+    // 当前会话落在折叠分组里时条目不会渲染，定位前先展开：只改内存里的
+    // collapsedGroups，不写 localStorage，刷新后仍按用户原来的折叠状态显示
+    if (pendingSidebarReveal && currentSessionId) {
+      const activeMeta = sessions.find((s) => s.id === currentSessionId);
+      if (activeMeta && normalizeAgent(activeMeta.agent) === currentAgent) {
+        collapsedGroups.delete(activeMeta.group || '');
+      }
+    }
     sessionList.innerHTML = '';
     const visibleSessions = getVisibleSessions();
     if (visibleSessions.length === 0) {
@@ -7753,6 +7781,7 @@
       empty.className = 'session-list-empty';
       empty.textContent = `暂无 ${AGENT_LABELS[currentAgent]} 会话，点击“新会话”开始。`;
       sessionList.appendChild(empty);
+      pendingSidebarReveal = false;
       return;
     }
 
@@ -7783,6 +7812,10 @@
     highlightCurrentGroupHeader();
     markGroupsWithRunningSessions();
     markGroupsWithUnreadSessions();
+    if (pendingSidebarReveal) {
+      pendingSidebarReveal = false;
+      scrollActiveSessionIntoView();
+    }
   }
 
   function startEditSessionTitle(itemEl, session) {
@@ -8097,6 +8130,9 @@
   function openSidebar() {
     sidebar.classList.add('open');
     sidebarOverlay.hidden = false;
+    // 抽屉展开是 0.3s 的位移过渡，等宽度稳定再定位：收着时条目按窄宽换行，
+    // 高度和展开后不一样
+    setTimeout(scrollActiveSessionIntoView, 350);
   }
   function closeSidebar() {
     sidebar.classList.remove('open');
@@ -8809,6 +8845,8 @@
     // 移动端它仍然是抽屉开关。断点和 CSS 里的 769px 保持一致。
     if (window.matchMedia('(min-width: 769px)').matches) {
       setSidebarCollapsed(false);
+      // 收起时列表宽度为 0，条目换行后的高度与展开后不同，等过渡结束再定位
+      setTimeout(scrollActiveSessionIntoView, 350);
       return;
     }
     sidebar.classList.contains('open') ? closeSidebar() : openSidebar();
@@ -11161,6 +11199,10 @@
       renderPendingHidden = false;
       flushRender();
     }
+    // 切回本标签页：随后的 list_sessions 会重渲侧栏，重渲结束后把列表
+    // 定位回正在看的会话（会话恢复走 session_info → applySessionSnapshot，
+    // 那条路自己会置位，不依赖这里）
+    if (ws && ws.readyState === 1 && currentSessionId) pendingSidebarReveal = true;
     if (!ws || ws.readyState > 1) {
       // WS is dead, force reconnect
       connect();
