@@ -841,6 +841,7 @@ const CLAUDE_RECOVERY_TTL_MS = 10 * 60 * 1000;
 
 // P2 预防性水位压缩阈值（%）：Claude resume 前读 transcript jsonl 水位，
 // 达到 窗口大小 × 该比例 则先自动 /compact 再重放原消息（CC_WEB_AUTOCOMPACT_PCT 可调，收敛到 10-99）
+const HAS_EXPLICIT_AUTOCOMPACT_PCT = !!String(process.env.CC_WEB_AUTOCOMPACT_PCT || '').trim();
 const AUTOCOMPACT_PCT = Math.min(99, Math.max(10, parseInt(process.env.CC_WEB_AUTOCOMPACT_PCT, 10) || 80));
 
 // P2 防循环护栏：已对本会话做过预防压缩、且尚未观察到一次正常完成前，不再重复预防压缩。
@@ -4489,10 +4490,11 @@ function triggerMidRunCompactAbort(sessionId, entry, info = {}) {
 function getClaudeMidRunLimits(oneMillion, autoCompactWindow) {
   const customWin = Number(autoCompactWindow);
   if (Number.isFinite(customWin) && customWin >= 100000) {
+    // 留出空间让 Claude 原生自动压缩（customWin - 33K）先触发，未压住再由 cc-web 熔断兜底
     return {
-      live: MIDRUN_CLAUDE_LIVE_OVERRIDE ?? Math.round(customWin * 0.85),
-      persisted: MIDRUN_PERSISTED_OVERRIDE ?? Math.round(customWin * 0.85),
-      emergency: MIDRUN_EMERGENCY_OVERRIDE ?? Math.round(customWin * 0.90),
+      live: MIDRUN_CLAUDE_LIVE_OVERRIDE ?? (customWin - 25000),
+      persisted: MIDRUN_PERSISTED_OVERRIDE ?? (customWin - 25000),
+      emergency: MIDRUN_EMERGENCY_OVERRIDE ?? (customWin - 10000),
     };
   }
   return {
@@ -7859,14 +7861,15 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
       initialClaudeSnap = jsonlPath ? inspectClaudeTranscriptContext(jsonlPath) : null;
       const usageTokens = initialClaudeSnap?.effectiveTokens ?? null;
       const context = resolveClaudeContextSettings(session);
+      const effectivePct = (!HAS_EXPLICIT_AUTOCOMPACT_PCT && context.autoCompactWindow) ? null : AUTOCOMPACT_PCT;
       if (usageTokens !== null
-          && shouldPreemptiveCompact(usageTokens, context.model, AUTOCOMPACT_PCT, context.disable1m, context.autoCompactWindow)) {
+          && shouldPreemptiveCompact(usageTokens, context.model, effectivePct, context.disable1m, context.autoCompactWindow)) {
         preemptCompactGuard.add(session.id);
         plog('INFO', 'preemptive_compact', {
           sessionId: session.id.slice(0, 8),
           usageTokens,
           windowTokens: context.autoCompactWindow || (isOneMillionContext(context.model, context.disable1m) ? 1_000_000 : 200_000),
-          pct: AUTOCOMPACT_PCT,
+          pct: effectivePct ?? Math.round(((context.autoCompactWindow - 25000) / context.autoCompactWindow) * 100),
           model: session.model || 'default',
           agent: getSessionAgent(session),
         });
