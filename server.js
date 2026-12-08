@@ -1746,9 +1746,18 @@ function resolveClaudeContextSettings(session, env = process.env) {
     : null;
   const model = session?.model || template?.defaultModel || env.ANTHROPIC_MODEL
     || settings.env?.ANTHROPIC_MODEL || settings.model || '';
+  const canonicalModel = MODEL_MAP[String(model).toLowerCase()] || model;
   const disableValues = [env.CLAUDE_CODE_DISABLE_1M_CONTEXT, settings.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT];
   const disabled = disableValues.some((value) => ['1', 'true'].includes(String(value || '').toLowerCase()));
-  return { model: MODEL_MAP[String(model).toLowerCase()] || model, disable1m: disabled ? '1' : '' };
+  const rawWindow = env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    ?? settings.modelSettings?.[canonicalModel]?.autoCompactWindow
+    ?? settings.modelSettings?.[model]?.autoCompactWindow
+    ?? settings.autoCompactWindow;
+  const parsedWindow = Number(rawWindow);
+  const validWindow = Number.isFinite(parsedWindow) && parsedWindow >= 100000
+    ? (disabled ? Math.min(parsedWindow, 200000) : Math.min(parsedWindow, 1000000))
+    : null;
+  return { model: canonicalModel, disable1m: disabled ? '1' : '', autoCompactWindow: validWindow };
 }
 
 const SETTINGS_API_KEYS = ['ANTHROPIC_AUTH_TOKEN','ANTHROPIC_API_KEY','ANTHROPIC_BASE_URL','ANTHROPIC_MODEL',
@@ -4412,12 +4421,11 @@ function createContextGuard(session, startedAtMs, initialSnap = null, isRecovery
     try { codexRolloutOffset = fs.statSync(codexRolloutPath).size; } catch {}
   }
   const now = Date.now();
+  const claudeContext = isClaude ? resolveClaudeContextSettings(session) : null;
   return {
     claudeJsonlPath,
-    isOneMillionModel: isClaude && (() => {
-      const context = resolveClaudeContextSettings(session);
-      return isOneMillionContext(context.model, context.disable1m);
-    })(),
+    isOneMillionModel: isClaude && isOneMillionContext(claudeContext.model, claudeContext.disable1m),
+    claudeAutoCompactWindow: claudeContext?.autoCompactWindow ?? null,
     lastDiskBoundaryOffset: snap?.lastCompactLineOffset ?? null,
     codexRolloutPath,
     codexRolloutOffset,
@@ -4472,7 +4480,15 @@ function triggerMidRunCompactAbort(sessionId, entry, info = {}) {
   sendGracefulSignalLadder(sessionId, entry);
 }
 
-function getClaudeMidRunLimits(oneMillion) {
+function getClaudeMidRunLimits(oneMillion, autoCompactWindow) {
+  const customWin = Number(autoCompactWindow);
+  if (Number.isFinite(customWin) && customWin >= 100000) {
+    return {
+      live: MIDRUN_CLAUDE_LIVE_OVERRIDE ?? Math.round(customWin * 0.85),
+      persisted: MIDRUN_PERSISTED_OVERRIDE ?? Math.round(customWin * 0.85),
+      emergency: MIDRUN_EMERGENCY_OVERRIDE ?? Math.round(customWin * 0.90),
+    };
+  }
   return {
     live: MIDRUN_CLAUDE_LIVE_OVERRIDE ?? (oneMillion ? 820000 : 170000),
     persisted: MIDRUN_PERSISTED_OVERRIDE ?? (oneMillion ? 800000 : 170000),
@@ -4495,7 +4511,7 @@ function evaluateMidRunContextGuard(sessionId, entry, source = 'event') {
   guard.lastCheckAtMs = Date.now();
   const isCodex = entry.agent === 'codex';
   const oneMillion = !isCodex && guard.isOneMillionModel;
-  const claudeLimits = getClaudeMidRunLimits(oneMillion);
+  const claudeLimits = getClaudeMidRunLimits(oneMillion, guard.claudeAutoCompactWindow);
   const liveLimit = isCodex ? MIDRUN_CODEX_LIVE_LIMIT : claudeLimits.live;
   const liveTokens = guard.liveUsageTokens || guard.diskSyncedUsageTokens || 0;
   const totalBytes = Math.max(
@@ -6085,9 +6101,9 @@ async function handleListModels(ws, msg = {}) {
     shouldQueryAgy ? loadAgyModelOptions() : Promise.resolve(getCachedAgyCatalogModels()),
   ]);
   const agyDefaultModel = agyModels[0]?.value || '';
-  // 槽位对应的真实模型名，去掉 [1m] 后缀，与终端 /model 的显示口径一致
+  // 槽位对应的真实模型名（保留 [1m] 等完整变体后缀，避免去重失效与显示不一致）
   const aliasModels = {};
-  for (const [k, v] of Object.entries(MODEL_MAP)) aliasModels[k] = String(v).replace(/\[1m\]$/, '');
+  for (const [k, v] of Object.entries(MODEL_MAP)) aliasModels[k] = String(v);
   const slotted = new Set(Object.values(aliasModels));
   const models = picker.length > 0
     ? picker.filter((o) => !slotted.has(o.value))
@@ -7791,12 +7807,12 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
       const usageTokens = initialClaudeSnap?.effectiveTokens ?? null;
       const context = resolveClaudeContextSettings(session);
       if (usageTokens !== null
-          && shouldPreemptiveCompact(usageTokens, context.model, AUTOCOMPACT_PCT, context.disable1m)) {
+          && shouldPreemptiveCompact(usageTokens, context.model, AUTOCOMPACT_PCT, context.disable1m, context.autoCompactWindow)) {
         preemptCompactGuard.add(session.id);
         plog('INFO', 'preemptive_compact', {
           sessionId: session.id.slice(0, 8),
           usageTokens,
-          windowTokens: isOneMillionContext(context.model, context.disable1m) ? 1_000_000 : 200_000,
+          windowTokens: context.autoCompactWindow || (isOneMillionContext(context.model, context.disable1m) ? 1_000_000 : 200_000),
           pct: AUTOCOMPACT_PCT,
           model: session.model || 'default',
           agent: getSessionAgent(session),
