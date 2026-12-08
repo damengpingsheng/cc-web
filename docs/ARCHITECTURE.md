@@ -11,7 +11,7 @@ cc-web 是 Node.js 服务，通过浏览器 UI 驱动本地 Claude Code / Codex 
 ```
 Browser (public/)
     │
-    ├── HTTP ──── POST /api/attachments、DELETE /api/attachments/:id、静态文件
+    ├── HTTP ──── POST /api/attachments、DELETE /api/attachments/:id、GET /api/file-preview、静态文件
     │
     └── WebSocket ── 鉴权、会话生命周期、聊天流、斜杠命令、设置更新
               │
@@ -27,7 +27,7 @@ Browser (public/)
               └── spawn ──→ codex  (detached)
 ```
 
-- HTTP 仅 3 个端点（附件上传、附件删除、静态文件含 SPA fallback）
+- HTTP 仅 4 个端点（附件上传、附件删除、只读文件预览、静态文件含 SPA fallback）
 - WebSocket 承载 95% 业务逻辑，客户端→服务端 42 个 type（含 auth），服务端→客户端 40 个 type（详见 [PROTOCOL.md](./PROTOCOL.md)）
 - Claude/Codex detached 子进程，输出写入 `sessions/<id>-run/output.jsonl`，由 `FileTailer` 流式推送前端
 - 不引入框架是刻意设计：行为主要在 `server.js`，加 `lib/` 适配层与原生 JS 前端 `public/app.js`
@@ -41,6 +41,7 @@ Browser (public/)
 | `lib/auth.js` | ~230 | 鉴权存储工厂：scrypt 密码哈希、token sha256 指纹、原子撤销（先空 tokens.json → 再写 hash → 签新 token） |
 | `lib/client-ip.js` | ~90 | 客户端 IP 解析：默认不信任 XFF，配置可信代理后用"从右往左跳过可信代理"标准算法 |
 | `lib/codex-rollouts.js` | ~242 | 解析 Codex rollout JSONL 历史，转换为 cc-web session/message 结构（含 tool_call 和 token 用量） |
+| `lib/file-preview.js` | ~470 | 只读文件预览内核：路径归一化与 `:line` 消歧、`realpath` 白名单、敏感路径双向黑名单、NUL 二进制嗅探、定长与大文件行窗口读取 |
 | `public/app.js` | ~5226 | 整个前端：登录态、侧栏/会话态、消息渲染（marked + DOMPurify + decorateCodeBlocks）、斜杠命令 UX、附件上传、设置面板、主题切换、WebSocket 重连/resume |
 | `scripts/regression.js` | ~1161 | 端到端隔离测试：7 项断言模块覆盖会话结构、WS 消息、进程 spawn、导入/删除、附件、改密失效、token 迁移、XSS、重连、健壮性、IP 解析、IP 封禁 |
 | `scripts/mock-claude.js` | ~88 | mock Claude CLI 二进制（测试用） |

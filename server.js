@@ -60,6 +60,7 @@ const {
   needsCodexToolLayoutMigration,
 } = require('./lib/codex-history-migration');
 const { createTurnStats, normalizeTurnUsage, turnUsageToRaw } = require('./lib/turn-stats');
+const { createFilePreviewReader } = require('./lib/file-preview');
 
 // Load .env
 const envPath = path.join(__dirname, '.env');
@@ -126,6 +127,11 @@ fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 fs.mkdirSync(LOGS_DIR, { recursive: true });
 fs.mkdirSync(CONFIG_DIR, { recursive: true });
 fs.mkdirSync(ATTACHMENTS_DIR, { recursive: true });
+
+const filePreviewReader = createFilePreviewReader({
+  configDir: CONFIG_DIR,
+  repoRoot: __dirname,
+});
 
 // 首次启动落盘默认配置；token 只从环境读取，不写入 config/。
 if (!fs.existsSync(LLMPROXY_USAGE_CONFIG_PATH)) {
@@ -5557,6 +5563,53 @@ const server = http.createServer((req, res) => {
     }
     removeAttachmentById(id);
     return jsonResponse(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/file-preview') {
+    const token = extractBearerToken(req);
+    if (!isTokenValid(token)) {
+      res.writeHead(401, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      return res.end(JSON.stringify({ ok: false, code: 'UNAUTHORIZED', message: 'Not authenticated' }));
+    }
+    const rawPath = url.searchParams.get('path') || '';
+    const sessionId = sanitizeId(url.searchParams.get('sessionId') || '');
+    const lineStart = url.searchParams.get('lineStart') || url.searchParams.get('line') || '';
+    const lineEnd = url.searchParams.get('lineEnd') || '';
+    const session = sessionId ? loadSession(sessionId) : null;
+    filePreviewReader.read({
+      path: rawPath,
+      lineStart,
+      lineEnd,
+      session: session ? {
+        cwd: session.cwd || '',
+        taskMode: session.taskMode || 'local',
+        sshHostId: session.sshHostId || '',
+      } : null,
+    }).then((result) => {
+      if (res.writableEnded) return;
+      const status = result.status || (result.ok ? 200 : 400);
+      const { status: _ignoredStatus, ...body } = result;
+      res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify(body));
+    }).catch((err) => {
+      if (res.writableEnded) return;
+      res.writeHead(500, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        message: `读取文件预览失败: ${err?.message || '未知错误'}`,
+      }));
+    });
+    return;
   }
 
   let filePath = path.join(PUBLIC_DIR, url.pathname === '/' ? 'index.html' : url.pathname);

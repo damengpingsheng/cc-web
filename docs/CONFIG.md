@@ -57,6 +57,10 @@
 | `AI_SESSION_TRACE_ROOT` | `~/.ai-session-trace` | Claude transcript 过期后，用于查找 hook 保存的 `transcript.jsonl` / `transcript.sha256` 快照；只有摘要与 session ID 均校验通过才允许恢复 |
 | `CC_WEB_IP_WHITELIST` | — | 暴力破解豁免 IP 列表 |
 | `CC_WEB_TRUSTED_PROXIES` | — | 可信反向代理 CIDR/IP 列表（仅这些来源的 X-Forwarded-For 才被信任），默认空 = 最严格 |
+| `CC_WEB_PREVIEW_ROOTS` | `$HOME` + `session.cwd` + `/data/<user>` + `/opt` | `GET /api/file-preview` 额外允许预览的根目录列表（`:` 分隔） |
+| `CC_WEB_PREVIEW_FALLBACK_BASES` | — | 非严格模式下 `GET /api/file-preview` 相对路径额外回退解析的基准目录列表（`:` 分隔；内置已有 `knowledge/`/`inbox/`→`$HOME/doc/kb` 与含 `/`→`$HOME`） |
+| `CC_WEB_PREVIEW_STRICT_CWD` | `0` | 设为 `1` 时 `GET /api/file-preview` 仅允许预览当前会话 `session.cwd` 子树内的文件（无有效 `cwd` 时拒绝，且禁用相对路径回退） |
+| `CC_WEB_PREVIEW_MAX_BYTES` | `1048576`（1 MB） | `GET /api/file-preview` 单次全量读取字节上限（收敛范围 `64 KB`～`2 MB`） |
 | `APIROUTER_BASE_URL` | — | APIRouter 网关地址；Codex 请求保留 `/v1`，用量接口自动剥掉。优先于 `apirouter-usage.json` 的 `baseUrl` |
 | `APIROUTER_API_KEY` | — | APIRouter 模型 key，用于 APIRouter 请求与用量查询；不会回退到 `OPENAI_API_KEY` 或 llmproxy key |
 | `LLMPROXY_BASE_URL` | — | llmproxy 网关地址；Codex 请求保留 `/v1`，用量接口自动剥掉。优先于 `llmproxy-usage.json` 的 `baseUrl` |

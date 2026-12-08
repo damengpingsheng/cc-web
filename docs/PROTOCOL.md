@@ -132,12 +132,13 @@ compact 相关提示（`kind: 'compact'`，走已有 system_message 默认渲染
 
 服务端每 `CC_WEB_WS_PING_INTERVAL_MS`（默认 25s）向所有客户端发协议级 ping；连续两轮未收到 pong 即 `terminate` 死连接。客户端无需处理（浏览器自动回 pong）。详见 [RUNTIME.md](./RUNTIME.md#ws-心跳与断线内容补齐)。
 
-## HTTP 路由（仅 3 个）
+## HTTP 路由（共 4 个）
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | `POST` | `/api/attachments` | 图片上传（10MB 上限） |
 | `DELETE` | `/api/attachments/:id` | 删除附件 |
+| `GET` | `/api/file-preview` | 只读文件预览（需 `Authorization: Bearer <token>`，传 `path`、可选 `sessionId`/`lineStart`/`lineEnd`；返回 `Cache-Control: no-store` JSON；支持 `~/`、相对 `session.cwd`（非严格模式下按 `CC_WEB_PREVIEW_FALLBACK_BASES`、`knowledge/`/`inbox/`→`$HOME/doc/kb`、含 `/`→`$HOME` 受控回退，404 时在 `meta.attemptedPaths` 返回最多 4 条尝试路径）、`file://` 与 `:line` 消歧，内置根目录白名单、敏感路径双向黑名单、NUL 二进制嗅探与大文件行窗口读取） |
 | `GET` | `*` | 静态文件（`public/`，含 SPA fallback，路径校验 `startsWith(PUBLIC_DIR)`） |
 
 ### HTTP 响应头（所有响应统一）

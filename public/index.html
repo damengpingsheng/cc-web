@@ -15,7 +15,7 @@
       document.documentElement.dataset.theme = theme;
     })();
   </script>
-  <link rel="stylesheet" href="style.css?v=1.5.1-my.86">
+  <link rel="stylesheet" href="style.css?v=1.5.1-my.89">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
 </head>
 <body>
@@ -252,6 +252,45 @@
         </div>
       </div>
     </main>
+
+    <!-- File Preview Drawer -->
+    <aside id="file-preview-drawer" class="file-preview-drawer" hidden aria-label="文件预览">
+      <div id="fp-resizer" class="fp-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整文件预览宽度" title="拖动调整文件预览宽度"></div>
+      <header class="fp-header">
+        <div class="fp-header-top">
+          <div class="fp-nav-group">
+            <button type="button" id="fp-back-btn" class="fp-icon-btn" title="后退" aria-label="后退" disabled>‹</button>
+            <button type="button" id="fp-forward-btn" class="fp-icon-btn" title="前进" aria-label="前进" disabled>›</button>
+          </div>
+          <div class="fp-title-wrap">
+            <div class="fp-title-row">
+              <span id="fp-filename" class="fp-filename"></span>
+              <span id="fp-line-badge" class="fp-line-badge" hidden></span>
+            </div>
+            <div id="fp-filepath" class="fp-filepath" title="点击复制文件路径"></div>
+          </div>
+          <div class="fp-actions">
+            <button type="button" id="fp-copy-path-btn" class="fp-btn" title="复制文件路径">复制路径</button>
+            <button type="button" id="fp-wide-btn" class="fp-btn" title="加宽/还原预览宽度">加宽</button>
+            <button type="button" id="fp-close-btn" class="fp-icon-btn fp-close-btn" title="关闭 (Esc)" aria-label="关闭文件预览">✕</button>
+          </div>
+        </div>
+        <div class="fp-toolbar" id="fp-toolbar">
+          <div class="fp-view-switch" id="fp-view-switch" hidden>
+            <button type="button" class="fp-seg-btn" data-fp-view="rendered">渲染</button>
+            <button type="button" class="fp-seg-btn" data-fp-view="source">源码</button>
+          </div>
+          <button type="button" id="fp-wrap-btn" class="fp-btn" aria-pressed="true" title="切换自动换行">换行: 开</button>
+          <form id="fp-goto-form" class="fp-goto-form">
+            <input type="text" id="fp-goto-input" class="fp-goto-input" inputmode="numeric" placeholder=":行号" aria-label="跳转到行号" title="输入行号并回车跳转">
+          </form>
+          <span id="fp-meta-info" class="fp-meta-info"></span>
+          <button type="button" id="fp-copy-content-btn" class="fp-btn fp-copy-content-btn" title="复制当前预览内容">复制全文</button>
+        </div>
+      </header>
+      <div id="fp-banner" class="fp-banner" hidden role="status" aria-live="polite"></div>
+      <div id="fp-body" class="fp-body" tabindex="-1"></div>
+    </aside>
   </div>
 
   <section id="session-overview" class="session-overview" role="dialog" aria-modal="true" aria-labelledby="session-overview-title" aria-describedby="session-overview-summary" hidden>
@@ -330,6 +369,6 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.1/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.0.11/purify.min.js"></script>
-  <script src="app.js?v=1.5.1-my.86"></script>
+  <script src="app.js?v=1.5.1-my.89"></script>
 </body>
 </html>

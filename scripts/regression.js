@@ -3141,6 +3141,7 @@ async function main() {
 
   // Static + HTTP-header checks for XSS hardening (Goal 2)
   await testXssHardening();
+  await testFilePreviewApi();
 
   // WS reconnect must not re-render the chat area (Goal 4: 症状 1)
   await testWsReconnectPreservesState();
@@ -3815,6 +3816,369 @@ async function testXssHardening() {
 
   fs.rmSync(tempRoot, { recursive: true, force: true });
   console.log('XSS hardening checks passed.');
+}
+
+async function testFilePreviewApi() {
+  const {
+    createFilePreviewReader,
+    parseFilePreviewTarget,
+    detectLanguageAndRenderKind,
+  } = require('../lib/file-preview');
+
+  // 1. Pure parser unit checks (backend + frontend parity)
+  {
+    const f1 = parseFilePreviewTarget('file:///home/u/a%20b/%E4%B8%AD%E6%96%87.md#L10-L20');
+    assert(f1 && f1.kind === 'file' && f1.path === '/home/u/a b/中文.md' && f1.lineStart === 10 && f1.lineEnd === 20,
+      `file:// URI with encoded Chinese + #L range failed: ${JSON.stringify(f1)}`);
+
+    const f2 = parseFilePreviewTarget('file://localhost/tmp/foo.c#L12C3-L15C8');
+    assert(f2 && f2.kind === 'file' && f2.path === '/tmp/foo.c' && f2.lineStart === 12 && f2.lineEnd === 15,
+      `file://localhost URI with column range failed: ${JSON.stringify(f2)}`);
+
+    const f3 = parseFilePreviewTarget('/abs/path/server.js:3922:15');
+    assert(f3 && f3.kind === 'file' && f3.path === '/abs/path/server.js' && f3.lineStart === 3922 && f3.lineEnd === 3922,
+      `abs path :line:col failed: ${JSON.stringify(f3)}`);
+
+    const f4 = parseFilePreviewTarget('./CONFIG.md#鉴权与安全', { baseDir: '/repo/docs' });
+    assert(f4 && f4.kind === 'file' && f4.path === '/repo/docs/CONFIG.md' && f4.headingSlug === '鉴权与安全',
+      `relative markdown link with baseDir failed: ${JSON.stringify(f4)}`);
+
+    assert(parseFilePreviewTarget('https://example.com/a.c') === null, 'https URL must not parse as file link');
+    assert(parseFilePreviewTarget('conversation://abc-123') === null, 'conversation:// must not parse as file link');
+    assert(parseFilePreviewTarget('#section-1') === null, 'hash-only anchor must be ignored in chat');
+    const h1 = parseFilePreviewTarget('#section-1', { allowHashOnly: true });
+    assert(h1 && h1.kind === 'heading' && h1.headingSlug === 'section-1', 'hash-only anchor must resolve inside md drawer');
+
+    const langHtml = detectLanguageAndRenderKind('/x/test.svg');
+    assert(langHtml.language === 'xml' && langHtml.renderKind === 'html', 'SVG must map to xml/html sandbox preview');
+  }
+
+  // Verify frontend parser + static XSS/clipboard/CSS invariants in public/app.js, public/index.html & public/style.css
+  {
+    const indexHtml = fs.readFileSync(path.join(REPO_DIR, 'public', 'index.html'), 'utf8');
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+    const styleCss = fs.readFileSync(path.join(REPO_DIR, 'public', 'style.css'), 'utf8');
+    assert(/id="file-preview-drawer"/.test(indexHtml), 'index.html must mount #file-preview-drawer');
+    assert(/sandbox=""|setAttribute\('sandbox',\s*''\)/.test(appSource), 'HTML/SVG preview iframe must use sandbox="" without allow-same-origin');
+    assert(!/navigator\.clipboard\.writeText/.test(appSource.replace(/function copyTextToClipboard[\s\S]*?\n  \}/, '')),
+      'All clipboard copies must go through copyTextToClipboard()');
+
+    const wideRuleMatch = styleCss.match(/\.file-preview-drawer\.is-wide\s*\{([^}]*)\}/);
+    assert(wideRuleMatch, 'public/style.css must define .file-preview-drawer.is-wide');
+    const wideRuleBody = wideRuleMatch[1];
+    assert(/^\s*width\s*:/m.test(wideRuleBody),
+      '.file-preview-drawer.is-wide must directly set width instead of relying only on a CSS variable');
+    assert(!/--file-preview-width\s*:/.test(wideRuleBody),
+      '.file-preview-drawer.is-wide must not redefine --file-preview-width (inline style overrides it)');
+
+    const fnStart = appSource.indexOf('  function safeDecodeLinkComponent(');
+    const fnEnd = appSource.indexOf('\n  function formatLinkPreviewText(', fnStart);
+    assert(fnStart >= 0 && fnEnd > fnStart, 'Frontend file link parser functions must be extractable');
+    const parseFrontend = new Function(`
+      const FP_NON_FILE_PROTOCOLS_RE = /^(?:https?|mailto|tel|javascript|data|blob|vscode|vscode-insiders|cursor|conversation|about|chrome|edge|ftp|ftps):/i;
+      const FP_TRAILING_LINE_RE = /^(.*?):(\\d+)(?:(?::(\\d+))|(?:-(\\d+)))?$/;
+      const FP_HASH_LINE_RE = /^L(\\d+)(?:C\\d+)?(?:-L?(\\d+)(?:C\\d+)?)?$/i;
+      const FP_KNOWN_TEXT_EXTS = new Set(['c','cpp','h','hpp','md','html','js','py','json']);
+      const FP_KNOWN_TEXT_NAMES = new Set(['makefile','cmakelists.txt','readme']);
+      ${appSource.slice(fnStart, fnEnd)}
+      return parsePreviewableFileLink;
+    `)();
+    const p1 = parseFrontend('file:///tmp/demo.c#L20-L30');
+    assert(p1 && p1.path === '/tmp/demo.c' && p1.lineStart === 20 && p1.lineEnd === 30, 'Frontend parser must handle file:// #L range');
+    const p2 = parseFrontend('../server.js:120', { baseDir: '/repo/docs' });
+    assert(p2 && p2.path === '/repo/server.js' && p2.lineStart === 120, 'Frontend parser must resolve relative links against baseDir');
+    assert(parseFrontend('https://example.com') === null, 'Frontend parser must ignore https links');
+  }
+
+  // 2. Unit check for CC_WEB_PREVIEW_STRICT_CWD=1 & relative fallback behavior
+  {
+    const strictRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-fp-strict-'));
+    const strictHome = path.join(strictRoot, 'home');
+    const strictCwd = path.join(strictHome, 'proj');
+    const strictOther = path.join(strictHome, 'other');
+    const strictKb = path.join(strictHome, 'doc', 'kb', 'knowledge', 'isp', 'hardware');
+    mkdirp(strictCwd);
+    mkdirp(strictOther);
+    mkdirp(strictKb);
+    fs.writeFileSync(path.join(strictCwd, 'ok.c'), 'int ok = 1;\n');
+    fs.writeFileSync(path.join(strictOther, 'no.c'), 'int no = 1;\n');
+    fs.writeFileSync(path.join(strictKb, 'ox05b1s.md'), '# KB ox05b1s\n');
+    const reader = createFilePreviewReader({
+      configDir: path.join(strictRoot, 'config'),
+      repoRoot: strictRoot,
+      env: { HOME: strictHome, CC_WEB_PREVIEW_STRICT_CWD: '1' },
+    });
+    const noCwdRes = await reader.read({ path: path.join(strictCwd, 'ok.c'), session: null });
+    assert(!noCwdRes.ok && noCwdRes.status === 403 && noCwdRes.code === 'FORBIDDEN_PATH',
+      'STRICT_CWD=1 without valid session cwd must reject');
+    const outRes = await reader.read({ path: path.join(strictOther, 'no.c'), session: { cwd: strictCwd } });
+    assert(!outRes.ok && outRes.status === 403 && outRes.code === 'FORBIDDEN_PATH',
+      'STRICT_CWD=1 outside session cwd must reject');
+    const inRes = await reader.read({ path: 'ok.c', session: { cwd: strictCwd } });
+    assert(inRes.ok && inRes.file.language === 'c', 'STRICT_CWD=1 inside session cwd must succeed');
+    const strictKbRes = await reader.read({ path: 'knowledge/isp/hardware/ox05b1s.md', session: { cwd: strictCwd } });
+    assert(!strictKbRes.ok && strictKbRes.status === 404 && strictKbRes.code === 'NOT_FOUND',
+      `STRICT_CWD=1 must NOT fall back to $HOME/doc/kb (got ${JSON.stringify(strictKbRes)})`);
+    assert(Array.isArray(strictKbRes.meta?.attemptedPaths) && strictKbRes.meta.attemptedPaths.length === 1
+      && strictKbRes.meta.attemptedPaths[0] === path.join(strictCwd, 'knowledge/isp/hardware/ox05b1s.md'),
+    `STRICT_CWD=1 404 must report attemptedPaths without fallback (got ${JSON.stringify(strictKbRes)})`);
+    fs.rmSync(strictRoot, { recursive: true, force: true });
+  }
+
+  // 3. Full HTTP E2E checks via GET /api/file-preview
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-file-preview-'));
+  const configDir = path.join(tempRoot, 'config');
+  const sessionsDir = path.join(tempRoot, 'sessions');
+  const logsDir = path.join(tempRoot, 'logs');
+  const homeDir = path.join(tempRoot, 'home');
+  const workspace = path.join(homeDir, 'workspace');
+  const subdir = path.join(workspace, 'subdir');
+  const sshDir = path.join(homeDir, '.ssh');
+  for (const d of [configDir, sessionsDir, logsDir, homeDir, workspace, subdir, sshDir]) mkdirp(d);
+
+  const localSessionId = 'fp-local-session';
+  const remoteSessionId = 'fp-remote-session';
+  const now = new Date().toISOString();
+  fs.writeFileSync(path.join(sessionsDir, `${localSessionId}.json`), JSON.stringify({
+    id: localSessionId, title: 'FP Local', agent: 'claude', taskMode: 'local', cwd: workspace, created: now, updated: now, messages: [],
+  }));
+  fs.writeFileSync(path.join(sessionsDir, `${remoteSessionId}.json`), JSON.stringify({
+    id: remoteSessionId, title: 'FP Remote', agent: 'claude', taskMode: 'remote', sshHostId: 'test-host', cwd: '/remote/work', created: now, updated: now, messages: [],
+  }));
+
+  const cFile = path.join(workspace, 'sample.c');
+  const cppFile = path.join(workspace, 'sample.cpp');
+  const zhMdFile = path.join(workspace, '中文 文档.md');
+  const xssHtmlFile = path.join(workspace, 'evil.html');
+  const colonFile = path.join(workspace, 'file:12.txt');
+  const relPyFile = path.join(subdir, 'rel.py');
+  const bigLogFile = path.join(workspace, 'large.log');
+  const envFile = path.join(workspace, '.env');
+  const envExampleFile = path.join(workspace, '.env.example');
+  const sshKeyFile = path.join(sshDir, 'id_rsa');
+  const nulBinFile = path.join(workspace, 'nul.dat');
+  const pngFile = path.join(workspace, 'pic.png');
+  const symlinkAuth = path.join(workspace, 'link-auth.json');
+  const symlinkEtc = path.join(workspace, 'link-etc-passwd');
+  const kbHardwareDir = path.join(homeDir, 'doc', 'kb', 'knowledge', 'isp', 'hardware');
+  const kbInboxDir = path.join(homeDir, 'doc', 'kb', 'inbox', 'isp');
+  const wsKnowledgeDir = path.join(workspace, 'knowledge', 'isp');
+  const fallbackBaseDir = path.join(homeDir, 'custom-fallback');
+  for (const d of [kbHardwareDir, kbInboxDir, wsKnowledgeDir, fallbackBaseDir]) mkdirp(d);
+  const kbOxFile = path.join(kbHardwareDir, 'ox05b1s.md');
+  const kbSameNameFile = path.join(kbHardwareDir, 'shared.md');
+  const wsSameNameFile = path.join(workspace, 'knowledge', 'isp', 'shared.md');
+  const kbInboxFile = path.join(kbInboxDir, 'draft-note.md');
+  const fallbackOnlyFile = path.join(fallbackBaseDir, 'extra', 'guide.md');
+  mkdirp(path.dirname(fallbackOnlyFile));
+  fs.writeFileSync(kbOxFile, '# KB ox05b1s\nfallback content\n');
+  fs.writeFileSync(kbSameNameFile, '# KB shared\nfrom kb\n');
+  fs.writeFileSync(wsSameNameFile, '# Workspace shared\nfrom workspace\n');
+  fs.writeFileSync(kbInboxFile, '# Inbox draft\ninbox content\n');
+  fs.writeFileSync(fallbackOnlyFile, '# Custom fallback\nextra guide\n');
+
+  fs.writeFileSync(cFile, '#include <stdio.h>\nint main(void) {\n  return 0;\n}\n');
+  fs.writeFileSync(cppFile, 'int add(int a, int b) { return a + b; }\n');
+  fs.writeFileSync(zhMdFile, '# 标题\n\n第3行\n第4行\n<img src=x onerror=alert(1)>\n<script>window.__xss=1</script>\n');
+  fs.writeFileSync(xssHtmlFile, '<!doctype html><html><body><img src=x onerror=alert(1)><script>alert(2)</script><p>safe</p></body></html>');
+  fs.writeFileSync(colonFile, 'literal colon file\n');
+  fs.writeFileSync(relPyFile, 'def f():\n    return 42\n');
+  fs.writeFileSync(envFile, 'SECRET_TOKEN=topsecret\n');
+  fs.writeFileSync(envExampleFile, 'PORT=8002\n');
+  fs.writeFileSync(sshKeyFile, '-----BEGIN OPENSSH PRIVATE KEY-----\n');
+  fs.writeFileSync(nulBinFile, Buffer.from([0x41, 0x42, 0x00, 0x43, 0x44]));
+  fs.writeFileSync(pngFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.symlinkSync(path.join(configDir, 'auth.json'), symlinkAuth);
+  fs.symlinkSync('/etc/passwd', symlinkEtc);
+
+  // Build > 256KB log file (approx 400KB, 6000 lines) to test line_window and head_cap with CC_WEB_PREVIEW_MAX_BYTES=65536
+  const logLines = [];
+  for (let i = 1; i <= 6000; i += 1) {
+    logLines.push(`2026-12-08T08:00:00Z INFO line=${i} payload=${'x'.repeat(30)}`);
+  }
+  fs.writeFileSync(bigLogFile, logLines.join('\n') + '\n');
+
+  const port = await getFreePort();
+  const password = 'FilePreview!234';
+  try {
+    await withServer({
+      PORT: String(port),
+      CC_WEB_PASSWORD: password,
+      CC_WEB_CONFIG_DIR: configDir,
+      CC_WEB_SESSIONS_DIR: sessionsDir,
+      CC_WEB_LOGS_DIR: logsDir,
+      HOME: homeDir,
+      CLAUDE_PATH: MOCK_CLAUDE,
+      CODEX_PATH: MOCK_CODEX,
+      CC_WEB_TRUSTED_PROXIES: '127.0.0.1',
+      CC_WEB_PREVIEW_MAX_BYTES: '65536',
+      CC_WEB_PREVIEW_FALLBACK_BASES: fallbackBaseDir,
+    }, async () => {
+      const { ws, messages, token } = await connectWs(port, password);
+      await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
+      const authHeaders = { Authorization: `Bearer ${token}` };
+
+      // (1) Unauthenticated -> 401; Banned IP -> 403
+      const unauthResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(cFile)}`);
+      assert(unauthResp.status === 401, `Unauthenticated /api/file-preview must return 401 (got ${unauthResp.status})`);
+      assert(unauthResp.headers.get('cache-control') === 'no-store', '401 response must carry Cache-Control: no-store');
+
+      for (let i = 0; i < 3; i += 1) {
+        await new Promise((resolve) => {
+          const bws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { 'X-Forwarded-For': '203.0.113.55' } });
+          bws.on('open', () => bws.send(JSON.stringify({ type: 'auth', password: `bad-${i}` })));
+          bws.on('message', () => { bws.close(); resolve(); });
+          bws.on('error', resolve);
+        });
+      }
+      const bannedResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(cFile)}`, {
+        headers: { ...authHeaders, 'X-Forwarded-For': '203.0.113.55' },
+      });
+      assert(bannedResp.status === 403, `Banned IP /api/file-preview must return 403 (got ${bannedResp.status})`);
+
+      // (2) Normal .c / .cpp / .md (Chinese encoded) / .html / literal colon / relative path / large file window
+      const cResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(`${cFile}:3:5`)}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const cJson = await cResp.json();
+      assert(cResp.status === 200 && cJson.ok && cJson.file.language === 'c' && cJson.file.renderKind === 'code' && cJson.targetLineStart === 3,
+        `C file preview failed: ${JSON.stringify(cJson)}`);
+      assert(cResp.headers.get('cache-control') === 'no-store', '200 response must carry Cache-Control: no-store');
+
+      const cppResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(cppFile)}`, { headers: authHeaders });
+      const cppJson = await cppResp.json();
+      assert(cppResp.status === 200 && cppJson.ok && cppJson.file.language === 'cpp', 'C++ file preview failed');
+
+      const zhUri = `file://${encodeURI(zhMdFile)}#L2-L4`;
+      const mdResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(zhUri)}`, { headers: authHeaders });
+      const mdJson = await mdResp.json();
+      assert(mdResp.status === 200 && mdJson.ok && mdJson.file.language === 'markdown' && mdJson.file.renderKind === 'markdown'
+        && mdJson.targetLineStart === 2 && mdJson.targetLineEnd === 4 && mdJson.content.includes('onerror=alert(1)'),
+      `Chinese encoded .md preview failed: ${JSON.stringify(mdJson)}`);
+
+      const htmlResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(xssHtmlFile)}`, { headers: authHeaders });
+      const htmlJson = await htmlResp.json();
+      assert(htmlResp.status === 200 && htmlJson.ok && htmlJson.file.language === 'xml' && htmlJson.file.renderKind === 'html',
+        'HTML preview metadata failed');
+      assert((htmlResp.headers.get('content-type') || '').includes('application/json'), 'API must serve JSON content-type');
+      assert(!/'unsafe-inline'/.test((htmlResp.headers.get('content-security-policy') || '').split(';').find((d) => d.includes('script-src')) || ''),
+        'API response must carry strict script-src CSP');
+
+      const colonResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(colonFile)}`, { headers: authHeaders });
+      const colonJson = await colonResp.json();
+      assert(colonResp.status === 200 && colonJson.ok && colonJson.content.includes('literal colon file'),
+        'Literal filename containing colon must be opened directly without stripping :12');
+
+      const relResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent('subdir/rel.py:2')}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const relJson = await relResp.json();
+      assert(relResp.status === 200 && relJson.ok && relJson.file.language === 'python' && relJson.targetLineStart === 2,
+        `Relative path with session.cwd failed: ${JSON.stringify(relJson)}`);
+
+      const winResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(bigLogFile)}&lineStart=3000`, { headers: authHeaders });
+      const winJson = await winResp.json();
+      assert(winResp.status === 200 && winJson.ok && winJson.truncated && winJson.truncationReason === 'line_window'
+        && winJson.windowStartLine <= 3000 && winJson.windowEndLine >= 3000 && winJson.content.includes('line=3000 '),
+      `Large file line_window preview failed: ${JSON.stringify({ ...winJson, content: '<omitted>' })}`);
+
+      const headResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(bigLogFile)}`, { headers: authHeaders });
+      const headJson = await headResp.json();
+      assert(headResp.status === 200 && headJson.ok && headJson.truncated && headJson.truncationReason === 'head_cap'
+        && headJson.windowStartLine === 1 && headJson.content.includes('line=1 '),
+      'Large file head_cap preview failed');
+
+      // (3) Sensitive files & symlinks -> 403 FORBIDDEN_PATH; .env.example -> 200
+      for (const forbidden of [
+        path.join(configDir, 'auth.json'),
+        path.join(configDir, 'tokens.json'),
+        envFile,
+        sshKeyFile,
+        '/proc/self/environ',
+        symlinkAuth,
+        symlinkEtc,
+      ]) {
+        const fResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(forbidden)}`, { headers: authHeaders });
+        const fJson = await fResp.json();
+        assert(fResp.status === 403 && fJson.code === 'FORBIDDEN_PATH',
+          `Sensitive path ${forbidden} must return 403 FORBIDDEN_PATH (got ${fResp.status} ${JSON.stringify(fJson)})`);
+      }
+
+      const exampleResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(envExampleFile)}`, { headers: authHeaders });
+      const exampleJson = await exampleResp.json();
+      assert(exampleResp.status === 200 && exampleJson.ok && exampleJson.content.includes('PORT=8002'),
+        '.env.example must be explicitly allowed');
+
+      // (4) Directory -> 400 IS_DIRECTORY; Binary NUL / ext -> 415 BINARY_FILE; Remote -> 400 REMOTE_SESSION_UNSUPPORTED; Missing -> 404
+      const dirResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(subdir)}`, { headers: authHeaders });
+      const dirJson = await dirResp.json();
+      assert(dirResp.status === 400 && dirJson.code === 'IS_DIRECTORY' && dirJson.meta?.resolvedPath === fs.realpathSync(subdir),
+        `Directory must return 400 IS_DIRECTORY (got ${dirResp.status} ${JSON.stringify(dirJson)})`);
+
+      const nulResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(nulBinFile)}`, { headers: authHeaders });
+      const nulJson = await nulResp.json();
+      assert(nulResp.status === 415 && nulJson.code === 'BINARY_FILE' && nulJson.meta?.totalBytes === 5,
+        `NUL binary file must return 415 BINARY_FILE (got ${nulResp.status} ${JSON.stringify(nulJson)})`);
+
+      const pngResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(pngFile)}`, { headers: authHeaders });
+      const pngJson = await pngResp.json();
+      assert(pngResp.status === 415 && pngJson.code === 'BINARY_FILE',
+        `PNG binary extension must return 415 BINARY_FILE (got ${pngResp.status} ${JSON.stringify(pngJson)})`);
+
+      const remoteResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent('/remote/only/foo.c')}&sessionId=${remoteSessionId}`, { headers: authHeaders });
+      const remoteJson = await remoteResp.json();
+      assert(remoteResp.status === 400 && remoteJson.code === 'REMOTE_SESSION_UNSUPPORTED',
+        `Remote session missing file must return 400 REMOTE_SESSION_UNSUPPORTED (got ${remoteResp.status} ${JSON.stringify(remoteJson)})`);
+
+      const missingResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent(path.join(workspace, 'missing.c'))}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const missingJson = await missingResp.json();
+      assert(missingResp.status === 404 && missingJson.code === 'NOT_FOUND',
+        `Missing local file must return 404 NOT_FOUND (got ${missingResp.status} ${JSON.stringify(missingJson)})`);
+      assert(Array.isArray(missingJson.meta?.attemptedPaths) && missingJson.meta.attemptedPaths.includes(path.join(workspace, 'missing.c')),
+        `Missing local file must include attemptedPaths (got ${JSON.stringify(missingJson)})`);
+
+      // (5) Controlled relative-path fallback, cwd priority, sensitive-path termination, and 404 attemptedPaths
+      const kbFallbackResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent('knowledge/isp/hardware/ox05b1s.md')}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const kbFallbackJson = await kbFallbackResp.json();
+      assert(kbFallbackResp.status === 200 && kbFallbackJson.ok && kbFallbackJson.file.resolvedPath === fs.realpathSync(kbOxFile) && kbFallbackJson.content.includes('fallback content'),
+        `Relative knowledge/ path must fall back to $HOME/doc/kb (got ${kbFallbackResp.status} ${JSON.stringify(kbFallbackJson)})`);
+
+      const inboxFallbackResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent('./inbox/isp/draft-note.md')}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const inboxFallbackJson = await inboxFallbackResp.json();
+      assert(inboxFallbackResp.status === 200 && inboxFallbackJson.ok && inboxFallbackJson.file.resolvedPath === fs.realpathSync(kbInboxFile),
+        `Relative ./inbox/ path must fall back to $HOME/doc/kb (got ${inboxFallbackResp.status} ${JSON.stringify(inboxFallbackJson)})`);
+
+      const wsPriorityResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent('knowledge/isp/shared.md')}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const wsPriorityJson = await wsPriorityResp.json();
+      assert(wsPriorityResp.status === 200 && wsPriorityJson.ok && wsPriorityJson.file.resolvedPath === fs.realpathSync(wsSameNameFile) && wsPriorityJson.content.includes('from workspace'),
+        `Workspace file must strictly take precedence over $HOME/doc/kb fallback (got ${JSON.stringify(wsPriorityJson)})`);
+
+      const docKbHomeFallbackResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent('doc/kb/knowledge/isp/hardware/ox05b1s.md')}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const docKbHomeFallbackJson = await docKbHomeFallbackResp.json();
+      assert(docKbHomeFallbackResp.status === 200 && docKbHomeFallbackJson.ok && docKbHomeFallbackJson.file.resolvedPath === fs.realpathSync(kbOxFile),
+        `Relative doc/kb/... path must fall back to $HOME (got ${docKbHomeFallbackResp.status} ${JSON.stringify(docKbHomeFallbackJson)})`);
+
+      const customFallbackResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent('extra/guide.md')}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const customFallbackJson = await customFallbackResp.json();
+      assert(customFallbackResp.status === 200 && customFallbackJson.ok && customFallbackJson.file.resolvedPath === fs.realpathSync(fallbackOnlyFile),
+        `CC_WEB_PREVIEW_FALLBACK_BASES must resolve relative path (got ${customFallbackResp.status} ${JSON.stringify(customFallbackJson)})`);
+
+      const relSensitiveResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent('.ssh/nonexistent_key')}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const relSensitiveJson = await relSensitiveResp.json();
+      assert(relSensitiveResp.status === 403 && relSensitiveJson.code === 'FORBIDDEN_PATH',
+        `Relative path hitting sensitive blacklist in fallback base must immediately return 403 FORBIDDEN_PATH (got ${relSensitiveResp.status} ${JSON.stringify(relSensitiveJson)})`);
+
+      const relMissingResp = await fetch(`http://127.0.0.1:${port}/api/file-preview?path=${encodeURIComponent('knowledge/isp/no-such-file.md')}&sessionId=${localSessionId}`, { headers: authHeaders });
+      const relMissingJson = await relMissingResp.json();
+      assert(relMissingResp.status === 404 && relMissingJson.code === 'NOT_FOUND'
+        && Array.isArray(relMissingJson.meta?.attemptedPaths)
+        && relMissingJson.meta.attemptedPaths.length >= 3
+        && relMissingJson.meta.attemptedPaths[0] === path.join(workspace, 'knowledge/isp/no-such-file.md')
+        && relMissingJson.meta.attemptedPaths.includes(path.join(homeDir, 'doc', 'kb', 'knowledge/isp/no-such-file.md')),
+      `Missing relative knowledge/ path must return 404 with attemptedPaths (got ${relMissingResp.status} ${JSON.stringify(relMissingJson)})`);
+
+      ws.close();
+    });
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+  console.log('File preview API & security checks passed.');
 }
 
 // 会话分组（groups.json + session.group + group_* 协议）。

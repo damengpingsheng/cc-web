@@ -43,7 +43,7 @@ node --check public/app.js   # 前端语法检查
 
 - WebSocket 消息契约：客户端→服务端 31 个 type（含 auth）、服务端→客户端 30 个 type，与 server.js / public/app.js 双向 switch 完整对称
 - Session JSON 结构持久化在 `sessions/*.json`，字段默认值在 `normalizeSession()`（**新增字段必须设默认值**）
-- 附件 API：`POST /api/attachments` + `DELETE /api/attachments/:id`（HTTP 仅此 2 个非静态端点）
+- HTTP API：`POST /api/attachments` + `DELETE /api/attachments/:id` + `GET /api/file-preview`（仅此 3 个非静态 `/api/*` 端点）
 - 斜杠命令：`/clear` `/mode` `/model` `/cost` `/compact` `/init` `/loop` `/github` `/ssh` `/help` 走 `handleSlashCommand`；**`/goal` 走 `handleMessage` 独立路径**（绕过分发器；Claude 透传原生命令，Codex 转换为目标创建/清除提示）
 - 完整契约见 [docs/PROTOCOL.md](./docs/PROTOCOL.md)
 
@@ -74,6 +74,7 @@ node --check public/app.js   # 前端语法检查
 | `lib/auth.js` | ~230 | 鉴权存储工厂（scrypt 哈希 + token 指纹 + 原子撤销） | `createAuthStore` / `hashPassword` / `verifyPassword` / `issueToken` / `loadTokens` / `revokeAllTokens` |
 | `lib/client-ip.js` | ~90 | 客户端 IP 解析（防 XFF 伪造，从右往左跳过可信代理） | `createClientIpResolver` / `resolveClientIP` / `isTrustedProxy` |
 | `lib/codex-rollouts.js` | ~242 | Codex 历史 JSONL 解析 | `parseCodexRolloutLines` / `getCodexRolloutFiles` / `parseCodexRolloutFile` |
+| `lib/file-preview.js` | ~470 | 只读文件预览安全读取与路径解析 | `createFilePreviewReader` / `parseFilePreviewTarget` / `detectLanguageAndRenderKind` |
 | `scripts/regression.js` | ~1179 | 端到端隔离测试 | 顶部模块头含完整覆盖矩阵；新增 `testAuthStoreTokenMigration` / `testXssHardening` / `testWsReconnectPreservesState` / `testRobustnessHardening` / `testClientIpResolution` / `testIpBanEnforcement` / Codex /goal 兼容 + /loop 断言 |
 | `scripts/mock-claude.js` | ~88 | mock Claude CLI | — |
 | `scripts/mock-codex.js` | ~109 | mock Codex CLI | — |

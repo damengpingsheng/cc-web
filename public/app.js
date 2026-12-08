@@ -430,6 +430,24 @@
   const sessionOverviewMatchCount = $('#session-overview-match-count');
   const sessionOverviewFocus = $('#session-overview-focus');
   const sessionOverviewList = $('#session-overview-list');
+  const filePreviewDrawer = $('#file-preview-drawer');
+  const fpResizer = $('#fp-resizer');
+  const fpBackBtn = $('#fp-back-btn');
+  const fpForwardBtn = $('#fp-forward-btn');
+  const fpFilename = $('#fp-filename');
+  const fpLineBadge = $('#fp-line-badge');
+  const fpFilepath = $('#fp-filepath');
+  const fpCopyPathBtn = $('#fp-copy-path-btn');
+  const fpWideBtn = $('#fp-wide-btn');
+  const fpCloseBtn = $('#fp-close-btn');
+  const fpViewSwitch = $('#fp-view-switch');
+  const fpWrapBtn = $('#fp-wrap-btn');
+  const fpGotoForm = $('#fp-goto-form');
+  const fpGotoInput = $('#fp-goto-input');
+  const fpMetaInfo = $('#fp-meta-info');
+  const fpCopyContentBtn = $('#fp-copy-content-btn');
+  const fpBanner = $('#fp-banner');
+  const fpBody = $('#fp-body');
 
   // --- Viewport height fix for mobile browsers ---
   function setVH() {
@@ -2863,6 +2881,7 @@
   }
 
   function resetChatView(agent) {
+    closeFilePreview({ clearHistory: true });
     setCurrentAgent(agent);
     currentSessionId = null;
     syncSessionHistory(null);
@@ -2922,6 +2941,7 @@
     const previousSessionId = currentSessionId;
     const previousAgent = currentAgent;
     if (previousSessionId !== snapshot.sessionId) {
+      closeFilePreview({ clearHistory: true });
       saveComposerDraft(previousAgent, previousSessionId);
     }
     if (isGenerating && !keepGenerating) {
@@ -3716,6 +3736,965 @@
       setCodeBlockWrapMode(wrapper, true);
     });
   }
+
+  // --- File Link Preview (MVP) ---
+  const FP_WIDTH_STORAGE_KEY = 'cc-web-file-preview-width';
+  const FP_WIDTH_MIN = 340;
+  const FP_WIDTH_MAX = 1280;
+  const FP_AUTO_HIGHLIGHT_LIMIT = 262144; // 256 KB
+  const FP_NON_FILE_PROTOCOLS_RE = /^(?:https?|mailto|tel|javascript|data|blob|vscode|vscode-insiders|cursor|conversation|about|chrome|edge|ftp|ftps):/i;
+  const FP_TRAILING_LINE_RE = /^(.*?):(\d+)(?:(?::(\d+))|(?:-(\d+)))?$/;
+  const FP_HASH_LINE_RE = /^L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
+  const FP_KNOWN_TEXT_EXTS = new Set([
+    'c', 'h', 'cpp', 'cc', 'cxx', 'hpp', 'hh', 'hxx',
+    'md', 'markdown', 'html', 'htm', 'svg', 'xml',
+    'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'mts', 'cts',
+    'py', 'sh', 'bash', 'zsh', 'json', 'jsonl', 'css', 'scss', 'less',
+    'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'diff', 'patch',
+    'mk', 'cmake', 'dts', 'dtsi', 'go', 'rs', 'sql', 'java', 'txt', 'log',
+  ]);
+  const FP_KNOWN_TEXT_NAMES = new Set([
+    'makefile', 'gnumakefile', 'cmakelists.txt', 'dockerfile',
+    'readme', 'license', 'changelog', 'updates',
+  ]);
+
+  let fpHistory = [];
+  let fpHistoryIndex = -1;
+  let fpAbortController = null;
+  let fpCurrentData = null;
+  let fpViewMode = 'code'; // 'code' | 'rendered' | 'source'
+  let fpWrapEnabled = true;
+  let fpForceHighlight = false;
+  let fpWideMode = false;
+  let lastPointerDownInFilePreview = false;
+
+  function safeDecodeLinkComponent(value) {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  }
+
+  function resolvePosixRelativePath(baseDir, relPath) {
+    const cleanBase = String(baseDir || '').replace(/\/+$/, '') || '/';
+    const parts = cleanBase.split('/').filter(Boolean);
+    for (const seg of String(relPath || '').split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (parts.length > 0) parts.pop();
+      } else {
+        parts.push(seg);
+      }
+    }
+    return '/' + parts.join('/');
+  }
+
+  function parsePreviewableFileLink(linkTarget, options = {}) {
+    const trimmed = String(linkTarget || '').trim();
+    if (!trimmed || trimmed.includes('\0')) return null;
+
+    if (trimmed.startsWith('#')) {
+      if (!options.allowHashOnly) return null;
+      const slug = safeDecodeLinkComponent(trimmed.slice(1)).trim();
+      return slug ? { kind: 'heading', headingSlug: slug, targetText: trimmed } : null;
+    }
+
+    let working = trimmed;
+    let isFileUrl = false;
+    if (/^file:\/\//i.test(working)) {
+      isFileUrl = true;
+      const afterScheme = working.slice('file://'.length);
+      if (afterScheme.startsWith('/')) {
+        working = afterScheme;
+      } else if (/^localhost\//i.test(afterScheme)) {
+        working = afterScheme.slice('localhost'.length);
+      } else {
+        return null;
+      }
+    } else if (FP_NON_FILE_PROTOCOLS_RE.test(working) || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(working)) {
+      return null;
+    }
+
+    let fragment = '';
+    const hashIdx = working.indexOf('#');
+    if (hashIdx !== -1) {
+      fragment = working.slice(hashIdx + 1);
+      working = working.slice(0, hashIdx);
+    }
+
+    if (isFileUrl) {
+      working = safeDecodeLinkComponent(working);
+    }
+    if (!working || working.includes('\0')) return null;
+
+    let lineStart = null;
+    let lineEnd = null;
+    let headingSlug = '';
+    if (fragment) {
+      const decodedFrag = safeDecodeLinkComponent(fragment).trim();
+      const lineMatch = FP_HASH_LINE_RE.exec(decodedFrag);
+      if (lineMatch) {
+        lineStart = Number.parseInt(lineMatch[1], 10);
+        lineEnd = Number.parseInt(lineMatch[2] || lineMatch[1], 10);
+        if (lineEnd < lineStart) lineEnd = lineStart;
+      } else if (/^\d+$/.test(decodedFrag)) {
+        lineStart = Number.parseInt(decodedFrag, 10);
+        lineEnd = lineStart;
+      } else if (decodedFrag) {
+        headingSlug = decodedFrag;
+      }
+    }
+
+    const trailingMatch = FP_TRAILING_LINE_RE.exec(working);
+    if (trailingMatch && trailingMatch[1]) {
+      working = trailingMatch[1];
+      if (!lineStart) {
+        lineStart = Number.parseInt(trailingMatch[2], 10);
+        lineEnd = Number.parseInt(trailingMatch[4] || trailingMatch[2], 10);
+        if (lineEnd < lineStart) lineEnd = lineStart;
+      }
+    }
+
+    if (!working) return null;
+
+    const hasPathShape = isFileUrl
+      || working.startsWith('/')
+      || working.startsWith('~/')
+      || working.startsWith('./')
+      || working.startsWith('../')
+      || working.includes('/');
+
+    if (!hasPathShape) {
+      const base = working.split('/').pop().toLowerCase();
+      const dotIdx = base.lastIndexOf('.');
+      const ext = dotIdx > 0 ? base.slice(dotIdx + 1) : '';
+      if (!FP_KNOWN_TEXT_EXTS.has(ext) && !FP_KNOWN_TEXT_NAMES.has(base)) {
+        return null;
+      }
+    }
+
+    let resolvedPath = working;
+    if (options.baseDir && !working.startsWith('/') && !working.startsWith('~/')) {
+      resolvedPath = resolvePosixRelativePath(options.baseDir, working);
+    }
+
+    return {
+      kind: 'file',
+      path: resolvedPath,
+      lineStart: Number.isFinite(lineStart) && lineStart > 0 ? lineStart : null,
+      lineEnd: Number.isFinite(lineEnd) && lineEnd > 0 ? lineEnd : null,
+      headingSlug,
+      targetText: trimmed,
+    };
+  }
+
+  function formatLinkPreviewText(parsed, fallbackTarget) {
+    if (!parsed || parsed.kind !== 'file') return fallbackTarget;
+    let out = parsed.path;
+    if (parsed.lineStart) {
+      out += parsed.lineEnd && parsed.lineEnd !== parsed.lineStart
+        ? `:L${parsed.lineStart}-L${parsed.lineEnd}`
+        : `:${parsed.lineStart}`;
+    } else if (parsed.headingSlug) {
+      out += `#${parsed.headingSlug}`;
+    }
+    return out;
+  }
+
+  function decorateFileLinks(container, options = {}) {
+    if (!container) return;
+    const links = container.querySelectorAll('a');
+    links.forEach((anchor) => {
+      if (anchor.dataset.ccFileLinkChecked === '1') return;
+      anchor.dataset.ccFileLinkChecked = '1';
+      const target = anchor.getAttribute(LINK_TARGET_DATA_ATTR) || anchor.getAttribute('href') || '';
+      if (!target) return;
+      if (/^https?:\/\//i.test(target.trim())) {
+        anchor.setAttribute('target', '_blank');
+        anchor.setAttribute('rel', 'noopener noreferrer');
+        return;
+      }
+      const parsed = parsePreviewableFileLink(target, options);
+      if (!parsed) return;
+      if (parsed.kind === 'heading') {
+        anchor.dataset.ccDrawerAnchor = '1';
+        anchor.dataset.ccFileHeading = parsed.headingSlug || '';
+        if (!anchor.hasAttribute('href')) {
+          anchor.setAttribute('tabindex', '0');
+          anchor.setAttribute('role', 'link');
+        }
+        return;
+      }
+      anchor.dataset.ccFileLink = '1';
+      if (!anchor.hasAttribute(LINK_TARGET_DATA_ATTR)) {
+        anchor.setAttribute(LINK_TARGET_DATA_ATTR, target);
+      }
+      if (options.baseDir) {
+        anchor.dataset.ccFileBaseDir = options.baseDir;
+      }
+      if (!anchor.hasAttribute('href')) {
+        anchor.setAttribute('tabindex', '0');
+        anchor.setAttribute('role', 'link');
+      }
+    });
+  }
+
+  function isFilePreviewOpen() {
+    return Boolean(filePreviewDrawer && !filePreviewDrawer.hidden);
+  }
+
+  function formatPreviewBytes(bytes) {
+    const num = Number(bytes);
+    if (!Number.isFinite(num) || num < 0) return '';
+    if (num < 1024) return `${num} B`;
+    if (num < 1048576) return `${(num / 1024).toFixed(1)} KB`;
+    return `${(num / 1048576).toFixed(2)} MB`;
+  }
+
+  function clampFilePreviewWidth(px) {
+    const maxViewport = Math.max(FP_WIDTH_MIN, window.innerWidth - 320);
+    return Math.round(Math.min(FP_WIDTH_MAX, maxViewport, Math.max(FP_WIDTH_MIN, px)));
+  }
+
+  function applyFilePreviewWidth(px, persist) {
+    if (!filePreviewDrawer) return;
+    const width = clampFilePreviewWidth(px);
+    filePreviewDrawer.style.setProperty('--file-preview-width', width + 'px');
+    if (persist) {
+      try { localStorage.setItem(FP_WIDTH_STORAGE_KEY, String(width)); } catch {}
+    }
+  }
+
+  const savedFpWidth = Number(localStorage.getItem(FP_WIDTH_STORAGE_KEY));
+  if (savedFpWidth > 0) applyFilePreviewWidth(savedFpWidth, false);
+
+  function updateFpNavButtons() {
+    if (fpBackBtn) fpBackBtn.disabled = fpHistoryIndex <= 0;
+    if (fpForwardBtn) fpForwardBtn.disabled = fpHistoryIndex < 0 || fpHistoryIndex >= fpHistory.length - 1;
+  }
+
+  function updateFpWrapButton() {
+    if (!fpWrapBtn) return;
+    fpWrapBtn.setAttribute('aria-pressed', String(fpWrapEnabled));
+    fpWrapBtn.textContent = fpWrapEnabled ? '换行: 开' : '换行: 关';
+  }
+
+  function updateFpWideButton() {
+    if (!filePreviewDrawer || !fpWideBtn) return;
+    filePreviewDrawer.classList.toggle('is-wide', fpWideMode);
+    fpWideBtn.textContent = fpWideMode ? '还原' : '加宽';
+    fpWideBtn.setAttribute('aria-pressed', String(fpWideMode));
+  }
+
+  function updateFpLineBadge(lineStart, lineEnd) {
+    if (!fpLineBadge) return;
+    if (!lineStart || lineStart <= 0) {
+      fpLineBadge.hidden = true;
+      fpLineBadge.textContent = '';
+      return;
+    }
+    fpLineBadge.hidden = false;
+    fpLineBadge.textContent = lineEnd && lineEnd !== lineStart
+      ? `L${lineStart}-${lineEnd}`
+      : `L${lineStart}`;
+  }
+
+  function clearFpBanner() {
+    if (!fpBanner) return;
+    fpBanner.hidden = true;
+    fpBanner.replaceChildren();
+  }
+
+  function showFpBanner(text, actionLabel, onAction) {
+    if (!fpBanner) return;
+    fpBanner.replaceChildren();
+    const span = document.createElement('span');
+    span.textContent = text;
+    fpBanner.appendChild(span);
+    if (actionLabel && typeof onAction === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'fp-banner-btn';
+      btn.textContent = actionLabel;
+      btn.addEventListener('click', onAction);
+      fpBanner.appendChild(btn);
+    }
+    fpBanner.hidden = false;
+  }
+
+  function splitHighlightedHtmlByLines(html) {
+    const lines = [];
+    const tagStack = [];
+    let current = '';
+    let idx = 0;
+    while (idx < html.length) {
+      const ch = html[idx];
+      if (ch === '\n') {
+        lines.push(current + '</span>'.repeat(tagStack.length));
+        current = tagStack.join('');
+        idx += 1;
+        continue;
+      }
+      if (ch === '<') {
+        const closeIdx = html.indexOf('>', idx);
+        if (closeIdx !== -1) {
+          const tag = html.slice(idx, closeIdx + 1);
+          if (/^<\/span\s*>/i.test(tag)) {
+            if (tagStack.length > 0) tagStack.pop();
+          } else if (/^<span\b/i.test(tag) && !tag.endsWith('/>')) {
+            tagStack.push(tag);
+          }
+          current += tag;
+          idx = closeIdx + 1;
+          continue;
+        }
+      }
+      current += ch;
+      idx += 1;
+    }
+    lines.push(current + '</span>'.repeat(tagStack.length));
+    return lines;
+  }
+
+  function normalizeHeadingText(text) {
+    return String(text || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s_-]+/gu, '')
+      .replace(/\s+/g, '-');
+  }
+
+  function scrollToPreviewHeading(slug) {
+    if (!fpBody || !slug) return false;
+    const cleanSlug = safeDecodeLinkComponent(String(slug)).replace(/^#/, '').trim();
+    if (!cleanSlug) return false;
+    const normalizedTarget = normalizeHeadingText(cleanSlug);
+    const headings = fpBody.querySelectorAll('h1, h2, h3, h4, h5, h6');
+    let matched = null;
+    for (const h of headings) {
+      const id = (h.getAttribute('id') || '').trim();
+      const text = (h.textContent || '').trim();
+      if (
+        (id && (id === cleanSlug || id.toLowerCase() === cleanSlug.toLowerCase()))
+        || text === cleanSlug
+        || text.toLowerCase() === cleanSlug.toLowerCase()
+        || (normalizedTarget && normalizeHeadingText(text) === normalizedTarget)
+      ) {
+        matched = h;
+        break;
+      }
+    }
+    if (!matched) return false;
+    fpBody.querySelectorAll('.fp-md-heading-hit').forEach((el) => el.classList.remove('fp-md-heading-hit'));
+    matched.classList.add('fp-md-heading-hit');
+    matched.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    return true;
+  }
+
+  function scrollToPreviewLine(lineStart, lineEnd) {
+    if (!fpBody || !lineStart || lineStart <= 0) return false;
+    const effectiveEnd = Math.max(lineStart, lineEnd || lineStart);
+    const rows = fpBody.querySelectorAll('.fp-code-line');
+    let firstTarget = null;
+    rows.forEach((row) => {
+      const ln = Number(row.dataset.line);
+      const hit = ln >= lineStart && ln <= effectiveEnd;
+      row.classList.toggle('is-target', hit);
+      if (hit && !firstTarget) firstTarget = row;
+    });
+    if (firstTarget) {
+      firstTarget.scrollIntoView({ block: 'center' });
+      return true;
+    }
+    return false;
+  }
+
+  function renderFpStatusCard(opts) {
+    if (!fpBody) return;
+    fpBody.replaceChildren();
+    clearFpBanner();
+    const card = document.createElement('div');
+    card.className = 'fp-status-card';
+
+    const badge = document.createElement('div');
+    badge.className = 'fp-status-badge';
+    badge.textContent = opts.badge || '提示';
+    card.appendChild(badge);
+
+    const title = document.createElement('div');
+    title.className = 'fp-status-title';
+    title.textContent = opts.title || '无法预览该目标';
+    card.appendChild(title);
+
+    const msg = document.createElement('div');
+    msg.className = 'fp-status-message';
+    msg.textContent = opts.message || '';
+    card.appendChild(msg);
+
+    if (opts.metaLines && opts.metaLines.length > 0) {
+      const meta = document.createElement('div');
+      meta.className = 'fp-status-meta';
+      meta.textContent = opts.metaLines.join('\n');
+      card.appendChild(meta);
+    }
+
+    if (opts.copyPath) {
+      const actions = document.createElement('div');
+      actions.className = 'fp-status-actions';
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'fp-btn';
+      copyBtn.textContent = opts.copyLabel || '复制路径';
+      copyBtn.addEventListener('click', () => {
+        copyTextToClipboard(opts.copyPath).then((ok) => {
+          copyBtn.textContent = ok ? '已复制' : '复制失败';
+          setTimeout(() => { copyBtn.textContent = opts.copyLabel || '复制路径'; }, 1500);
+        });
+      });
+      actions.appendChild(copyBtn);
+      card.appendChild(actions);
+    }
+
+    fpBody.appendChild(card);
+  }
+
+  function renderFpCodeView(data) {
+    const file = data.file;
+    const normalized = String(data.content || '').replace(/\r\n/g, '\n');
+    const lines = normalized.split('\n');
+    if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+    const startLine = Number(data.windowStartLine) || 1;
+    const lang = file.language || 'plaintext';
+    const canHighlight = lang !== 'plaintext' && typeof hljs !== 'undefined' && Boolean(hljs.getLanguage(lang));
+    const skipHeavyHighlight = !fpForceHighlight && normalized.length > FP_AUTO_HIGHLIGHT_LIMIT;
+
+    let lineHtmlList = null;
+    if (canHighlight && !skipHeavyHighlight) {
+      try {
+        const highlighted = hljs.highlight(lines.join('\n'), { language: lang, ignoreIllegals: true }).value;
+        lineHtmlList = splitHighlightedHtmlByLines(highlighted);
+      } catch {
+        lineHtmlList = null;
+      }
+    }
+
+    const wrapDiv = document.createElement('div');
+    wrapDiv.className = 'fp-code-wrap';
+    const table = document.createElement('table');
+    table.className = 'fp-code-table' + (fpWrapEnabled ? '' : ' fp-wrap-off');
+    const tbody = document.createElement('tbody');
+    const frag = document.createDocumentFragment();
+    const tStart = data.targetLineStart || 0;
+    const tEnd = data.targetLineEnd || tStart;
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const ln = startLine + i;
+      const tr = document.createElement('tr');
+      tr.className = 'fp-code-line' + (tStart > 0 && ln >= tStart && ln <= tEnd ? ' is-target' : '');
+      tr.dataset.line = String(ln);
+
+      const tdNum = document.createElement('td');
+      tdNum.className = 'fp-line-num';
+      tdNum.dataset.line = String(ln);
+      tdNum.textContent = String(ln);
+      tdNum.title = `点击复制 ${file.resolvedPath}:${ln}`;
+
+      const tdCode = document.createElement('td');
+      tdCode.className = 'fp-line-code';
+      const codeEl = document.createElement('code');
+      if (lineHtmlList && lineHtmlList[i] !== undefined) {
+        codeEl.innerHTML = lineHtmlList[i] || ' ';
+      } else {
+        codeEl.textContent = lines[i] || ' ';
+      }
+      tdCode.appendChild(codeEl);
+
+      tr.appendChild(tdNum);
+      tr.appendChild(tdCode);
+      frag.appendChild(tr);
+    }
+
+    tbody.appendChild(frag);
+    table.appendChild(tbody);
+    wrapDiv.appendChild(table);
+    fpBody.replaceChildren(wrapDiv);
+
+    if (skipHeavyHighlight && canHighlight) {
+      showFpBanner(
+        `文本超过 256 KB（${formatPreviewBytes(normalized.length)}），已默认使用快速纯文本模式。`,
+        '启用语法高亮',
+        () => {
+          fpForceHighlight = true;
+          renderCurrentFilePreview();
+        },
+      );
+    }
+
+    if (tStart > 0) {
+      requestAnimationFrame(() => scrollToPreviewLine(tStart, tEnd));
+    }
+  }
+
+  function renderCurrentFilePreview(options = {}) {
+    const data = fpCurrentData;
+    if (!data || !data.file || !fpBody) return;
+    const file = data.file;
+    const isSwitchable = file.renderKind === 'markdown' || file.renderKind === 'html';
+
+    if (fpViewSwitch) {
+      fpViewSwitch.hidden = !isSwitchable;
+      fpViewSwitch.querySelectorAll('.fp-seg-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.fpView === fpViewMode);
+      });
+    }
+    if (fpWrapBtn) {
+      fpWrapBtn.hidden = !(file.renderKind === 'code' || fpViewMode === 'source');
+    }
+    if (fpGotoForm) {
+      fpGotoForm.hidden = !(file.renderKind === 'code' || fpViewMode === 'source');
+    }
+
+    clearFpBanner();
+    if (data.truncationReason === 'line_window') {
+      showFpBanner(
+        `大文件局部窗口预览：第 ${data.windowStartLine}–${data.windowEndLine} 行（总大小 ${formatPreviewBytes(file.totalBytes)}）`,
+      );
+    } else if (data.truncationReason === 'head_cap') {
+      showFpBanner(
+        `大文件截断预览：文件总大小 ${formatPreviewBytes(file.totalBytes)}，仅展示前 ${data.windowEndLine} 行（约 256 KB）`,
+      );
+    }
+
+    if (file.renderKind === 'markdown' && fpViewMode === 'rendered') {
+      const mdBody = document.createElement('div');
+      mdBody.className = 'fp-md-body msg-bubble';
+      mdBody.innerHTML = data.content ? renderMarkdown(data.content) : '<div class="fp-loading">（空文件）</div>';
+      decorateCodeBlocks(mdBody);
+      decorateFileLinks(mdBody, { allowHashOnly: true, baseDir: file.dirPath });
+      fpBody.replaceChildren(mdBody);
+      if (options.headingSlug) {
+        requestAnimationFrame(() => scrollToPreviewHeading(options.headingSlug));
+      }
+      return;
+    }
+
+    if (file.renderKind === 'html' && fpViewMode === 'rendered') {
+      const iframe = document.createElement('iframe');
+      iframe.className = 'fp-html-iframe';
+      iframe.setAttribute('sandbox', '');
+      iframe.srcdoc = data.content || '';
+      fpBody.replaceChildren(iframe);
+      if (fpBanner.hidden) {
+        showFpBanner('静态沙箱渲染模式（脚本已隔离禁用，仅支持排版与样式预览）', '查看源码', () => {
+          fpViewMode = 'source';
+          renderCurrentFilePreview();
+        });
+      }
+      return;
+    }
+
+    renderFpCodeView(data);
+    if (file.renderKind === 'html' && fpViewMode === 'source' && fpBanner.hidden) {
+      showFpBanner('当前为源码视图，可切换至静态沙箱渲染预览效果。', '渲染预览', () => {
+        fpViewMode = 'rendered';
+        renderCurrentFilePreview();
+      });
+    }
+  }
+
+  async function openFilePreview(targetSpec, options = {}) {
+    if (!filePreviewDrawer || !fpBody || !targetSpec || !targetSpec.path) return;
+    const entry = {
+      path: targetSpec.path,
+      lineStart: targetSpec.lineStart || null,
+      lineEnd: targetSpec.lineEnd || targetSpec.lineStart || null,
+      headingSlug: targetSpec.headingSlug || '',
+    };
+
+    if (options.historyAction === 'back') {
+      if (fpHistoryIndex > 0) fpHistoryIndex -= 1;
+    } else if (options.historyAction === 'forward') {
+      if (fpHistoryIndex < fpHistory.length - 1) fpHistoryIndex += 1;
+    } else if (!options.replaceHistory) {
+      const currentEntry = fpHistory[fpHistoryIndex];
+      const sameTarget = currentEntry
+        && currentEntry.path === entry.path
+        && currentEntry.lineStart === entry.lineStart
+        && currentEntry.lineEnd === entry.lineEnd
+        && currentEntry.headingSlug === entry.headingSlug;
+      if (!sameTarget) {
+        fpHistory = fpHistory.slice(0, fpHistoryIndex + 1);
+        fpHistory.push(entry);
+        if (fpHistory.length > 50) {
+          fpHistory.shift();
+        }
+        fpHistoryIndex = fpHistory.length - 1;
+      }
+    }
+    updateFpNavButtons();
+
+    if (fpAbortController) {
+      fpAbortController.abort();
+      fpAbortController = null;
+    }
+    const controller = new AbortController();
+    fpAbortController = controller;
+
+    fpCurrentData = null;
+    fpForceHighlight = false;
+    filePreviewDrawer.hidden = false;
+    updateFpWideButton();
+    updateFpWrapButton();
+
+    const baseName = entry.path.split('/').filter(Boolean).pop() || entry.path;
+    if (fpFilename) fpFilename.textContent = baseName;
+    if (fpFilepath) {
+      fpFilepath.textContent = entry.path;
+      fpFilepath.title = `${entry.path}（点击复制）`;
+    }
+    if (fpMetaInfo) fpMetaInfo.textContent = '';
+    updateFpLineBadge(entry.lineStart, entry.lineEnd);
+    if (fpViewSwitch) fpViewSwitch.hidden = true;
+    clearFpBanner();
+    fpBody.innerHTML = '<div class="fp-loading">正在读取文件内容…</div>';
+
+    try {
+      await ensureAuthenticatedWs();
+      if (controller.signal.aborted) return;
+
+      const params = new URLSearchParams();
+      params.set('path', entry.path);
+      if (currentSessionId) params.set('sessionId', currentSessionId);
+      if (entry.lineStart) params.set('lineStart', String(entry.lineStart));
+      if (entry.lineEnd) params.set('lineEnd', String(entry.lineEnd));
+
+      const resp = await fetch(`/api/file-preview?${params.toString()}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+        },
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+
+      let payload = null;
+      try {
+        payload = await resp.json();
+      } catch {
+        payload = { ok: false, code: 'INVALID_RESPONSE', message: `服务端返回了非 JSON 响应（HTTP ${resp.status}）` };
+      }
+
+      if (!resp.ok || !payload || payload.ok !== true) {
+        const code = payload?.code || `HTTP_${resp.status}`;
+        const meta = payload?.meta || {};
+        const metaLines = [];
+        if (meta.resolvedPath) metaLines.push(`路径: ${meta.resolvedPath}`);
+        if (Array.isArray(meta.attemptedPaths) && meta.attemptedPaths.length > 0) {
+          metaLines.push(`尝试路径: ${meta.attemptedPaths.join(' | ')}`);
+        }
+        if (typeof meta.totalBytes === 'number') metaLines.push(`大小: ${formatPreviewBytes(meta.totalBytes)}`);
+        if (meta.mtime) metaLines.push(`修改时间: ${new Date(meta.mtime).toLocaleString('zh-CN')}`);
+        let badge = '不可预览';
+        let title = '无法打开文件预览';
+        if (code === 'IS_DIRECTORY') { badge = '目录'; title = '目标是一个目录'; }
+        else if (code === 'BINARY_FILE') { badge = '二进制'; title = '不支持预览二进制文件'; }
+        else if (code === 'FORBIDDEN_PATH') { badge = '安全受限'; title = '禁止访问受保护路径'; }
+        else if (code === 'REMOTE_SESSION_UNSUPPORTED') { badge = 'SSH 远程'; title = '暂不支持远程主机文件预览'; }
+        else if (code === 'NOT_FOUND') { badge = '不存在'; title = '文件不存在'; }
+        else if (code === 'UNSUPPORTED_FILE_TYPE') { badge = '特殊文件'; title = '不支持非常规文件'; }
+
+        if (fpFilepath && meta.displayPath) {
+          fpFilepath.textContent = meta.displayPath;
+          fpFilepath.title = `${meta.resolvedPath || entry.path}（点击复制）`;
+        }
+        renderFpStatusCard({
+          badge,
+          title,
+          message: payload?.message || `请求失败（HTTP ${resp.status}）`,
+          metaLines,
+          copyPath: meta.resolvedPath || entry.path,
+          copyLabel: code === 'IS_DIRECTORY' ? '复制目录路径' : '复制路径',
+        });
+        return;
+      }
+
+      fpCurrentData = payload;
+      const file = payload.file;
+      if (fpFilename) fpFilename.textContent = file.name || baseName;
+      if (fpFilepath) {
+        fpFilepath.textContent = file.displayPath || file.resolvedPath;
+        fpFilepath.title = `${file.resolvedPath}（点击复制）`;
+      }
+      if (fpMetaInfo) {
+        fpMetaInfo.textContent = `${formatPreviewBytes(file.totalBytes)} · ${file.language || 'plaintext'}`;
+      }
+      updateFpLineBadge(payload.targetLineStart, payload.targetLineEnd);
+
+      if (file.renderKind === 'markdown') {
+        fpViewMode = payload.targetLineStart ? 'source' : 'rendered';
+      } else if (file.renderKind === 'html') {
+        fpViewMode = payload.targetLineStart ? 'source' : (file.ext === '.svg' ? 'rendered' : 'source');
+      } else {
+        fpViewMode = 'code';
+      }
+
+      renderCurrentFilePreview({ headingSlug: entry.headingSlug });
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      renderFpStatusCard({
+        badge: '加载失败',
+        title: '文件预览请求异常',
+        message: err?.message || '网络或鉴权失败',
+        copyPath: entry.path,
+      });
+    } finally {
+      if (fpAbortController === controller) {
+        fpAbortController = null;
+      }
+    }
+  }
+
+  function closeFilePreview(options = {}) {
+    if (fpAbortController) {
+      fpAbortController.abort();
+      fpAbortController = null;
+    }
+    fpCurrentData = null;
+    if (filePreviewDrawer) filePreviewDrawer.hidden = true;
+    if (fpBody) fpBody.replaceChildren();
+    clearFpBanner();
+    if (options.clearHistory) {
+      fpHistory = [];
+      fpHistoryIndex = -1;
+      updateFpNavButtons();
+    }
+  }
+
+  // Drawer UI listeners
+  fpCloseBtn?.addEventListener('click', () => closeFilePreview());
+  fpBackBtn?.addEventListener('click', () => {
+    if (fpHistoryIndex > 0) {
+      openFilePreview(fpHistory[fpHistoryIndex - 1], { historyAction: 'back' });
+    }
+  });
+  fpForwardBtn?.addEventListener('click', () => {
+    if (fpHistoryIndex >= 0 && fpHistoryIndex < fpHistory.length - 1) {
+      openFilePreview(fpHistory[fpHistoryIndex + 1], { historyAction: 'forward' });
+    }
+  });
+  fpWideBtn?.addEventListener('click', () => {
+    fpWideMode = !fpWideMode;
+    updateFpWideButton();
+  });
+  fpWrapBtn?.addEventListener('click', () => {
+    fpWrapEnabled = !fpWrapEnabled;
+    updateFpWrapButton();
+    const table = fpBody?.querySelector('.fp-code-table');
+    if (table) table.classList.toggle('fp-wrap-off', !fpWrapEnabled);
+  });
+  fpViewSwitch?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-fp-view]');
+    if (!btn || !fpCurrentData) return;
+    const nextView = btn.dataset.fpView;
+    if (nextView === fpViewMode) return;
+    fpViewMode = nextView;
+    renderCurrentFilePreview();
+  });
+
+  function copyPreviewFilePath(btn) {
+    const pathToCopy = fpCurrentData?.file?.resolvedPath || fpHistory[fpHistoryIndex]?.path || '';
+    if (!pathToCopy) return;
+    copyTextToClipboard(pathToCopy).then((ok) => {
+      if (btn) {
+        const prev = btn.textContent;
+        btn.textContent = ok ? '已复制' : '失败';
+        setTimeout(() => { btn.textContent = prev; }, 1500);
+      } else {
+        showToast(ok ? '已复制文件路径' : '复制失败，请手动选中');
+      }
+    });
+  }
+  fpCopyPathBtn?.addEventListener('click', () => copyPreviewFilePath(fpCopyPathBtn));
+  fpFilepath?.addEventListener('click', () => copyPreviewFilePath(null));
+
+  fpCopyContentBtn?.addEventListener('click', () => {
+    const text = fpCurrentData?.content;
+    if (typeof text !== 'string') return;
+    copyTextToClipboard(text).then((ok) => {
+      const prev = fpCopyContentBtn.textContent;
+      fpCopyContentBtn.textContent = ok ? '已复制' : '失败';
+      setTimeout(() => { fpCopyContentBtn.textContent = prev; }, 1500);
+    });
+  });
+
+  fpGotoForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!fpGotoInput || !fpCurrentData) return;
+    const cleaned = fpGotoInput.value.trim().replace(/^[:#Ll]+/, '');
+    const match = cleaned.match(/^(\d+)(?:-[Ll]?(\d+))?$/);
+    if (!match) return;
+    const start = Number.parseInt(match[1], 10);
+    const end = Number.parseInt(match[2] || match[1], 10);
+    if (!Number.isFinite(start) || start <= 0) return;
+    const winStart = Number(fpCurrentData.windowStartLine) || 1;
+    const winEnd = Number(fpCurrentData.windowEndLine) || winStart;
+    if (fpCurrentData.truncated && (start < winStart || start > winEnd)) {
+      openFilePreview({
+        path: fpCurrentData.file.resolvedPath,
+        lineStart: start,
+        lineEnd: end < start ? start : end,
+      });
+      return;
+    }
+    fpCurrentData.targetLineStart = start;
+    fpCurrentData.targetLineEnd = end < start ? start : end;
+    updateFpLineBadge(start, fpCurrentData.targetLineEnd);
+    if (fpCurrentData.file.renderKind === 'markdown' || fpCurrentData.file.renderKind === 'html') {
+      if (fpViewMode !== 'source') {
+        fpViewMode = 'source';
+        renderCurrentFilePreview();
+        return;
+      }
+    }
+    scrollToPreviewLine(start, fpCurrentData.targetLineEnd);
+  });
+
+  // Left-edge drag resizer for file preview drawer (reuses #drag-shield)
+  if (fpResizer && filePreviewDrawer) {
+    let fpResizing = false;
+    let fpStartX = 0;
+    let fpStartW = 0;
+    let fpPendingW = null;
+    let fpResizeRaf = 0;
+
+    function flushFpResize() {
+      fpResizeRaf = 0;
+      if (fpPendingW === null) return;
+      applyFilePreviewWidth(fpPendingW, true);
+      fpPendingW = null;
+    }
+    function onFpResizeMove(e) {
+      if (!fpResizing) return;
+      fpPendingW = fpStartW + (fpStartX - e.clientX);
+      if (!fpResizeRaf) fpResizeRaf = requestAnimationFrame(flushFpResize);
+      e.preventDefault();
+    }
+    function onFpResizeEnd() {
+      if (!fpResizing) return;
+      fpResizing = false;
+      if (fpResizeRaf) { cancelAnimationFrame(fpResizeRaf); fpResizeRaf = 0; }
+      if (fpPendingW !== null) {
+        const w = fpPendingW;
+        fpPendingW = null;
+        applyFilePreviewWidth(w, true);
+      }
+      fpResizer.classList.remove('dragging');
+      if (dragShield) dragShield.hidden = true;
+      window.removeEventListener('pointermove', onFpResizeMove);
+      window.removeEventListener('pointerup', onFpResizeEnd);
+      window.removeEventListener('pointercancel', onFpResizeEnd);
+      window.removeEventListener('blur', onFpResizeEnd);
+    }
+    fpResizer.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      fpResizing = true;
+      fpStartX = e.clientX;
+      fpStartW = filePreviewDrawer.getBoundingClientRect().width;
+      fpWideMode = false;
+      updateFpWideButton();
+      fpResizer.classList.add('dragging');
+      if (dragShield) dragShield.hidden = false;
+      window.addEventListener('pointermove', onFpResizeMove);
+      window.addEventListener('pointerup', onFpResizeEnd);
+      window.addEventListener('pointercancel', onFpResizeEnd);
+      window.addEventListener('blur', onFpResizeEnd);
+      e.preventDefault();
+    });
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    lastPointerDownInFilePreview = Boolean(filePreviewDrawer && !filePreviewDrawer.hidden && filePreviewDrawer.contains(e.target));
+  }, true);
+
+  function handleFilePreviewDelegatedActivation(e, container, options = {}) {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    if (e.type === 'click') {
+      if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    } else if (e.type === 'keydown') {
+      if (e.key !== 'Enter') return;
+    }
+
+    if (options.inDrawer) {
+      const lineCell = target.closest('.fp-line-num');
+      if (lineCell && container.contains(lineCell) && e.type === 'click' && fpCurrentData?.file?.resolvedPath) {
+        const ln = Number(lineCell.dataset.line);
+        if (Number.isFinite(ln) && ln > 0) {
+          fpCurrentData.targetLineStart = ln;
+          fpCurrentData.targetLineEnd = ln;
+          updateFpLineBadge(ln, ln);
+          scrollToPreviewLine(ln, ln);
+          copyTextToClipboard(`${fpCurrentData.file.resolvedPath}:${ln}`).then((ok) => {
+            showToast(ok ? `已复制 ${fpCurrentData.file.name}:${ln}` : '复制失败，请手动选中');
+          });
+        }
+        return;
+      }
+    }
+
+    const link = target.closest('a[data-cc-file-link="1"], a[data-cc-drawer-anchor="1"]');
+    if (!link || !container.contains(link)) return;
+    if (e.type === 'keydown' && link.hasAttribute('href') && link.dataset.ccFileLink !== '1') return;
+
+    if (e.type === 'click') {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+        if ((sel.anchorNode && link.contains(sel.anchorNode)) || (sel.focusNode && link.contains(sel.focusNode))) {
+          return;
+        }
+      }
+    }
+
+    if (link.dataset.ccDrawerAnchor === '1') {
+      e.preventDefault();
+      scrollToPreviewHeading(link.dataset.ccFileHeading || '');
+      return;
+    }
+
+    const linkTarget = link.getAttribute(LINK_TARGET_DATA_ATTR) || link.getAttribute('href') || '';
+    const parsed = parsePreviewableFileLink(linkTarget, {
+      baseDir: link.dataset.ccFileBaseDir || '',
+    });
+    if (!parsed || parsed.kind !== 'file') return;
+    e.preventDefault();
+    openFilePreview(parsed);
+  }
+
+  messagesDiv?.addEventListener('click', (e) => handleFilePreviewDelegatedActivation(e, messagesDiv));
+  messagesDiv?.addEventListener('keydown', (e) => handleFilePreviewDelegatedActivation(e, messagesDiv));
+  fpBody?.addEventListener('click', (e) => handleFilePreviewDelegatedActivation(e, fpBody, { inDrawer: true }));
+  fpBody?.addEventListener('keydown', (e) => handleFilePreviewDelegatedActivation(e, fpBody, { inDrawer: true }));
+
+  function hasTopLayerOverlayOpen() {
+    if (document.getElementById('settings-overlay')) return true;
+    if (document.querySelector('.settings-subpage-overlay')) return true;
+    if (document.getElementById('option-picker')) return true;
+    if (document.querySelector('.modal-overlay')) return true;
+    if (document.getElementById('force-change-overlay')) return true;
+    if (sessionTitleAudit && !sessionTitleAudit.hidden) return true;
+    if (sessionOverviewOpen) return true;
+    if (searchBar && !searchBar.hidden && searchBar.contains(document.activeElement)) return true;
+    return false;
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!isFilePreviewOpen()) return;
+    if (hasTopLayerOverlayOpen()) return;
+    e.preventDefault();
+    closeFilePreview();
+  });
 
   // --- WebSocket ---
   function connect() {
@@ -5019,6 +5998,7 @@
       textDiv.insertBefore(tpl.content, st.tail);
       st.committed = text.slice(0, cut);
       decorateCodeBlocks(textDiv);
+      decorateFileLinks(textDiv);
     }
     const tailText = text.slice(st.committed.length);
     // 流式尾巴会整段重建。先记住每块当前 Wrap 状态，装饰完再恢复，
@@ -5028,6 +6008,7 @@
     st.tail.innerHTML = tailText ? renderMarkdown(tailText) : '';
     if (tailText) {
       decorateCodeBlocks(st.tail);
+      decorateFileLinks(st.tail);
       const wrappers = st.tail.querySelectorAll('.code-block-wrapper');
       if (wrappers.length === wrapStates.length) wrappers.forEach((wrapper, index) => {
         if (wrapStates[index]) setCodeBlockWrapMode(wrapper, false);
@@ -5066,13 +6047,18 @@
     preview.textContent = '';
   }
 
-  function showLinkTargetPreview(link) {
+  function showLinkTargetPreview(link, isFileLink) {
     const target = link.getAttribute(LINK_TARGET_DATA_ATTR);
     if (!target) return;
     let displayTarget = target;
-    try {
-      displayTarget = decodeURI(target);
-    } catch {}
+    if (isFileLink) {
+      const parsed = parsePreviewableFileLink(target, { baseDir: link.dataset.ccFileBaseDir || '' });
+      displayTarget = formatLinkPreviewText(parsed, target);
+    } else {
+      try {
+        displayTarget = decodeURI(target);
+      } catch {}
+    }
     let preview = document.getElementById('cc-link-target-preview');
     if (!preview) {
       preview = document.createElement('div');
@@ -5089,9 +6075,12 @@
   document.addEventListener('pointerover', (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
-    const link = target.closest(`.msg-bubble a[${LINK_TARGET_DATA_ATTR}]`);
-    if (link && !link.hasAttribute('href')) showLinkTargetPreview(link);
-    else hideLinkTargetPreview();
+    const link = target.closest(`.msg-bubble a[${LINK_TARGET_DATA_ATTR}], .fp-md-body a[${LINK_TARGET_DATA_ATTR}]`);
+    if (link && (!link.hasAttribute('href') || link.dataset.ccFileLink === '1')) {
+      showLinkTargetPreview(link, link.dataset.ccFileLink === '1');
+    } else {
+      hideLinkTargetPreview();
+    }
   });
 
   document.addEventListener('pointerout', (event) => {
@@ -5335,7 +6324,10 @@
       }
     } else {
       bubble.innerHTML = content ? renderMarkdown(content) : '';
-      if (content) decorateCodeBlocks(bubble);
+      if (content) {
+        decorateCodeBlocks(bubble);
+        decorateFileLinks(bubble);
+      }
       if (attachments.length > 0) {
         bubble.insertAdjacentHTML('beforeend', renderAttachmentLabels(attachments));
       }
@@ -5532,6 +6524,8 @@
     const body = document.createElement('div');
     body.className = 'compact-summary-body';
     body.innerHTML = renderMarkdown(m.content || '');
+    decorateCodeBlocks(body);
+    decorateFileLinks(body);
     details.appendChild(body);
 
     div.appendChild(details);
@@ -5554,6 +6548,7 @@
           textDiv.innerHTML = renderMarkdown(segment.content);
           bubble.appendChild(textDiv);
           decorateCodeBlocks(textDiv);
+          decorateFileLinks(textDiv);
           return;
         }
         const toolCards = (segment.toolCalls || []).map((tc) => {
@@ -6519,6 +7514,13 @@
   document.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
     if (e.key !== 'f' && e.key !== 'F') return;
+    if (isFilePreviewOpen()) {
+      const activeInDrawer = filePreviewDrawer.contains(document.activeElement);
+      const hoveredInDrawer = filePreviewDrawer.matches(':hover');
+      if (activeInDrawer || lastPointerDownInFilePreview || hoveredInDrawer) {
+        return;
+      }
+    }
     if (!searchBar || !messagesDiv.querySelector('.msg')) return;  // 空会话让给原生查找
     e.preventDefault();
     openMsgSearch();
@@ -6710,7 +7712,10 @@
       content.className = 'tool-call-content reasoning';
       const text = stringifyToolValue(effectiveResult || effectiveInput);
       content.innerHTML = text ? renderMarkdown(text) : '<div class="tool-call-empty">暂无推理内容</div>';
-      if (text) decorateCodeBlocks(content);
+      if (text) {
+        decorateCodeBlocks(content);
+        decorateFileLinks(content);
+      }
       return content;
     }
 
