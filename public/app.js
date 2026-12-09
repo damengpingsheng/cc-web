@@ -1076,7 +1076,13 @@
   function getLastSessionForAgent(agent) {
     // 本页记录优先（sessionStorage 按标签页隔离）：其他标签页打开同侧会话时，
     // 不带偏本页刷新后的落点；本页无记录（新开标签页）时回退到全局最后一次打开的会话
-    return sessionStorage.getItem(getAgentSessionStorageKey(agent)) || localStorage.getItem(getAgentSessionStorageKey(agent));
+    const key = getAgentSessionStorageKey(agent);
+    const own = sessionStorage.getItem(key);
+    const shared = localStorage.getItem(key);
+    // 复制标签页会把 sessionStorage 一起带过来，里面可能还留着已删除的旧会话 id。
+    // 列表已加载时跳过失效 id，否则切 agent 会找不到会话、停在欢迎页。
+    const valid = (id) => (id && getSessionMeta(id) ? id : '');
+    return valid(own) || valid(shared) || own || shared || '';
   }
 
   function setLastSessionForAgent(agent, sessionId) {
