@@ -14,7 +14,7 @@
 | `model.json` | Claude 模型模板 + 当前活动模板 |
 | `codex.json` | Codex profiles（API key、模型、自定义 CODEX_HOME） |
 | `dev.json` | GitHub token/repos + SSH hosts + Cloudflare API token/zones（供 `/github`、`/ssh`、`/cf` 使用） |
-| `llmproxy-usage.json` | llmproxy 个人用量统计：`endUser`、`monthlyQuotaUsd`、`timezone`、`historyStart`；`baseUrl` 仅作未设置 `LLMPROXY_BASE_URL` 时的兼容回退。凭据只读取 `LLMPROXY_API_KEY`；不会下发前端 |
+| `llmproxy-usage.json` | llmproxy 个人用量统计：`endUser`、`monthlyQuotaUsd`、`timezone`、`historyStart`、`monthlyStart`；`baseUrl` 仅作未设置 `LLMPROXY_BASE_URL` 时的兼容回退。`monthlyStart` 用于对齐网关高阶额度看板的起算量，可写单个时间字符串（对所有模型生效），或 `{ "模型通配符": "时间" }` 映射（按 provider 前缀去掉后的模型名匹配，先匹配先生效）；时间按 `timezone` 解释，起算点之前的消费仍计入今日和历史，但不计入本月。凭据只读取 `LLMPROXY_API_KEY`；不会下发前端 |
 | `apirouter-usage.json` | APIRouter 模型 key 用量统计：`enabled`、`timezone`；`baseUrl` 仅作未设置 `APIROUTER_BASE_URL` 时的兼容回退。仅调用模型 key 可访问的 `/api/usage/token/` 与 `/api/log/token`，不依赖控制台 access token；不会下发前端 |
 
 `dev.json` schema（cloudflare 块，token 下发前端时经 `maskSecret` 掩码，保存时 `****` 值保留旧 token；zones 整体替换、`name` 必填、`id` 自动生成 `z_` + 8 位 hex）：

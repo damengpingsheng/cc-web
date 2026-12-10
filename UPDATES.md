@@ -94,6 +94,8 @@ npm start            # 依赖已随包提供，无需 npm install
 - llmproxy 个人本月额度胶囊：按 `end_user` 聚合今日、本月与历史消费及 Token，默认 $2000 额度、进度条与明细（11-11）
 - llmproxy 用量明细支持按模型拆分调用次数、消费和 Token（11-13）
 - llmproxy 明细的今日、本月、历史各显示「高阶模型费用」，汇总 `gpt-*-astra`、`claude-fable-*`、`claude-opus-*`、`gemini-4-carbon` 的消费（12-04）
+- llmproxy 本月明细支持按模型配置起算时间，用于对齐网关高阶额度看板的「起算量」；本月分组会显示当前生效的起算规则（12-10）
+- llmproxy 胶囊进度条改为按本月高阶模型消费计算，额度对齐网关高阶额度看板（12-10）
 - llmproxy 与 APIRouter 胶囊左键单击后固定悬浮框，点击胶囊外区域才关闭（12-04）
 - llmproxy 与 APIRouter 悬浮框内文字可选中复制（12-04）
 - APIRouter 用量面板（11-13）

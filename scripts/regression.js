@@ -445,6 +445,64 @@ async function testLlmproxyUsage() {
   assert(payload.remainingUsd === 1990 && payload.usedPercent === 0.5, 'llmproxy quota calculations are incorrect');
   assert(payload.endUser === 'huxiaojie' && payload.authToken === undefined, 'llmproxy response must expose end_user without exposing the API key');
 
+  const startRows = [
+    { request_id: 'start-1', startTime: '2026-11-09T16:30:00.000Z', model: 'openai/gpt-6-astra', spend: 1 },
+    { request_id: 'start-2', startTime: '2026-11-09T18:30:00.000Z', model: 'openai/gpt-6-astra', spend: 2 },
+    { request_id: 'start-3', startTime: '2026-11-09T16:30:00.000Z', model: 'openai/gpt-6.2-sol', spend: 5 },
+  ];
+  const startCollector = createUsageCollector({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ data: startRows, total_pages: 1, total_is_capped: false }) }),
+    cacheTtlMs: 0,
+    nowProvider: () => new Date('2026-11-10T08:50:00Z'),
+  });
+  const startPayload = await startCollector.refresh({
+    enabled: true, baseUrl: 'https://llmproxy.example', authToken: 'test-token', endUser: 'huxiaojie',
+    monthlyQuotaUsd: 2000, timezone: 'Asia/Shanghai', historyStart: '2000-01-01',
+    monthlyStart: { 'gpt-*-astra': '2026-11-10 02:00' },
+  });
+  assert(startPayload.monthToDate.spend === 7, 'llmproxy monthlyStart must exclude matching rows before the start');
+  assert(startPayload.history.spend === 8 && startPayload.today.spend === 8, 'llmproxy monthlyStart must not affect history or today');
+  assert(startPayload.monthlyStart?.[0]?.match === 'gpt-*-astra' && startPayload.monthlyStart?.[0]?.start === '2026-11-10 02:00',
+    'llmproxy payload must expose the effective monthlyStart rules');
+
+  const rebuildRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-llmproxy-start-'));
+  const rebuildPath = path.join(rebuildRoot, 'usage.json');
+  const rebuildRows = [
+    { request_id: 'rebuild-1', startTime: '2026-11-09T20:00:00.000Z', model: 'anthropic/claude-opus-5-5', spend: 5 },
+    { request_id: 'rebuild-2', startTime: '2026-11-10T08:40:00.000Z', model: 'anthropic/claude-opus-5-5', spend: 2 },
+  ];
+  const rebuildFetch = async (url) => {
+    const parsed = new URL(url);
+    const start = Date.parse(`${parsed.searchParams.get('start_date').replace(' ', 'T')}Z`);
+    const end = Date.parse(`${parsed.searchParams.get('end_date').replace(' ', 'T')}Z`);
+    const data = rebuildRows.filter((row) => {
+      const at = Date.parse(row.startTime);
+      return at >= start && at <= end;
+    });
+    return { ok: true, json: async () => ({ data, total_pages: 1, total_is_capped: false }) };
+  };
+  const rebuildBase = {
+    enabled: true, baseUrl: 'https://llmproxy.example', authToken: 'test-token', endUser: 'huxiaojie',
+    monthlyQuotaUsd: 2000, timezone: 'Asia/Shanghai', historyStart: '2000-01-01',
+  };
+  const beforeRebuild = createUsageCollector({
+    fetchImpl: rebuildFetch, cacheTtlMs: 0, snapshotPath: rebuildPath,
+    nowProvider: () => new Date('2026-11-10T08:50:00Z'),
+  });
+  const beforeRebuildPayload = await beforeRebuild.refresh(rebuildBase);
+  assert(beforeRebuildPayload.monthToDate.spend === 7, 'llmproxy snapshot fixture must start with the full month');
+  const afterRebuild = createUsageCollector({
+    fetchImpl: rebuildFetch, cacheTtlMs: 0, snapshotPath: rebuildPath,
+    nowProvider: () => new Date('2026-11-10T08:50:00Z'),
+  });
+  const afterRebuildPayload = await afterRebuild.refresh({
+    ...rebuildBase,
+    monthlyStart: { 'claude-*': '2026-11-10 05:00' },
+  });
+  assert(afterRebuildPayload.monthToDate.spend === 2 && afterRebuildPayload.history.spend === 7,
+    'changing monthlyStart must rebuild the month bucket without touching history');
+  fs.rmSync(rebuildRoot, { recursive: true, force: true });
+
   let retryFetches = 0;
   const retryCollector = createUsageCollector({
     fetchImpl: async () => {

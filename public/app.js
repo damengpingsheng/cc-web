@@ -382,6 +382,7 @@
   const llmproxyUsageHistory = $('#llmproxy-usage-history');
   const llmproxyUsageTodayHighTier = $('#llmproxy-usage-today-high-tier');
   const llmproxyUsageMonthHighTier = $('#llmproxy-usage-month-high-tier');
+  const llmproxyUsageMonthStart = $('#llmproxy-usage-month-start');
   const llmproxyUsageHistoryHighTier = $('#llmproxy-usage-history-high-tier');
   const llmproxyUsageTodayModels = $('#llmproxy-usage-today-models');
   const llmproxyUsageMonthModels = $('#llmproxy-usage-month-models');
@@ -3344,10 +3345,14 @@
       setHighTierSpend(llmproxyUsageTodayHighTier, null);
       setHighTierSpend(llmproxyUsageMonthHighTier, null);
       setHighTierSpend(llmproxyUsageHistoryHighTier, null);
+      if (llmproxyUsageMonthStart) {
+        llmproxyUsageMonthStart.textContent = '';
+        llmproxyUsageMonthStart.removeAttribute('title');
+      }
       llmproxyUsageUpdated.textContent = formatUsageUpdated(msg?.updatedAt);
       return;
     }
-    const used = Number(msg.monthToDate?.spend) || 0;
+    const used = highTierModelSpend(msg.monthToDate?.models) ?? 0;
     const quota = Number(msg.monthlyQuotaUsd) || 0;
     const remaining = quota - used;
     const percent = quota > 0 ? (used / quota) * 100 : 0;
@@ -3359,7 +3364,7 @@
     llmproxyUsageFill.style.width = `${Math.min(100, Math.max(0, percent))}%`;
     llmproxyUsage.setAttribute(
       'aria-label',
-      `llmproxy本月额度，已使用 ${percent.toFixed(1)}%，${formatUsageUsd(used)} / ${formatUsageUsd(quota)}`,
+      `llmproxy本月高阶额度，已使用 ${percent.toFixed(1)}%，${formatUsageUsd(used)} / ${formatUsageUsd(quota)}`,
     );
     if (percent >= 100) llmproxyUsage.classList.add('over-budget');
     else if (percent >= 90) llmproxyUsage.classList.add('warning');
@@ -3374,6 +3379,18 @@
     setHighTierSpend(llmproxyUsageTodayHighTier, msg.today?.models);
     setHighTierSpend(llmproxyUsageMonthHighTier, msg.monthToDate?.models);
     setHighTierSpend(llmproxyUsageHistoryHighTier, msg.history?.models);
+    if (llmproxyUsageMonthStart) {
+      const monthlyStart = Array.isArray(msg.monthlyStart) ? msg.monthlyStart : [];
+      const startText = monthlyStart.length
+        ? `起算：${[...new Set(monthlyStart.map((rule) => rule.start))].join(' / ')}`
+        : '';
+      llmproxyUsageMonthStart.textContent = startText;
+      if (startText) {
+        llmproxyUsageMonthStart.title = monthlyStart.map((rule) => `${rule.match} ${rule.start}`).join(' · ');
+      } else {
+        llmproxyUsageMonthStart.removeAttribute('title');
+      }
+    }
     llmproxyUsageUpdated.textContent = [
       formatUsageUpdated(msg.updatedAt),
       msg.stale ? (msg.warning || '刷新失败，显示上次成功数据') : (msg.endUser || ''),
