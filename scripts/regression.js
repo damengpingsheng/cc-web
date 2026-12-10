@@ -795,6 +795,8 @@ function testGatewayEnv() {
     'export APIROUTER_API_KEY="apirouter-key"',
     'export LLMPROXY_BASE_URL="https://llmproxy.example/v1"',
     'export LLMPROXY_API_KEY="llmproxy-key"',
+    'export MM_MAGPIE_BASE_URL="https://mm.example/v1"',
+    'export MM_MAGPIE_API_KEY="mm-magpie-key"',
     'export OPENAI_BASE_URL="$LLMPROXY_BASE_URL"',
     'export OPENAI_API_KEY="${LLMPROXY_API_KEY}"',
   ].join('\n'));
@@ -807,6 +809,8 @@ function testGatewayEnv() {
     'export APIROUTER_API_KEY="apirouter-key"',
     'export LLMPROXY_BASE_URL="https://llmproxy.example/v1"',
     'export LLMPROXY_API_KEY="llmproxy-key"',
+    'export MM_MAGPIE_BASE_URL="https://mm.example/v1"',
+    'export MM_MAGPIE_API_KEY="mm-magpie-key"',
     'export OPENAI_BASE_URL="https://openai.example/v1"',
     'export OPENAI_API_KEY="openai-key"',
   ].join('\n'));
@@ -819,6 +823,10 @@ function testGatewayEnv() {
     baseUrl: 'https://llmproxy.example/v1',
     apiKey: 'llmproxy-key',
   }), 'llmproxy runtime must use only LLMPROXY_* variables');
+  assert(JSON.stringify(resolver.resolveGateway('mm_magpie')) === JSON.stringify({
+    baseUrl: 'https://mm.example/v1',
+    apiKey: 'mm-magpie-key',
+  }), 'MM Magpie runtime must use only MM_MAGPIE_* variables');
   const apiUsage = resolver.loadUsageConfig({ baseUrl: 'https://legacy-api.example' }, 'APIROUTER', {});
   const llmUsage = resolver.loadUsageConfig({ baseUrl: 'https://legacy-llm.example' }, 'LLMPROXY', {});
   assert(apiUsage.baseUrl === 'https://apirouter.example' && apiUsage.authToken === 'apirouter-key', 'APIRouter usage must strip /v1 and use its own key');
@@ -842,6 +850,8 @@ function testGatewayEnv() {
   assert(scopedResolver.resolveAnthropicGateway('apirouter').authToken === 'apirouter-anthropic-token', 'APIRouter Anthropic runtime must combine base URL and token from separate env files');
   assert(scopedResolver.resolveAnthropicGateway('llmproxy').baseUrl === 'https://llmproxy.example', 'llmproxy must use LLMPROXY_BASE_URL without /v1 for Anthropic');
   assert(scopedResolver.resolveAnthropicGateway('llmproxy').authToken === 'llmproxy-anthropic-token', 'llmproxy Anthropic runtime must keep its token isolated');
+  assert(scopedResolver.resolveAnthropicGateway('mm_magpie').baseUrl === 'https://mm.example', 'MM Magpie Anthropic runtime must strip /v1 from its own base URL');
+  assert(scopedResolver.resolveAnthropicGateway('mm_magpie').authToken === 'mm-magpie-key', 'MM Magpie Anthropic runtime must use its own key');
   console.log('Gateway environment checks passed.');
 }
 
@@ -851,6 +861,7 @@ function testGatewayRouting() {
     ['proxy-llmproxy', 'proxy', 'llmproxy'],
     ['direct-apirouter', 'direct', 'apirouter'],
     ['direct-llmproxy', 'direct', 'llmproxy'],
+    ['direct-mm_magpie', 'direct', 'mm_magpie'],
   ];
   for (const [id, transport, upstream] of expected) {
     assert(JSON.stringify(gatewayParts(id)) === JSON.stringify({ gateway: id, transport, upstream }), `Route ${id} must split correctly`);
@@ -887,10 +898,14 @@ function testCodexGatewayHeaderCases() {
     },
     resolveCodexGatewayEnv: (upstream) => upstream === 'llmproxy'
       ? { baseUrl: 'https://llmproxy.example/v1', apiKey: 'llmproxy-key' }
-      : { baseUrl: 'https://apirouter.example/v1', apiKey: 'apirouter-key' },
+      : upstream === 'mm_magpie'
+        ? { baseUrl: 'https://mm.example/v1', apiKey: 'mm-magpie-key' }
+        : { baseUrl: 'https://apirouter.example/v1', apiKey: 'apirouter-key' },
     resolveAnthropicGateway: (upstream) => upstream === 'llmproxy'
       ? { baseUrl: 'https://llmproxy.example', authToken: 'llmproxy-token' }
-      : { baseUrl: 'https://apirouter.example', authToken: 'apirouter-token' },
+      : upstream === 'mm_magpie'
+        ? { baseUrl: 'https://mm.example', authToken: 'mm-magpie-token' }
+        : { baseUrl: 'https://apirouter.example', authToken: 'apirouter-token' },
     codexProxyBaseUrl: () => 'http://127.0.0.1:8799',
     gatewayParts,
     CLAUDE_PATH: '', CODEX_PATH: '', MODEL_MAP: {},
@@ -943,6 +958,14 @@ function testCodexGatewayHeaderCases() {
   assert(directLlmproxyProvider.includes('base_url="https://llmproxy.example/v1"')
     && directLlmproxyProvider.includes('env_key="LLMPROXY_API_KEY"'),
   'Codex direct-llmproxy threads must use the LLMProxy base URL and route-specific key');
+
+  const directMmMagpie = runtime.buildCodexSpawnSpec({
+    model: 'gpt-6.2-sol', permissionMode: 'yolo', cwd: '/tmp', codexGateway: 'direct-mm_magpie',
+  });
+  const directMmMagpieProvider = directMmMagpie.args.find((arg) => arg.startsWith('model_providers.ccweb_gateway={'));
+  assert(directMmMagpieProvider.includes('base_url="https://mm.example/v1"')
+    && directMmMagpieProvider.includes('env_key="MM_MAGPIE_API_KEY"'),
+  'Codex direct-mm_magpie threads must use the MM Magpie base URL and route-specific key');
 
   runtimeThreadId = 'legacy-localproxy-thread';
   const resumedProxy = runtime.buildCodexSpawnSpec({
@@ -1266,7 +1289,7 @@ async function testPerSessionGatewayRoutes() {
   const proxyPort = proxyServer.address().port;
   const port = await getFreePort();
   const password = 'GatewayRoutes!234';
-  const gateways = ['proxy-apirouter', 'proxy-llmproxy', 'direct-apirouter', 'direct-llmproxy'];
+  const gateways = ['proxy-apirouter', 'proxy-llmproxy', 'direct-apirouter', 'direct-llmproxy', 'direct-mm_magpie'];
 
   try {
     await withServer({
@@ -1284,6 +1307,8 @@ async function testPerSessionGatewayRoutes() {
       APIROUTER_API_KEY: 'apirouter-key',
       LLMPROXY_BASE_URL: 'https://llmproxy.example/v1',
       LLMPROXY_API_KEY: 'llmproxy-key',
+      MM_MAGPIE_BASE_URL: 'https://mm.example/v1',
+      MM_MAGPIE_API_KEY: 'mm-magpie-key',
     }, async () => {
       const defaultPage = await connectWs(port, password);
       await nextMessage(defaultPage.messages, defaultPage.ws, (msg) => msg.type === 'session_list');
@@ -1339,6 +1364,7 @@ async function testPerSessionGatewayRoutes() {
         'proxy-llmproxy': `http://127.0.0.1:${proxyPort}/llmproxy/v1`,
         'direct-apirouter': 'https://apirouter.example/v1',
         'direct-llmproxy': 'https://llmproxy.example/v1',
+        'direct-mm_magpie': 'https://mm.example/v1',
       };
       for (const page of pages) {
         const spawn = spawnEvents.find((item) => item.sessionId === page.sessionId.slice(0, 8));
@@ -5909,6 +5935,7 @@ async function testAntigravityReviewFixes() {
         'proxy-llmproxy': '代理走 llmproxy',
         'direct-apirouter': '直连 apirouter',
         'direct-llmproxy': '直连 llmproxy',
+        'direct-mm_magpie': '直连 mm_magpie',
       },
       'local',
       { gateway: 'proxy-apirouter' },
@@ -6565,7 +6592,7 @@ async function testAntigravityReviewRound2Fixes() {
     const uiNormalizeAgent = (a) => (a === 'codex' || a === 'agy' ? a : 'claude');
     const uiNormalizeGateway = (value) => {
       const raw = String(value || '').trim();
-      return ['proxy-apirouter', 'proxy-llmproxy', 'direct-apirouter', 'direct-llmproxy'].includes(raw)
+      return ['proxy-apirouter', 'proxy-llmproxy', 'direct-apirouter', 'direct-llmproxy', 'direct-mm_magpie'].includes(raw)
         ? raw
         : 'direct-apirouter';
     };
@@ -6589,6 +6616,7 @@ async function testAntigravityReviewRound2Fixes() {
         ['proxy-llmproxy', '代理走 llmproxy'],
         ['direct-apirouter', '直连 apirouter'],
         ['direct-llmproxy', '直连 llmproxy'],
+        ['direct-mm_magpie', '直连 mm_magpie'],
       ],
       CLI_DEFAULT_GATEWAY,
     );
@@ -6599,6 +6627,8 @@ async function testAntigravityReviewRound2Fixes() {
     const codexOptions = gatewayOptionsHtml('', 'codex');
     assert(!codexOptions.includes(CLI_DEFAULT_GATEWAY),
       'Non-agy gateway options must not offer the CLI default sentinel');
+    assert(codexOptions.includes('value="direct-mm_magpie"'),
+      'Codex gateway options must include direct-mm_magpie');
   }
 
   // 5. C1 + C3 + C4 + S2：慢目录查询下的 /model、CLI 默认切换与目录查询环境

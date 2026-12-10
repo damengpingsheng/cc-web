@@ -21,7 +21,7 @@
 | `audit_session_titles` | 扫描由首条用户消息派生的会话标题，并按可用模型配置生成内容型标题建议 |
 | `apply_session_titles { changes }` | 备份后批量更新标题。每项含 `id` / `oldTitle` / `newTitle`；任一会话正在运行或标题已变化时整批拒绝 |
 | `set_mode` | 切换 permissionMode |
-| `set_session_gateway { sessionId, gateway }` | 切换会话级四路由；`gateway` 为 `proxy-apirouter` / `proxy-llmproxy` / `direct-apirouter` / `direct-llmproxy`，下一轮生效。Antigravity 会话额外接受 `cli-default`（CLI / 默认配置，落盘为 `''`），且只支持 `direct-*`；其他 agent 传 `cli-default` 会收到 `error` |
+| `set_session_gateway { sessionId, gateway }` | 切换会话级网关；`gateway` 为 `proxy-apirouter` / `proxy-llmproxy` / `direct-apirouter` / `direct-llmproxy` / `direct-mm_magpie`，下一轮生效。Antigravity 会话额外接受 `cli-default`（CLI / 默认配置，落盘为 `''`），且只支持 `direct-*`；其他 agent 传 `cli-default` 会收到 `error` |
 | `list_sessions` | 拉取会话列表 |
 | `search_session_bodies { requestId, query, regex }` | 按需扫描会话 JSON 中 user / assistant 的正文。`regex=false` 为 Unicode 不区分大小写子串，`regex=true` 为 Unicode 不区分大小写正则；返回会话 id、命中数和首个命中片段。工具调用、工具输出、system、压缩摘要和本地命令不参与匹配 |
 | `detach_view` | 关闭查看模式 |

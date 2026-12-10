@@ -270,6 +270,7 @@
     ['proxy-llmproxy', '代理走 llmproxy'],
     ['direct-apirouter', '直连 apirouter'],
     ['direct-llmproxy', '直连 llmproxy'],
+    ['direct-mm_magpie', '直连 mm_magpie'],
   ];
   const GATEWAY_LABELS = Object.fromEntries(GATEWAY_OPTIONS);
   const GATEWAY_ALIASES = { apirouter: 'direct-apirouter', localproxy: 'proxy-apirouter' };

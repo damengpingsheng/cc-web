@@ -65,6 +65,8 @@
 | `APIROUTER_API_KEY` | — | APIRouter 模型 key，用于 APIRouter 请求与用量查询；不会回退到 `OPENAI_API_KEY` 或 llmproxy key |
 | `LLMPROXY_BASE_URL` | — | llmproxy 网关地址；Codex 请求保留 `/v1`，用量接口自动剥掉。优先于 `llmproxy-usage.json` 的 `baseUrl` |
 | `LLMPROXY_API_KEY` | — | llmproxy key，用于 llmproxy 请求与用量查询；不会回退到 `OPENAI_API_KEY` 或 APIRouter key |
+| `MM_MAGPIE_BASE_URL` | — | MM 内部网关地址；Codex 请求保留 `/v1`。MM 的模型名按 `/v1/models` 返回，例如 `codex/gpt-6.2-sol` |
+| `MM_MAGPIE_API_KEY` | — | MM 内部网关 key；不会回退到 `OPENAI_API_KEY`、`APIROUTER_API_KEY` 或 `LLMPROXY_API_KEY` |
 | `PUSHPLUS_TOKEN` | — | 遗留：首次运行迁移到 `config/notify.json` |
 | `CC_WEB_PASSWORD` | — | 遗留：首次运行迁移到 `config/auth.json` |
 
@@ -74,7 +76,7 @@
 
 ## CC-Web 代理托管
 
-网关选项有四个：`proxy-apirouter`、`proxy-llmproxy`、`direct-apirouter`、`direct-llmproxy`。代理选项首次使用时由 CC-Web 启动 `codex_api_proxy.py`，日志写 `logs/codex-api-proxy.log`。代理退出后按 1/2/5/10/30 秒退避重启；CC-Web 退出时只停止自己启动的进程。
+网关选项有五个：`proxy-apirouter`、`proxy-llmproxy`、`direct-apirouter`、`direct-llmproxy`、`direct-mm_magpie`。代理选项首次使用时由 CC-Web 启动 `codex_api_proxy.py`，日志写 `logs/codex-api-proxy.log`。代理退出后按 1/2/5/10/30 秒退避重启；CC-Web 退出时只停止自己启动的进程。MM 内部网关当前只提供直连路由。
 
 启动时先检查 `127.0.0.1:<CODEX_PROXY_PORT>/health`。只有 `version >= 2` 且具备两条 Responses/Messages 路由的实例会复用；旧实例不兼容时，CC-Web 自己在后续空闲端口启动新实例，不修改外部进程。直连选项不以代理健康状态作为前置条件。
 

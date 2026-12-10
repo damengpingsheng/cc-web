@@ -1051,6 +1051,7 @@ const GATEWAY_MODELS_TTL_MS = 5 * 60 * 1000;
 const gatewayModelsCache = {
   apirouter: { models: null, ts: 0 },
   llmproxy: { models: null, ts: 0 },
+  mm_magpie: { models: null, ts: 0 },
 };
 
 // 非对话模型（向量/重排/OCR）不能用于 -p 会话，从候选列表里剔除
@@ -1935,7 +1936,7 @@ function loadClaudePickerModels() {
 // 从指定上游拉取可用模型列表。返回 null 表示不可用；未知结果不能当作
 // “模型不存在”，调用方应放行，并在 spawn 时继续使用该上游的配置。
 async function fetchGatewayModels(upstream, { force = false } = {}) {
-  const target = upstream === 'llmproxy' ? 'llmproxy' : 'apirouter';
+  const target = ['llmproxy', 'mm_magpie'].includes(upstream) ? upstream : 'apirouter';
   const now = Date.now();
   const cache = gatewayModelsCache[target];
   if (!force && cache.models && now - cache.ts < GATEWAY_MODELS_TTL_MS) {
@@ -1958,10 +1959,18 @@ async function fetchGatewayModels(upstream, { force = false } = {}) {
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = await res.json();
-    const ids = (Array.isArray(body?.data) ? body.data : [])
+    let ids = (Array.isArray(body?.data) ? body.data : [])
       .map((m) => String(m?.id || '').trim())
       .filter((id) => id && !NON_CHAT_MODEL_RE.test(id));
     if (ids.length === 0) throw new Error('empty model list');
+    if (target === 'mm_magpie') {
+      // MM lists Codex entries as provider/model while Codex CLI and the
+      // local model catalog address the same model by its bare slug.
+      ids = Array.from(new Set(ids.flatMap((id) => {
+        const match = id.match(/^[^/]+\/(.+)$/);
+        return match ? [id, match[1]] : [id];
+      })));
+    }
     // Claude 系列排前面：cc-web 的 claude agent 走 Anthropic 协议，原生模型最稳
     ids.sort((a, b) => {
       const ca = a.startsWith('claude-') ? 0 : 1;
@@ -2011,11 +2020,16 @@ async function validateClaudeModelForRoute(session, model = session?.model, gate
   if (gatewayModelMatches(model, models) || isClaudePickerModel(model)) {
     return { ok: true, route, models };
   }
-  const alternateUpstream = route.upstream === 'apirouter' ? 'llmproxy' : 'apirouter';
-  const alternateModels = await fetchGatewayModels(alternateUpstream);
-  const alternateHint = gatewayModelMatches(model, alternateModels)
-    ? `该模型在 ${alternateUpstream} 中可用；${claudeRouteSwitchHint(alternateUpstream)}`
-    : '请检查模型名，或先切换模型。';
+  const alternateUpstreams = ['apirouter', 'llmproxy', 'mm_magpie']
+    .filter((upstream) => upstream !== route.upstream);
+  let alternateHint = '请检查模型名，或先切换模型。';
+  for (const alternateUpstream of alternateUpstreams) {
+    const alternateModels = await fetchGatewayModels(alternateUpstream);
+    if (gatewayModelMatches(model, alternateModels)) {
+      alternateHint = `该模型在 ${alternateUpstream} 中可用；${claudeRouteSwitchHint(alternateUpstream)}`;
+      break;
+    }
+  }
   return {
     ok: false,
     route,

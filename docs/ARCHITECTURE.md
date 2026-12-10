@@ -136,9 +136,9 @@ Claude 直接 `--model <name>`，不拆分。
 
 每个 Codex profile 创建隔离的 `CODEX_HOME` 目录，内含独立 `config.toml`（base_url / model / auth_method / API key）。环境变量级隔离，多 profile 不串扰。
 
-### 会话级四路由
+### 会话级网关路由
 
-`lib/gateway-routing.js` 定义 `proxy-apirouter`、`proxy-llmproxy`、`direct-apirouter`、`direct-llmproxy`。`lib/agent-runtime.js` 把选择映射到 Codex provider 或 Claude `ANTHROPIC_BASE_URL`；`lib/codex-proxy-manager.js` 负责代理健康检查、自动启动、重启和退出清理。代理端口在运行时确定并传给 spawn 构建，不能只按固定 8787 拼接。
+`lib/gateway-routing.js` 定义 `proxy-apirouter`、`proxy-llmproxy`、`direct-apirouter`、`direct-llmproxy`、`direct-mm_magpie`。`lib/agent-runtime.js` 把选择映射到 Codex provider 或 Claude `ANTHROPIC_BASE_URL`；MM 当前只提供直连，使用 `MM_MAGPIE_BASE_URL` 与 `MM_MAGPIE_API_KEY`。`lib/codex-proxy-manager.js` 负责代理健康检查、自动启动、重启和退出清理。代理端口在运行时确定并传给 spawn 构建，不能只按固定 8787 拼接。
 
 ### 修改时的影响域
 
