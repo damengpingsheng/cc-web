@@ -262,6 +262,8 @@
   let queuedGenerationRestartSessionId = null;
   let loginPasswordValue = ''; // store login password for force-change flow
   let currentCwd = null;
+  // 服务端的 home 绝对路径，用于把 cwd 正确缩成 ~/ 开头（由 session_list 下发）
+  let currentHomeDir = '';
   // 当前会话的会话级 Codex 网关原始值（空表示未单独指定，展示口径见 updateGatewayBadge）
   let currentCodexGateway = '';
   let currentClaudeMode = 'local';
@@ -2664,12 +2666,26 @@
     return window.matchMedia('(max-width: 768px), (pointer: coarse)').matches;
   }
 
+  function formatCwdBadgePath(cwd, homeDir) {
+    const normalize = (value) => String(value || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const full = normalize(cwd);
+    if (!full) return '';
+    const home = normalize(homeDir);
+    // 只有确实在 home 下才写 ~：否则 ~/huxiaojie/ai_workspace 展开会变成
+    // /home/huxiaojie/huxiaojie/ai_workspace，看起来像一条能直接用的路径。
+    if (home && (full === home || full.startsWith(home + '/'))) {
+      const rest = full.slice(home.length).replace(/^\/+/, '');
+      return rest ? `~/${rest}` : '~';
+    }
+    // 不在 home 下：保留末尾两段，前面的层级用 … 表示省略，避免和 ~ 一样引起误解。
+    const parts = full.split('/').filter(Boolean);
+    return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : full;
+  }
+
   function updateCwdBadge() {
     if (!chatCwd) return;
     if (currentCwd) {
-      const parts = currentCwd.replace(/\/+$/, '').split('/');
-      const short = parts.slice(-2).join('/') || currentCwd;
-      chatCwd.textContent = '~/' + short;
+      chatCwd.textContent = formatCwdBadgePath(currentCwd, currentHomeDir);
       chatCwd.title = currentCwd;
     } else {
       chatCwd.textContent = '';
@@ -4843,6 +4859,10 @@
         break;
 
       case 'session_list': {
+        if (msg.homeDir) {
+          currentHomeDir = msg.homeDir;
+          updateCwdBadge();
+        }
         // 检测当前会话 isRunning 从 true→false 的转换（任务完成的兜底信号）
         const previousMeta = currentSessionId ? getSessionMeta(currentSessionId) : null;
         const wasServerRunning = !!previousMeta?.isRunning;

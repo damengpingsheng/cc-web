@@ -78,8 +78,9 @@ const CODEX_PATH = process.env.CODEX_PATH || 'codex';
 const AGY_PATH = process.env.AGY_PATH || (fs.existsSync('/opt/antigravity/bin/agy') ? '/opt/antigravity/bin/agy' : 'agy');
 const AGY_ADMIN_SETTINGS_PATH = process.env.CC_WEB_AGY_ADMIN_SETTINGS_PATH || '/etc/antigravity/admin_settings.json';
 const CODEX_PROXY_PORT = Number.parseInt(process.env.CODEX_PROXY_PORT || process.env.CC_WEB_CODEX_PROXY_PORT || '8787', 10);
+const USER_HOME = process.env.HOME || process.env.USERPROFILE || '';
 const CODEX_PROXY_PATH = process.env.CC_WEB_CODEX_PROXY_PATH
-  || path.join(process.env.HOME || process.env.USERPROFILE || '', 'Tools', 'codex-api-proxy', 'codex_api_proxy.py');
+  || path.join(USER_HOME, 'Tools', 'codex-api-proxy', 'codex_api_proxy.py');
 const CONFIG_DIR = process.env.CC_WEB_CONFIG_DIR || path.join(__dirname, 'config');
 const SESSIONS_DIR = process.env.CC_WEB_SESSIONS_DIR || path.join(__dirname, 'sessions');
 const PUBLIC_DIR = process.env.CC_WEB_PUBLIC_DIR || path.join(__dirname, 'public');
@@ -3436,9 +3437,9 @@ function sendSessionList(ws) {
       if (!present.has(key)) sessionSummaryCache.delete(key);
     }
     sessions.sort((a, b) => new Date(b.updated) - new Date(a.updated));
-    wsSend(ws, { type: 'session_list', sessions });
+    wsSend(ws, { type: 'session_list', sessions, homeDir: USER_HOME });
   } catch {
-    wsSend(ws, { type: 'session_list', sessions: [] });
+    wsSend(ws, { type: 'session_list', sessions: [], homeDir: USER_HOME });
   }
 }
 
