@@ -4235,6 +4235,26 @@ function markCodexEmptyFinalMessage(sessionId) {
   }
 }
 
+function classifyAgyRuntimeError(condensed, gateway = '') {
+  const gatewayText = gateway ? `当前网关“${gatewayLabel(gateway)}”` : '当前网关';
+  if (/Google has disabled this account'?s access to Antigravity|service has been disabled in this account for violating Terms of Service/i.test(condensed)) {
+    return `Antigravity 上游账号不可用：${gatewayText}的 Antigravity 后端账号已被 Google 禁用。请让网关管理员恢复或更换上游账号，这不是 cc-web 的 API Key 配置问题。`;
+  }
+  if (/rate limit|too many requests|\b429\b|quota|billing|credits/i.test(condensed)) {
+    return `Antigravity 请求被额度或速率限制拦截（${gatewayText}）。请检查网关配额或稍后重试。`;
+  }
+  if (/\b401\b|authentication|unauthorized|invalid api key|incorrect api key|api key.*(?:invalid|expired)|credential/i.test(condensed)) {
+    const hint = gateway
+      ? '请检查该网关对应的 API Key 配置是否有效。'
+      : '请检查网关 API Key，或 `~/.agents/antigravity.env`（仅 CLI / 默认配置路由）是否有效。';
+    return `Antigravity 网关鉴权失败（${gatewayText}）。${hint}`;
+  }
+  if (/forbidden|\b403\b|permission_error/i.test(condensed)) {
+    return `Antigravity 请求被上游拒绝（HTTP 403，${gatewayText}）。网关地址和 API Key 可以正常使用；请检查该网关的模型权限或上游账号状态。`;
+  }
+  return '';
+}
+
 function formatRuntimeError(agent, raw, context = {}) {
   const condensed = condenseRuntimeError(raw);
   const exitInfo = typeof context.exitCode === 'number' ? `（退出码 ${context.exitCode}）` : '';
@@ -4254,12 +4274,8 @@ function formatRuntimeError(agent, raw, context = {}) {
     if (/permission denied|EACCES|EPERM/i.test(condensed)) {
       return 'Antigravity CLI 启动失败：当前环境没有足够权限执行该命令或访问目标目录。';
     }
-    if (/authentication|unauthorized|forbidden|api key|credential|\b401\b|\b403\b/i.test(condensed)) {
-      return 'Antigravity 鉴权失败。请检查网关 API Key 或 `~/.agents/antigravity.env` 配置是否有效。';
-    }
-    if (/rate limit|too many requests|\b429\b|quota|billing|credits/i.test(condensed)) {
-      return 'Antigravity 请求被额度或速率限制拦截。请检查网关配额或稍后重试。';
-    }
+    const classified = classifyAgyRuntimeError(condensed, context.gateway);
+    if (classified) return classified;
     if (/network|timed out|timeout|ECONNRESET|ENOTFOUND|TLS|certificate|fetch failed/i.test(condensed)) {
       return 'Antigravity 运行时网络请求失败。请检查当前网络、网关地址或证书环境后重试。';
     }
@@ -4720,7 +4736,11 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   contextLimitExceeded = (!intentionalAbort && hasProcessFailure)
     ? isContextLimitError(sessionAgent, contextLimitSource)
     : false;
-  let completionError = rawCompletionError ? formatRuntimeError(entry.agent || 'claude', rawCompletionError, { exitCode, signal }) : null;
+  let completionError = rawCompletionError ? formatRuntimeError(entry.agent || 'claude', rawCompletionError, {
+    exitCode,
+    signal,
+    gateway: entry.fixedRoute?.gateway || '',
+  }) : null;
   if (!entry.lastError && rawCompletionError) entry.lastError = rawCompletionError;
 
   // Codex can finish a tool-driven turn without emitting an agent_message. Treat
@@ -8128,7 +8148,11 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
     const fallbackView = isCurrentViewTarget() ? ws : null;
     sendToSessionViews(currentSessionId, {
       type: 'error',
-      message: formatRuntimeError(getSessionAgent(session), err.message, { exitCode: null, signal: null }),
+      message: formatRuntimeError(getSessionAgent(session), err.message, {
+        exitCode: null,
+        signal: null,
+        gateway: session.codexGateway || '',
+      }),
       sessionId: currentSessionId,
       requestId: requestId || undefined,
       resetHistory: true,

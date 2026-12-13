@@ -164,7 +164,7 @@ resolveDefaultModelForAgent(agent)  // claude -> MODEL_MAP.opus, codex -> resolv
   - `/compact`：`agent === 'agy'` 时直接回显系统提示：“Antigravity CLI 非交互模式暂不支持手动 `/compact`，其运行时会在内部自动管理上下文；若需彻底清空历史请新建会话。”（避免误发给模型白烧 Token）。
   - `/init`：`agent === 'agy'` 复用 `buildCodexInitPrompt(session.cwd)` 生成/更新仓库 `AGENTS.md`。
   - `/goal`：与 Codex 相同，将 `/goal` 改写为结构化自治目标提示词驱动多轮续跑。
-- `formatRuntimeError(agent, raw, context)`：补充 `agy` 专属错误翻译（找不到 `agy` 可执行文件、`AGY_ERROR` 退出码 `3`、网关鉴权失败、配额限制等）。
+- `formatRuntimeError(agent, raw, context)`：补充 `agy` 专属错误翻译（找不到 `agy` 可执行文件、`AGY_ERROR` 退出码 `3`、网关鉴权失败、配额限制等）。选择具体网关时，提示会带上本轮 `fixedRoute.gateway`；Google 禁用上游 Antigravity 账号与普通 HTTP 403 单独归类，不再误报为 API Key 或 `~/.agents/antigravity.env` 问题。
 - `handleListModels`：当 `agent === 'agy'` 时返回 `loadAgyModels()` 结果，并附带 `agyFamilies`（基础模型 + 该模型实际存在的档位）与 `agyEfforts`（`low | medium | high | xhigh`）。
 
 #### (4) 前端三态适配（`public/index.html`、`public/app.js`、`public/style.css`）

@@ -116,6 +116,19 @@ function readStdin() {
     process.exit(3);
   }
 
+  if (effectiveInput.includes('trigger agy upstream disabled')) {
+    process.stdout.write(`${JSON.stringify({
+      event: 'result',
+      result: {
+        conversation_id: convId,
+        status: 'ERROR',
+        error: 'Forbidden: Antigravity Native (local agy CLI): "agy bridge: Google has disabled this account\'s access to Antigravity for violating the Terms of Service (HTTP 403)"',
+        duration_seconds: 0.2,
+      },
+    })}\n`);
+    process.exit(3);
+  }
+
   process.stdout.write(`${JSON.stringify({
     event: 'step_update',
     step_update: {

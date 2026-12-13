@@ -85,6 +85,7 @@ const {
   normalizeGateway,
   normalizeGatewayForAgent,
   gatewayParts,
+  gatewayLabel,
   CLI_DEFAULT_GATEWAY,
   DEFAULT_NEW_SESSION_GATEWAYS,
   defaultNewSessionGateway,
@@ -886,6 +887,50 @@ function testGatewayRouting() {
   assert((appSource.match(/gatewayOptionsHtml\(defaultNewSessionGateway\(targetAgent\),\s*targetAgent\)/g) || []).length === 1,
     'New-session gateway select must use the agent-specific default and filter');
   console.log('Gateway routing checks passed.');
+}
+
+function testAntigravityRuntimeErrorClassification() {
+  const source = fs.readFileSync(path.join(REPO_DIR, 'server.js'), 'utf8');
+  const start = source.indexOf('function classifyAgyRuntimeError(');
+  const end = source.indexOf('\nfunction formatRuntimeError(', start);
+  assert(start >= 0 && end > start, 'Could not locate Antigravity runtime error classifier');
+  const classify = new Function('gatewayLabel', `${source.slice(start, end)}\nreturn classifyAgyRuntimeError;`)(gatewayLabel);
+
+  const disabled = 'Forbidden: Antigravity Native (local agy CLI): {"message":"agy bridge: Google has disabled '
+    + 'this account\'s access to Antigravity for violating the Terms of Service (HTTP 403)"}';
+  const disabledMessage = classify(disabled, 'direct-mm_magpie');
+  assert(/上游账号不可用/.test(disabledMessage)
+    && /直连 mm_magpie/.test(disabledMessage)
+    && /Google 禁用/.test(disabledMessage),
+  `A disabled upstream Antigravity account must be named explicitly (got ${disabledMessage})`);
+  assert(!/(?:请检查|请确认).*API Key/.test(disabledMessage),
+    `A disabled upstream account must not blame the cc-web API key (got ${disabledMessage})`);
+
+  const quota = 'litellm.RateLimitError: Antigravity account quota exhausted (quota_gate) HTTP 403';
+  const quotaMessage = classify(quota, 'direct-mm_magpie');
+  assert(/额度或速率限制/.test(quotaMessage),
+    `Quota must be classified before generic 403 (got ${quotaMessage})`);
+
+  const unauthorized = 'HTTP 401 authentication failed: invalid API key';
+  const unauthorizedMessage = classify(unauthorized, 'direct-mm_magpie');
+  assert(/网关鉴权失败/.test(unauthorizedMessage)
+    && /直连 mm_magpie/.test(unauthorizedMessage)
+    && /该网关对应的 API Key/.test(unauthorizedMessage),
+  `A real 401 must identify the selected gateway key (got ${unauthorizedMessage})`);
+  assert(!/antigravity\.env/.test(unauthorizedMessage),
+    `A selected gateway error must not point at antigravity.env (got ${unauthorizedMessage})`);
+
+  const genericForbidden = 'Forbidden: quota permission denied by policy';
+  const genericMessage = classify(genericForbidden, 'direct-mm_magpie');
+  assert(/额度或速率限制/.test(genericMessage),
+    `Quota wording must retain quota classification (got ${genericMessage})`);
+  const forbidden = classify('Forbidden: HTTP 403 permission_error', 'direct-mm_magpie');
+  assert(/HTTP 403/.test(forbidden) && /模型权限或上游账号状态/.test(forbidden),
+    `A generic 403 must be an upstream permission failure, not an API key failure (got ${forbidden})`);
+  assert(!/(?:请检查|请确认).*API Key/.test(forbidden),
+    `A generic 403 must not blame the API key (got ${forbidden})`);
+
+  console.log('Antigravity runtime error classification checks passed.');
 }
 
 function testCodexGatewayHeaderCases() {
@@ -2165,6 +2210,7 @@ async function main() {
   await testApirouterUsage();
   testGatewayEnv();
   testGatewayRouting();
+  testAntigravityRuntimeErrorClassification();
   testCodexGatewayHeaderCases();
   await testCodexProxyManager();
   await testPerSessionGatewayRoutes();
@@ -5679,6 +5725,18 @@ async function testAntigravityIntegration() {
     assert(/maximum context length/i.test(ctxErr.message || ''), `expected context limit error, got ${ctxErr.message}`);
     const ctxDone = await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
     assert(ctxDone.willContinue === false, 'agy context limit failure must not schedule auto-compact');
+
+    // Upstream Antigravity account disabled by Google: keep the selected gateway in the final error
+    // and identify the upstream account instead of blaming the cc-web API key.
+    ws.send(JSON.stringify({ type: 'message', text: 'trigger agy upstream disabled', sessionId, mode: 'yolo', agent: 'agy' }));
+    const disabledErr = await nextMessage(messages, ws, (msg) => msg.type === 'error');
+    assert(/Antigravity 上游账号不可用/.test(disabledErr.message || '')
+      && /直连 apirouter/.test(disabledErr.message || '')
+      && /Google 禁用/.test(disabledErr.message || ''),
+    `agy disabled upstream account must surface as an upstream account failure (got ${disabledErr.message})`);
+    assert(!/(?:请检查|请确认).*API Key/.test(disabledErr.message || ''),
+      `agy disabled upstream account must not ask the user to fix the API key (got ${disabledErr.message})`);
+    await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
 
     ws.close();
   });
