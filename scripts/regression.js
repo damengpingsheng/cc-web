@@ -4309,6 +4309,155 @@ async function testFilePreviewApi() {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
   console.log('File preview API & security checks passed.');
+
+  // 4. Split Diff parser, DOM renderer, and frontend wiring checks
+  {
+    const diffView = require('../public/diff-view.js');
+    const sampleDiff = [
+      'diff --git a/foo.c b/foo.c',
+      '--- a/foo.c',
+      '+++ b/foo.c',
+      '@@ -10,5 +10,4 @@ int main(void) {',
+      '   int a = 1;',
+      '--- keep-dash-comment',
+      '-  int b = 2;',
+      '+  int b = 20;',
+      '+  int c = 3;',
+      '   return a + b;',
+    ].join('\n');
+
+    assert(diffView.isDiffContent(sampleDiff, 'diff'), 'Explicit diff language with hunks must pass isDiffContent');
+    assert(diffView.isDiffContent(sampleDiff, 'plaintext'), 'Plaintext unified diff must be sniffed by isDiffContent');
+    assert(!diffView.isDiffContent('hello world\nno diff here', 'diff'), 'Plain prose inside ```diff must not trigger split diff');
+    assert(!diffView.isDiffContent('int x = 1;\nint y = 2;', 'plaintext'), 'Normal plaintext code must not trigger split diff');
+
+    const parsed = diffView.parseUnifiedDiff(sampleDiff, { startRawLine: 100 });
+    assert(parsed.fileHeaderCount === 3 && parsed.hunkCount === 1 && parsed.delCount === 2 && parsed.addCount === 2,
+      `Unexpected parsed diff counts: ${JSON.stringify(parsed)}`);
+    const pairs = parsed.rows.filter((r) => r.type === 'pair');
+    assert(pairs.length === 4, `Expected 4 paired rows, got ${pairs.length}`);
+    assert(pairs[0].isContext && pairs[0].left.lineNum === 10 && pairs[0].right.lineNum === 10 && pairs[0].left.rawLine === 104,
+      `Context row numbering mismatch: ${JSON.stringify(pairs[0])}`);
+    // First deleted line inside hunk ("--- keep-dash-comment" -> text "-- keep-dash-comment") pairs with first add
+    assert(!pairs[1].isContext && pairs[1].left.text === '-- keep-dash-comment' && pairs[1].right.text === '  int b = 20;',
+      `Hunk leading --- line must stay del rather than file header: ${JSON.stringify(pairs[1])}`);
+    // Second pair: del "int b = 2;" + add "int c = 3;"
+    assert(!pairs[2].isContext && pairs[2].left.lineNum === 12 && pairs[2].right.lineNum === 12,
+      `Second paired row numbering mismatch: ${JSON.stringify(pairs[2])}`);
+
+    // Uneven del/add block -> blank filler cell on shorter side
+    const uneven = diffView.parseUnifiedDiff('@@ -1,2 +1,1 @@\n-old1\n-old2\n+new1\n');
+    const unevenPairs = uneven.rows.filter((r) => r.type === 'pair');
+    assert(unevenPairs.length === 2 && unevenPairs[1].left.text === 'old2' && unevenPairs[1].right === null,
+      `Uneven hunk must produce null right filler cell: ${JSON.stringify(unevenPairs)}`);
+
+    // Inline word range
+    const insertRange = diffView.computeInlineChangeRange('  int b = 2;', '  int b = 20;');
+    assert(insertRange && insertRange.oldStart === 11 && insertRange.oldEnd === 11 && insertRange.newStart === 11 && insertRange.newEnd === 12,
+      `Inline insert range mismatch: ${JSON.stringify(insertRange)}`);
+    const replaceRange = diffView.computeInlineChangeRange('  int b = 2;', '  int b = 3;');
+    assert(replaceRange && replaceRange.oldStart === 10 && replaceRange.oldEnd === 11 && replaceRange.newStart === 10 && replaceRange.newEnd === 11,
+      `Inline replace range mismatch: ${JSON.stringify(replaceRange)}`);
+
+    // Minimal DOM check for renderSplitDiffElement (default wrap=false dual-pane, setSplitDiffWrap, clickableLineNumbers, XSS safety)
+    function makeMockEl(tag) {
+      const el = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        dataset: {},
+        attrs: {},
+        children: [],
+        _text: '',
+        title: '',
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        appendChild(child) {
+          if (child && child._isFrag) this.children.push(...child.children);
+          else this.children.push(child);
+          return child;
+        },
+        replaceChildren(...nodes) {
+          this.children = [];
+          nodes.forEach((n) => this.appendChild(n));
+        },
+      };
+      Object.defineProperty(el, 'textContent', {
+        get() { return this._text; },
+        set(v) { this._text = String(v); },
+      });
+      return el;
+    }
+    const prevDoc = global.document;
+    global.document = {
+      createElement: (tag) => makeMockEl(tag),
+      createDocumentFragment: () => ({ _isFrag: true, children: [], appendChild(c) { this.children.push(c); } }),
+      createTextNode: (t) => ({ _isText: true, textContent: String(t) }),
+    };
+    try {
+      const xssParsed = diffView.parseUnifiedDiff('@@ -1,1 +1,1 @@\n-<img src=x onerror=alert(1)>\n+<img src=y onerror=alert(1)>\n');
+      const rendered = diffView.renderSplitDiffElement(xssParsed, {
+        wrap: false,
+        clickableLineNumbers: true,
+        filePath: '/repo/demo.diff',
+      });
+      assert(rendered.className.includes('cc-diff-wrap-off'), 'Default split diff must apply cc-diff-wrap-off');
+      const panesWrap = rendered.children[0];
+      assert(panesWrap.className === 'cc-diff-split-panes' && panesWrap.children.length === 2,
+        'wrap=false split diff must render two independent side-by-side panes');
+      const stickyBar = rendered.children[1];
+      assert(stickyBar && stickyBar.className === 'cc-diff-sticky-scroll' && stickyBar.children.length === 2,
+        'wrap=false split diff must attach a two-track .cc-diff-sticky-scroll bar');
+      const [leftPane, rightPane] = panesWrap.children;
+      assert(leftPane.className.includes('cc-diff-pane-left') && rightPane.className.includes('cc-diff-pane-right'),
+        'Split panes must include left and right pane classes');
+      const leftGrid = leftPane.children[0];
+      const rightGrid = rightPane.children[0];
+      const leftNumCells = leftGrid.children.filter((c) => c.className.includes('cc-diff-num'));
+      const rightNumCells = rightGrid.children.filter((c) => c.className.includes('cc-diff-num'));
+      assert(leftNumCells.length === 1 && leftNumCells[0].className.includes('fp-line-num') && leftNumCells[0].dataset.line === '2',
+        `Left clickable diff line numbers mismatch: ${JSON.stringify(leftNumCells)}`);
+      assert(rightNumCells.length === 1 && rightNumCells[0].className.includes('fp-line-num') && rightNumCells[0].dataset.line === '3',
+        `Right clickable diff line numbers mismatch: ${JSON.stringify(rightNumCells)}`);
+      const leftCodeSpans = leftGrid.children
+        .filter((c) => c.className.includes('cc-diff-code'))
+        .map((c) => c.children[0]);
+      const rightCodeSpans = rightGrid.children
+        .filter((c) => c.className.includes('cc-diff-code'))
+        .map((c) => c.children[0]);
+      assert(leftCodeSpans.every((s) => s.className === 'cc-diff-text') && rightCodeSpans.every((s) => s.className === 'cc-diff-text'),
+        'Split diff lines must render inside span.cc-diff-text rather than <code>');
+      assert(leftCodeSpans[0].children.some((part) => part.className === 'cc-diff-word-del' && part.textContent === 'x'),
+        'Inline word highlight must wrap changed segment without raw HTML parsing');
+      assert(rightCodeSpans[0].children.some((part) => part.className === 'cc-diff-word-add' && part.textContent === 'y'),
+        'Right pane inline word highlight must wrap added segment');
+
+      // Toggle wrap=true -> switches to unified 4-column .cc-diff-grid; wrap=false -> back to dual panes
+      assert(diffView.setSplitDiffWrap(rendered, true), 'setSplitDiffWrap(true) must succeed');
+      assert(!rendered.className.includes('cc-diff-wrap-off') && rendered.children[0].className === 'cc-diff-grid',
+        'wrap=true must switch to unified .cc-diff-grid');
+      assert(diffView.setSplitDiffWrap(rendered, false), 'setSplitDiffWrap(false) must succeed');
+      assert(rendered.className.includes('cc-diff-wrap-off') && rendered.children[0].className === 'cc-diff-split-panes',
+        'wrap=false must restore dual .cc-diff-split-panes');
+    } finally {
+      global.document = prevDoc;
+    }
+
+    const indexHtml = fs.readFileSync(path.join(REPO_DIR, 'public', 'index.html'), 'utf8');
+    const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
+    const styleCss = fs.readFileSync(path.join(REPO_DIR, 'public', 'style.css'), 'utf8');
+    const diffScriptIdx = indexHtml.indexOf('src="diff-view.js');
+    const appScriptIdx = indexHtml.indexOf('src="app.js');
+    assert(diffScriptIdx > 0 && appScriptIdx > diffScriptIdx, 'index.html must load diff-view.js before app.js');
+    assert(/diff-split-mode/.test(appSource) && /fpDiffWrapEnabled/.test(appSource) && /renderFpDiffSplitView/.test(appSource)
+      && /setSplitDiffWrap/.test(appSource),
+    'app.js must wire split diff mode for both chat code blocks and file preview');
+    assert(/\.cc-diff-num\.fp-line-num\s*\{[^}]*width:\s*auto/s.test(styleCss)
+      && /\.cc-diff-split-panes\s*\{/.test(styleCss)
+      && /\.messages\s*\{[^}]*--cc-sticky-bottom:\s*-16px;/s.test(styleCss)
+      && /\.cc-diff-sticky-scroll\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*var\(--cc-sticky-bottom,\s*0px\)/s.test(styleCss)
+      && /\.code-pre-sticky-scroll\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*var\(--cc-sticky-bottom,\s*0px\)/s.test(styleCss),
+    'style.css must define sticky bottom horizontal scrollbars with --cc-sticky-bottom and reset width: auto on .cc-diff-num.fp-line-num');
+    console.log('Split diff view checks passed.');
+  }
 }
 
 // 会话分组（groups.json + session.group + group_* 协议）。

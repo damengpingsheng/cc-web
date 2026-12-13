@@ -3684,8 +3684,86 @@
   // 在 sanitize 之后通过 DOM API 装饰代码块：Wrap/Copy/Preview 按钮 + 预览 iframe。
   // 幂等：每个 pre.ccweb-decorated 跳过，避免流式刷新重复装饰导致 iframe 状态丢失。
   // 闭包捕获当前 code 文本，不再用全局 cid Map（避免流式刷新产生废弃条目）。
+  function setPreStickyScrollSilent(el, value, expectedMap) {
+    if (!el) return;
+    if (Math.abs((el.scrollLeft || 0) - value) < 1) return;
+    el.scrollLeft = value;
+    expectedMap.set(el, el.scrollLeft);
+  }
+
+  function ensurePreStickyScroll(wrapper) {
+    if (!wrapper || wrapper._syncPreStickyScroll) return wrapper?._syncPreStickyScroll || null;
+    const pre = wrapper.querySelector(':scope > pre');
+    if (!pre) return null;
+
+    const bar = document.createElement('div');
+    bar.className = 'code-pre-sticky-scroll';
+    bar.hidden = true;
+    const spacer = document.createElement('div');
+    spacer.className = 'code-pre-sticky-spacer';
+    bar.appendChild(spacer);
+    wrapper.appendChild(bar);
+
+    const expectedMap = new WeakMap();
+    const bindSync = (src, target) => {
+      src.addEventListener('scroll', () => {
+        if (expectedMap.has(src)) {
+          const expected = expectedMap.get(src);
+          expectedMap.delete(src);
+          if (Math.abs((src.scrollLeft || 0) - expected) <= 1) return;
+        }
+        setPreStickyScrollSilent(target, src.scrollLeft || 0, expectedMap);
+      }, { passive: true });
+    };
+    bindSync(pre, bar);
+    bindSync(bar, pre);
+
+    const syncMetrics = () => {
+      const active = wrapper.classList.contains('wrap-off')
+        && !wrapper.classList.contains('diff-split-mode')
+        && !wrapper.classList.contains('preview-mode');
+      const sw = pre.scrollWidth || 0;
+      const cw = pre.clientWidth || 0;
+      const prevHidden = bar.hidden;
+      if (!active || sw - cw <= 1) {
+        bar.hidden = true;
+      } else {
+        spacer.style.width = `${sw}px`;
+        bar.hidden = false;
+        setPreStickyScrollSilent(bar, pre.scrollLeft || 0, expectedMap);
+      }
+      if (prevHidden !== bar.hidden) {
+        virtRemeasureMsgForChild(wrapper);
+      }
+    };
+
+    if (typeof ResizeObserver === 'function') {
+      const obs = new ResizeObserver(syncMetrics);
+      obs.observe(wrapper);
+      obs.observe(pre);
+      const code = pre.querySelector('code');
+      if (code) obs.observe(code);
+    }
+    wrapper._syncPreStickyScroll = syncMetrics;
+    return syncMetrics;
+  }
+
   function setCodeBlockWrapMode(wrapper, enabled) {
     wrapper.classList.toggle('wrap-off', !enabled);
+    const diffView = wrapper.querySelector('.cc-diff-view');
+    if (diffView) {
+      if (typeof CcWebDiffView !== 'undefined' && typeof CcWebDiffView.setSplitDiffWrap === 'function') {
+        CcWebDiffView.setSplitDiffWrap(diffView, enabled);
+      } else {
+        diffView.classList.toggle('cc-diff-wrap-off', !enabled);
+      }
+    }
+    if (!enabled) {
+      const syncFn = ensurePreStickyScroll(wrapper);
+      if (syncFn) requestAnimationFrame(syncFn);
+    } else if (wrapper._syncPreStickyScroll) {
+      wrapper._syncPreStickyScroll();
+    }
     const btn = wrapper.querySelector('.code-wrap-btn');
     if (!btn) return;
     btn.textContent = enabled ? 'Wrap: On' : 'Wrap: Off';
@@ -3693,32 +3771,92 @@
     btn.title = enabled ? '关闭代码自动换行' : '开启代码自动换行';
   }
 
+  function setCodeBlockDiffMode(wrapper, mode) {
+    const normalized = mode === 'inline' ? 'inline' : 'split';
+    wrapper.dataset.diffMode = normalized;
+    wrapper.classList.toggle('diff-split-mode', normalized === 'split');
+    if (normalized === 'inline' && wrapper.classList.contains('wrap-off')) {
+      const syncFn = ensurePreStickyScroll(wrapper);
+      if (syncFn) requestAnimationFrame(syncFn);
+    } else if (wrapper._syncPreStickyScroll) {
+      wrapper._syncPreStickyScroll();
+    }
+    wrapper.querySelectorAll('.code-diff-seg-btn').forEach((btn) => {
+      const active = btn.dataset.diffMode === normalized;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  function virtRemeasureMsgForChild(el) {
+    const msgEl = el?.closest?.('.msg');
+    if (!msgEl) return;
+    if (msgEl !== document.getElementById('streaming-msg') && typeof virtIndexOfNode === 'function') {
+      const idx = virtIndexOfNode(msgEl);
+      if (idx >= 0 && virtItems[idx]) {
+        if (msgEl.parentNode === messagesDiv) {
+          virtMeasureItems([virtItems[idx]]);
+          virtRebuildPrefix();
+          virtRebalance({ pinTail: stickToBottom });
+        } else {
+          virtItems[idx].h = 0;
+        }
+      }
+    }
+  }
+
   function decorateCodeBlocks(container) {
     if (!container) return;
+    const diffApi = typeof CcWebDiffView !== 'undefined' ? CcWebDiffView : null;
     const nodes = container.querySelectorAll('pre > code.hljs:not([data-cc-decorated])');
     nodes.forEach((codeEl) => {
       codeEl.dataset.ccDecorated = '1';
       const pre = codeEl.parentElement;
       const lang = codeEl.dataset.lang || 'plaintext';
       const rawCode = codeEl.textContent;
+      const isDiff = Boolean(diffApi && diffApi.isDiffContent(rawCode, lang));
 
       const wrapper = document.createElement('div');
       wrapper.className = 'code-block-wrapper';
-      const canPreview = PREVIEW_LANGS.has(lang);
+      const canPreview = !isDiff && PREVIEW_LANGS.has(lang);
       if (canPreview) wrapper.classList.add('has-preview');
+      if (isDiff) wrapper.classList.add('has-diff');
 
       const header = document.createElement('div');
       header.className = 'code-block-header';
       const langLabel = document.createElement('span');
-      langLabel.textContent = lang;
+      langLabel.textContent = isDiff && (lang === 'plaintext' || !lang) ? 'diff' : lang;
       const actions = document.createElement('div');
       actions.className = 'code-block-actions';
+
+      if (isDiff) {
+        const diffSwitch = document.createElement('div');
+        diffSwitch.className = 'code-diff-switch';
+        diffSwitch.setAttribute('role', 'group');
+        diffSwitch.setAttribute('aria-label', 'Diff 展示方式');
+        for (const [modeVal, modeLabel] of [['split', '分栏'], ['inline', '原文']]) {
+          const modeBtn = document.createElement('button');
+          modeBtn.type = 'button';
+          modeBtn.className = 'code-diff-seg-btn';
+          modeBtn.dataset.diffMode = modeVal;
+          modeBtn.textContent = modeLabel;
+          modeBtn.title = modeVal === 'split' ? '左右分栏对比' : '原文内展示';
+          modeBtn.addEventListener('click', () => {
+            if (wrapper.dataset.diffMode === modeVal) return;
+            setCodeBlockDiffMode(wrapper, modeVal);
+            virtRemeasureMsgForChild(wrapper);
+          });
+          diffSwitch.appendChild(modeBtn);
+        }
+        actions.appendChild(diffSwitch);
+      }
 
       const wrapBtn = document.createElement('button');
       wrapBtn.type = 'button';
       wrapBtn.className = 'code-wrap-btn';
       wrapBtn.addEventListener('click', () => {
         setCodeBlockWrapMode(wrapper, wrapper.classList.contains('wrap-off'));
+        virtRemeasureMsgForChild(wrapper);
       });
       actions.appendChild(wrapBtn);
 
@@ -3733,6 +3871,17 @@
         });
       });
       actions.appendChild(copyBtn);
+
+      let diffPane = null;
+      if (isDiff) {
+        diffPane = document.createElement('div');
+        diffPane.className = 'code-diff-pane';
+        const parsedDiff = diffApi.parseUnifiedDiff(rawCode);
+        diffPane.appendChild(diffApi.renderSplitDiffElement(parsedDiff, {
+          wrap: false,
+          clickableLineNumbers: false,
+        }));
+      }
 
       let previewPane = null;
       let iframe = null;
@@ -3754,6 +3903,7 @@
             wrapper.classList.add('preview-mode');
             previewBtn.textContent = 'Source';
           }
+          virtRemeasureMsgForChild(wrapper);
         });
         actions.appendChild(previewBtn);
 
@@ -3771,11 +3921,21 @@
 
       pre.parentElement.insertBefore(wrapper, pre);
       wrapper.appendChild(header);
+      if (diffPane) wrapper.appendChild(diffPane);
       if (previewPane) wrapper.appendChild(previewPane);
       wrapper.appendChild(pre);
-      setCodeBlockWrapMode(wrapper, true);
+      if (isDiff) {
+        setCodeBlockDiffMode(wrapper, 'split');
+        setCodeBlockWrapMode(wrapper, false);
+      } else {
+        setCodeBlockWrapMode(wrapper, true);
+      }
     });
   }
+
+  messagesDiv?.addEventListener('cc-diff-layout-change', (e) => {
+    virtRemeasureMsgForChild(e.target);
+  });
 
   // --- File Link Preview (MVP) ---
   const FP_WIDTH_STORAGE_KEY = 'cc-web-file-preview-width';
@@ -3802,11 +3962,30 @@
   let fpHistoryIndex = -1;
   let fpAbortController = null;
   let fpCurrentData = null;
-  let fpViewMode = 'code'; // 'code' | 'rendered' | 'source'
+  let fpViewMode = 'code'; // 'code' | 'rendered' | 'source' | 'split' | 'inline'
   let fpWrapEnabled = true;
+  let fpDiffWrapEnabled = false;
   let fpForceHighlight = false;
   let fpWideMode = false;
   let lastPointerDownInFilePreview = false;
+
+  function isFpDiffFile(file = fpCurrentData?.file) {
+    return Boolean(file && file.language === 'diff');
+  }
+
+  function canRenderFpDiffSplit(data = fpCurrentData) {
+    return Boolean(
+      data
+      && data.file
+      && isFpDiffFile(data.file)
+      && typeof CcWebDiffView !== 'undefined'
+      && CcWebDiffView.isDiffContent(data.content, 'diff')
+    );
+  }
+
+  function currentFpWrapEnabled(file = fpCurrentData?.file) {
+    return isFpDiffFile(file) ? fpDiffWrapEnabled : fpWrapEnabled;
+  }
 
   function safeDecodeLinkComponent(value) {
     try {
@@ -4016,8 +4195,9 @@
 
   function updateFpWrapButton() {
     if (!fpWrapBtn) return;
-    fpWrapBtn.setAttribute('aria-pressed', String(fpWrapEnabled));
-    fpWrapBtn.textContent = fpWrapEnabled ? '换行: 开' : '换行: 关';
+    const enabled = currentFpWrapEnabled();
+    fpWrapBtn.setAttribute('aria-pressed', String(enabled));
+    fpWrapBtn.textContent = enabled ? '换行: 开' : '换行: 关';
   }
 
   function updateFpWideButton() {
@@ -4136,12 +4316,27 @@
     if (!fpBody || !lineStart || lineStart <= 0) return false;
     const effectiveEnd = Math.max(lineStart, lineEnd || lineStart);
     const rows = fpBody.querySelectorAll('.fp-code-line');
+    if (rows.length > 0) {
+      let firstTarget = null;
+      rows.forEach((row) => {
+        const ln = Number(row.dataset.line);
+        const hit = ln >= lineStart && ln <= effectiveEnd;
+        row.classList.toggle('is-target', hit);
+        if (hit && !firstTarget) firstTarget = row;
+      });
+      if (firstTarget) {
+        firstTarget.scrollIntoView({ block: 'center' });
+        return true;
+      }
+      return false;
+    }
+    const diffNodes = fpBody.querySelectorAll('.cc-diff-view [data-line]');
     let firstTarget = null;
-    rows.forEach((row) => {
-      const ln = Number(row.dataset.line);
+    diffNodes.forEach((node) => {
+      const ln = Number(node.dataset.line);
       const hit = ln >= lineStart && ln <= effectiveEnd;
-      row.classList.toggle('is-target', hit);
-      if (hit && !firstTarget) firstTarget = row;
+      node.classList.toggle('is-target', hit);
+      if (hit && !firstTarget) firstTarget = node;
     });
     if (firstTarget) {
       firstTarget.scrollIntoView({ block: 'center' });
@@ -4222,16 +4417,26 @@
     const wrapDiv = document.createElement('div');
     wrapDiv.className = 'fp-code-wrap';
     const table = document.createElement('table');
-    table.className = 'fp-code-table' + (fpWrapEnabled ? '' : ' fp-wrap-off');
+    const wrapOn = currentFpWrapEnabled(file);
+    table.className = 'fp-code-table' + (wrapOn ? '' : ' fp-wrap-off');
     const tbody = document.createElement('tbody');
     const frag = document.createDocumentFragment();
     const tStart = data.targetLineStart || 0;
     const tEnd = data.targetLineEnd || tStart;
+    const isDiff = isFpDiffFile(file);
 
     for (let i = 0; i < lines.length; i += 1) {
       const ln = startLine + i;
+      const lineText = lines[i];
+      let diffLineClass = '';
+      if (isDiff) {
+        if (lineText.startsWith('@@')) diffLineClass = ' is-diff-hunk';
+        else if (lineText.startsWith('diff --git ') || lineText.startsWith('--- ') || lineText.startsWith('+++ ') || lineText.startsWith('index ')) diffLineClass = ' is-diff-header';
+        else if (lineText.startsWith('+')) diffLineClass = ' is-diff-add';
+        else if (lineText.startsWith('-')) diffLineClass = ' is-diff-del';
+      }
       const tr = document.createElement('tr');
-      tr.className = 'fp-code-line' + (tStart > 0 && ln >= tStart && ln <= tEnd ? ' is-target' : '');
+      tr.className = 'fp-code-line' + diffLineClass + (tStart > 0 && ln >= tStart && ln <= tEnd ? ' is-target' : '');
       tr.dataset.line = String(ln);
 
       const tdNum = document.createElement('td');
@@ -4246,7 +4451,7 @@
       if (lineHtmlList && lineHtmlList[i] !== undefined) {
         codeEl.innerHTML = lineHtmlList[i] || ' ';
       } else {
-        codeEl.textContent = lines[i] || ' ';
+        codeEl.textContent = lineText || ' ';
       }
       tdCode.appendChild(codeEl);
 
@@ -4276,20 +4481,52 @@
     }
   }
 
+  function renderFpDiffSplitView(data) {
+    const file = data.file;
+    const parsed = CcWebDiffView.parseUnifiedDiff(data.content, {
+      startRawLine: Number(data.windowStartLine) || 1,
+    });
+    const wrapDiv = document.createElement('div');
+    wrapDiv.className = 'fp-diff-wrap';
+    wrapDiv.appendChild(CcWebDiffView.renderSplitDiffElement(parsed, {
+      wrap: currentFpWrapEnabled(file),
+      clickableLineNumbers: true,
+      filePath: file.resolvedPath,
+    }));
+    fpBody.replaceChildren(wrapDiv);
+
+    const tStart = data.targetLineStart || 0;
+    const tEnd = data.targetLineEnd || tStart;
+    if (tStart > 0) {
+      requestAnimationFrame(() => scrollToPreviewLine(tStart, tEnd));
+    }
+  }
+
   function renderCurrentFilePreview(options = {}) {
     const data = fpCurrentData;
     if (!data || !data.file || !fpBody) return;
     const file = data.file;
-    const isSwitchable = file.renderKind === 'markdown' || file.renderKind === 'html';
+    const isDiffSwitchable = canRenderFpDiffSplit(data);
+    const isMarkupSwitchable = file.renderKind === 'markdown' || file.renderKind === 'html';
+    const isSwitchable = isMarkupSwitchable || isDiffSwitchable;
 
     if (fpViewSwitch) {
       fpViewSwitch.hidden = !isSwitchable;
-      fpViewSwitch.querySelectorAll('.fp-seg-btn').forEach((btn) => {
-        btn.classList.toggle('active', btn.dataset.fpView === fpViewMode);
+      const buttons = fpViewSwitch.querySelectorAll('.fp-seg-btn');
+      const specs = isDiffSwitchable
+        ? [['split', '分栏'], ['inline', '原文']]
+        : [['rendered', '渲染'], ['source', '源码']];
+      buttons.forEach((btn, idx) => {
+        const spec = specs[idx];
+        if (!spec) return;
+        btn.dataset.fpView = spec[0];
+        btn.textContent = spec[1];
+        btn.classList.toggle('active', fpViewMode === spec[0]);
       });
     }
     if (fpWrapBtn) {
       fpWrapBtn.hidden = !(file.renderKind === 'code' || fpViewMode === 'source');
+      updateFpWrapButton();
     }
     if (fpGotoForm) {
       fpGotoForm.hidden = !(file.renderKind === 'code' || fpViewMode === 'source');
@@ -4331,6 +4568,11 @@
           renderCurrentFilePreview();
         });
       }
+      return;
+    }
+
+    if (isDiffSwitchable && fpViewMode === 'split') {
+      renderFpDiffSplitView(data);
       return;
     }
 
@@ -4475,6 +4717,8 @@
         fpViewMode = payload.targetLineStart ? 'source' : 'rendered';
       } else if (file.renderKind === 'html') {
         fpViewMode = payload.targetLineStart ? 'source' : (file.ext === '.svg' ? 'rendered' : 'source');
+      } else if (canRenderFpDiffSplit(payload)) {
+        fpViewMode = 'split';
       } else {
         fpViewMode = 'code';
       }
@@ -4528,10 +4772,23 @@
     updateFpWideButton();
   });
   fpWrapBtn?.addEventListener('click', () => {
-    fpWrapEnabled = !fpWrapEnabled;
+    if (isFpDiffFile()) {
+      fpDiffWrapEnabled = !fpDiffWrapEnabled;
+    } else {
+      fpWrapEnabled = !fpWrapEnabled;
+    }
+    const enabled = currentFpWrapEnabled();
     updateFpWrapButton();
     const table = fpBody?.querySelector('.fp-code-table');
-    if (table) table.classList.toggle('fp-wrap-off', !fpWrapEnabled);
+    if (table) table.classList.toggle('fp-wrap-off', !enabled);
+    const diffView = fpBody?.querySelector('.cc-diff-view');
+    if (diffView) {
+      if (typeof CcWebDiffView !== 'undefined' && typeof CcWebDiffView.setSplitDiffWrap === 'function') {
+        CcWebDiffView.setSplitDiffWrap(diffView, enabled);
+      } else {
+        diffView.classList.toggle('cc-diff-wrap-off', !enabled);
+      }
+    }
   });
   fpViewSwitch?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-fp-view]');
@@ -6045,17 +6302,27 @@
       decorateFileLinks(textDiv);
     }
     const tailText = text.slice(st.committed.length);
-    // 流式尾巴会整段重建。先记住每块当前 Wrap 状态，装饰完再恢复，
-    // 避免用户关闭换行后，下一段文本到达就把代码块重新折行。
-    const wrapStates = Array.from(st.tail.querySelectorAll('.code-block-wrapper'))
-      .map((wrapper) => wrapper.classList.contains('wrap-off'));
+    // 流式尾巴会整段重建。先记住每块当前 Wrap / Diff 状态，装饰完再恢复，
+    // 避免用户切换状态后，下一段文本到达就把代码块重置。
+    const tailBlockStates = Array.from(st.tail.querySelectorAll('.code-block-wrapper'))
+      .map((wrapper) => ({
+        wrapOff: wrapper.classList.contains('wrap-off'),
+        diffMode: wrapper.dataset.diffMode || null,
+      }));
     st.tail.innerHTML = tailText ? renderMarkdown(tailText) : '';
     if (tailText) {
       decorateCodeBlocks(st.tail);
       decorateFileLinks(st.tail);
       const wrappers = st.tail.querySelectorAll('.code-block-wrapper');
-      if (wrappers.length === wrapStates.length) wrappers.forEach((wrapper, index) => {
-        if (wrapStates[index]) setCodeBlockWrapMode(wrapper, false);
+      if (wrappers.length === tailBlockStates.length) wrappers.forEach((wrapper, index) => {
+        const saved = tailBlockStates[index];
+        const isNowDiff = wrapper.classList.contains('has-diff');
+        if ((saved.diffMode !== null) === isNowDiff) {
+          setCodeBlockWrapMode(wrapper, !saved.wrapOff);
+          if (isNowDiff && saved.diffMode) {
+            setCodeBlockDiffMode(wrapper, saved.diffMode);
+          }
+        }
       });
     }
   }
