@@ -98,6 +98,7 @@ const {
   calculateCacheHitRate,
   calculateOutputTokensPerSecond,
   createTurnStats,
+  subtractAccumulatedValue,
   subtractTurnUsage,
 } = require(path.join(REPO_DIR, 'lib', 'turn-stats.js'));
 
@@ -255,6 +256,12 @@ function testTurnStats() {
   );
   assert(codexDelta.inputTokens === 50 && codexDelta.cachedInputTokens === 25 && codexDelta.outputTokens === 20,
     'Codex cumulative usage fallback must produce the current-turn delta');
+  assert(subtractAccumulatedValue(1500, 500) === 1000,
+    'Cumulative API duration must be reduced to the current-turn delta');
+  assert(subtractAccumulatedValue(1500, null) === null,
+    'Cumulative API duration without a baseline must stay unavailable');
+  assert(subtractAccumulatedValue(500, 1000) === null,
+    'Cumulative API duration that regressed must stay unavailable instead of going negative');
   console.log('Turn stats checks passed.');
 }
 
@@ -2065,9 +2072,17 @@ async function testRecoveryReplayRuntime() {
   assert(segmentEntry.segments[1].toolCalls.map((tool) => tool.id).join(',') === 'segment-tool-1,segment-tool-2', 'Adjacent runtime tools must share one segment');
   assert(segmentEntry.segments[3].toolCalls.map((tool) => tool.id).join(',') === 'segment-tool-3', 'Runtime tool after text must stay in a later segment');
 
-  const codexEntry = { agent: 'codex', ws: null, fullText: '', toolCalls: [], lastError: null, recoveryReplay: true };
+  const codexEntry = {
+    agent: 'codex', ws: null, fullText: '', toolCalls: [], lastError: null, recoveryReplay: true,
+    codexThreadUsageBaseline: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 },
+  };
   runtime.processCodexEvent(codexEntry, { type: 'thread.started', thread_id: 'recovered-codex-id' }, 'session');
+  runtime.processCodexEvent(codexEntry, { type: 'turn.started' }, 'session');
+  assert(codexEntry.turnStartedAtMs === undefined,
+    'Recovery replay must not stamp Codex turn start with the replay wall time');
   runtime.processCodexEvent(codexEntry, { type: 'turn.completed', usage: { input_tokens: 4, output_tokens: 2 } }, 'session');
+  assert(codexEntry.turnEndedAtMs === undefined,
+    'Recovery replay must not stamp Codex turn completion with the replay wall time');
   assert(codexEntry.recoveredRuntimeSessionId === 'recovered-codex-id', 'Recovery must collect the Codex thread ID in memory');
   assert(codexEntry.lastUsage?.input_tokens === 4, 'Recovery must retain usage for one final session write');
 
@@ -2119,14 +2134,28 @@ async function testRecoveryReplayRuntime() {
   assert(claudeUsageEntry.lastUsage.input_tokens === 240 && claudeUsageEntry.claudeUsageFromResult,
     'Claude result usage must supersede the assistant fallback');
   assert(claudeUsageEntry.apiDurationMs === 1500, 'Claude API duration must be retained for output speed');
+  assert(claudeUsageEntry.turnApiDurationMs === null,
+    'Claude cumulative API duration without a baseline must not be used as turn duration');
+
+  const claudeTimingEntry = {
+    agent: 'claude', ws: null, fullText: '', toolCalls: [], lastError: null, recoveryReplay: true,
+    turnEndedAtMs: 9000, claudeApiDurationBaselineMs: 500,
+  };
+  runtime.processClaudeEvent(claudeTimingEntry, {
+    type: 'result',
+    duration_api_ms: 1500,
+    usage: { input_tokens: 240, output_tokens: 80 },
+  }, 'session');
+  assert(claudeTimingEntry.turnApiDurationMs === 1000,
+    'Claude cumulative API duration must be reduced by the previous-turn baseline');
+  assert(claudeTimingEntry.turnEndedAtMs === 9000,
+    'Recovery replay must keep the caller-provided turn end time');
 
   const codexUsageEntry = { agent: 'codex', ws: null, fullText: '', toolCalls: [], lastError: null, recoveryReplay: true };
   runtime.processCodexEvent(codexUsageEntry, { type: 'turn.started' }, 'session');
-  assert(Number.isFinite(codexUsageEntry.turnStartedAtMs), 'Codex turn start must be recorded');
+  assert(codexUsageEntry.turnStartedAtMs === undefined, 'Codex replay turn start must stay unset');
   runtime.processCodexEvent(codexUsageEntry, { type: 'turn.completed', usage: { input_tokens: 4, output_tokens: 2 } }, 'session');
-  assert(Number.isFinite(codexUsageEntry.turnEndedAtMs), 'Codex turn completion must record its exact end time');
-  assert(codexUsageEntry.turnEndedAtMs >= codexUsageEntry.turnStartedAtMs,
-    'Codex completed timestamp must bound the turn started timestamp');
+  assert(codexUsageEntry.turnEndedAtMs === undefined, 'Codex replay turn completion must stay unset');
   console.log('Recovery replay runtime checks passed.');
 }
 
@@ -2142,13 +2171,24 @@ function testCodexCumulativeUsage() {
     saveSession: (value) => saved.push(JSON.parse(JSON.stringify(value))),
     setRuntimeSessionId: () => {}, clearRuntimeSessionId: () => {}, getRuntimeSessionId: () => null,
   });
-  const entry = { agent: 'codex', ws: null, recoveryReplay: false };
+  const noBaselineEntry = { agent: 'codex', ws: null, recoveryReplay: true };
+  runtime.processCodexEvent(noBaselineEntry, {
+    type: 'turn.completed',
+    usage: { input_tokens: 150, cached_input_tokens: 50, output_tokens: 40 },
+  }, 'session');
+  assert(noBaselineEntry.lastUsage === null,
+    'Codex thread-cumulative usage without a baseline must not be reported as the current turn');
+
+  const entry = {
+    agent: 'codex', ws: null, recoveryReplay: false,
+    codexThreadUsageBaseline: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 },
+  };
   runtime.processCodexEvent(entry, {
     type: 'turn.completed',
     usage: { input_tokens: 150, cached_input_tokens: 50, output_tokens: 40 },
   }, 'session');
   assert(entry.lastUsage.input_tokens === 150 && entry.lastUsage.cached_input_tokens === 50 && entry.lastUsage.output_tokens === 40,
-    'The first cumulative usage in a Codex process must be the full current turn');
+    'The first cumulative usage in a Codex process must be the full current turn when baseline is zero');
   assert(session.totalUsage.inputTokens === 150 && session.totalUsage.cachedInputTokens === 50 && session.totalUsage.outputTokens === 40,
     'Codex cumulative usage must replace rather than accumulate again');
   assert(saved.length === 1 && saved[0].totalUsage.inputTokens === 150,
@@ -5705,8 +5745,8 @@ async function testAntigravityIntegration() {
     agent: 'agy',
     usage: { input_tokens: 5000, cached_input_tokens: 4000, output_tokens: 250 },
     durationMs: 2000,
-    durationSource: 'agy_turn_duration',
-    usageSource: 'agy_result',
+    durationSource: 'process_wall_time',
+    usageSource: 'agy_step_usage',
   });
   assert(agyTurnStats && agyTurnStats.cacheHitRate === 0.8, `agy cacheHitRate mismatch: ${agyTurnStats?.cacheHitRate}`);
   assert(agyTurnStats && agyTurnStats.outputTokensPerSecond === 125, `agy outputTokensPerSecond mismatch: ${agyTurnStats?.outputTokensPerSecond}`);
@@ -5781,7 +5821,14 @@ async function testAntigravityIntegration() {
     assert(/mock-agy-cwd/.test(toolEnd.result || ''), 'agy tool_end must carry command output');
     const turnStatsMsg = await nextMessage(messages, ws, (msg) => msg.type === 'turn_stats' && msg.sessionId === sessionId);
     assert(turnStatsMsg.stats && turnStatsMsg.stats.cacheHitRate === 0.8, `turnStats cacheHitRate must be 0.8 (got ${turnStatsMsg.stats?.cacheHitRate})`);
-    assert(turnStatsMsg.stats.outputTokensPerSecond === 125, `turnStats speed must be 125 tok/s (got ${turnStatsMsg.stats?.outputTokensPerSecond})`);
+    assert(turnStatsMsg.stats.durationSource === 'process_wall_time',
+      `agy speed must use the local process wall time, not cumulative result.duration_seconds (got ${turnStatsMsg.stats?.durationSource})`);
+    assert(turnStatsMsg.stats.durationMs > 0 && turnStatsMsg.stats.durationMs < 3600000,
+      `agy duration must come from this turn's process window (got ${turnStatsMsg.stats?.durationMs})`);
+    assert(turnStatsMsg.stats.outputTokensPerSecond > 1,
+      `turnStats speed must use the turn process window instead of the cumulative duration_seconds (got ${turnStatsMsg.stats?.outputTokensPerSecond})`);
+    assert(turnStatsMsg.stats.usageSource === 'agy_step_usage' && turnStatsMsg.stats.usage.outputTokens === 250,
+      `agy turn usage must come from step_update.usage, not cumulative result.usage (got ${JSON.stringify(turnStatsMsg.stats?.usage)})`);
     await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
 
     const afterTurn1 = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sessionId}.json`), 'utf8'));
@@ -6733,6 +6780,37 @@ async function testAntigravityReviewRound2Fixes() {
       `whitespace deltas must stay in one text segment, got ${JSON.stringify(entry.segments)}`);
     assert(textSegments[0].content === 'One two\n\nThree',
       `agy segments must preserve whitespace, got ${JSON.stringify(textSegments[0].content)}`);
+  }
+
+  // 3b. agy 的 result.usage 是会话累计值；本轮用量只能按 step_update.usage 累加
+  {
+    const runtime = makeReviewRuntime();
+    const entry = { agent: 'agy', ws: null, fullText: '', toolCalls: [], segments: [], lastError: null, recoveryReplay: true };
+    runtime.processAgyEvent(entry, {
+      event: 'step_update',
+      step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response',
+        usage: { input_tokens: 100, cache_read_tokens: 400, output_tokens: 20 } },
+    }, 'session');
+    // 同一步重复上报必须去重
+    runtime.processAgyEvent(entry, {
+      event: 'step_update',
+      step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response',
+        usage: { input_tokens: 100, cache_read_tokens: 400, output_tokens: 20 } },
+    }, 'session');
+    runtime.processAgyEvent(entry, {
+      event: 'step_update',
+      step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response',
+        usage: { input_tokens: 50, cache_read_tokens: 0, output_tokens: 30 } },
+    }, 'session');
+    assert(entry.lastUsage.input_tokens === 550 && entry.lastUsage.cached_input_tokens === 400 && entry.lastUsage.output_tokens === 50,
+      `agy turn usage must sum distinct steps (got ${JSON.stringify(entry.lastUsage)})`);
+    // result.usage 的累计值不能覆盖或追加到本轮用量
+    runtime.processAgyEvent(entry, {
+      event: 'result',
+      result: { status: 'SUCCESS', usage: { input_tokens: 999999, cache_read_tokens: 888888, output_tokens: 777777 } },
+    }, 'session');
+    assert(entry.lastUsage.output_tokens === 50 && entry.usageSource === 'agy_step_usage',
+      `result.usage must not replace agy step usage (got ${JSON.stringify(entry.lastUsage)}, source=${entry.usageSource})`);
   }
 
   // 4. 前端：C1 model_changed 按 sessionId 归属 / C3 agy 才有 CLI 默认选项

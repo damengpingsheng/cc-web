@@ -39,7 +39,7 @@
 | `yolo` 权限模式 | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
 | 思考强度参数 | `--effort <lvl>` | `-c model_reasoning_effort="<lvl>"` | 模型与 effort 分开配置，由 cc-web 合成 `gemini-4-<family>-<effort>` 后缀；不单独传 `--effort` |
 | 附件传递方式 | `--input-format stream-json` + base64 image block | `--image <path>` | `--add-dir <attachmentsDir>` + prompt 内附绝对路径（由 `view_file` 读取） |
-| 用量/费用口径 | `result.total_cost_usd`（美元费用） | `turn.completed.usage`（Token 计数） | `result.usage`（Token 计数，无美元字段） |
+| 用量/费用口径 | `result.total_cost_usd`（美元费用） | `turn.completed.usage`（Token 计数） | `step_update.usage` 按步累加（`result.usage` 是整个会话累计值，不用于本轮） |
 | Print 模式 `/compact` | 原生支持 | 原生支持 | **不支持**（会被当作普通用户提问消耗 Token） |
 
 ### 2.2 启动参数与 stdin 投喂规范（防坑重点）
@@ -91,11 +91,12 @@
 3. **`event === "result"`**
    - 样本：`{"event":"result","result":{"conversation_id":"...","status":"SUCCESS","response":"...","duration_seconds":12.16,"num_turns":1,"usage":{"input_tokens":19218,"output_tokens":855,"thinking_tokens":788,"cache_read_tokens":14198,"total_tokens":20073}}}`
    - **Token 统计口径（防漏算重点）**：
-     实测多步对话中，`agy` 报告的 `usage.input_tokens` 仅为**未命中缓存的新增输入 Token**，不含 `cache_read_tokens`（例如某步 `input_tokens: 2966`、`cache_read_tokens: 14198`，实际总输入为 `17164`）。为与 Codex 的 `session.totalUsage`（`inputTokens` 含缓存、`cachedInputTokens` 单独列出）保持同一展示口径，应按以下公式累加：
+     `result.usage` 是 CLI 从会话创建起累计的用量，不是本轮值，不能用来算本轮速度。每一步的增量在 `step_update.step_update.usage` 里（`state: "DONE"` 时带 `input_tokens` / `cache_read_tokens` / `output_tokens` / `thinking_tokens` / `total_tokens`），按 `step_index` 保存最新值后求和得到本轮用量，`usageSource=agy_step_usage`。
+     实测 `input_tokens` 仅为**未命中缓存的新增输入 Token**，不含 `cache_read_tokens`（例如某步 `input_tokens: 2966`、`cache_read_tokens: 14198`，实际总输入为 `17164`）。为与 Codex 的 `session.totalUsage`（`inputTokens` 含缓存、`cachedInputTokens` 单独列出）保持同一展示口径，按以下公式换算：
      - `addedCached = usage.cache_read_tokens || 0`
      - `addedInput = (usage.input_tokens || 0) + addedCached`
      - `addedOutput = (usage.output_tokens || 0)`（注：`output_tokens` 已包含 `thinking_tokens`，不可重复相加）
-     累加后推送 `{ type: 'usage', totalUsage: session.totalUsage }`。
+     累加本轮用量后合并进 `session.totalUsage`，并推送 `{ type: 'usage', totalUsage: session.totalUsage }`。`result.duration_seconds` 同样是会话累计时长，不用于本轮速度，本轮速度按进程墙钟计算。
    - **错误捕获**：当 `result.status !== "SUCCESS"` 或存在 `result.error` / `result.finished_reason === "error"` 时，将错误信息写入 `entry.lastError`，交由 `handleProcessComplete` 统一格式化提示。
 
 ### 2.4 企业网关路由与并发锁优化

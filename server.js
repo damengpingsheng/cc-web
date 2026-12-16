@@ -2284,6 +2284,9 @@ function normalizeSession(session) {
     session.totalUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
   }
   if (!Object.prototype.hasOwnProperty.call(session, 'lastTurnStats')) session.lastTurnStats = null;
+  if (!Object.prototype.hasOwnProperty.call(session, 'claudeApiDurationBaselineMs')) {
+    session.claudeApiDurationBaselineMs = null;
+  }
   if (!Object.prototype.hasOwnProperty.call(session, 'taskMode')) session.taskMode = 'local';
   if (!Object.prototype.hasOwnProperty.call(session, 'sshHostId')) session.sshHostId = '';
   if (!Object.prototype.hasOwnProperty.call(session, 'remoteCwd')) session.remoteCwd = '';
@@ -3771,6 +3774,17 @@ function normalizeUsageTotals(usage) {
   };
 }
 
+// Codex 的 turn.completed.usage 是线程累计值，求本轮增量必须先有上一轮结束时的
+// 累计基线。新线程（还没 thread id）从 0 起算；已有线程但没有可用累计值的旧
+// 会话返回 null，宁可留空等 rollout 用量，也不拿整条线程的累计值当本轮。
+function codexThreadUsageBaseline(session) {
+  const hasThread = !!(session?.codexThreadId || session?.importedRolloutPath);
+  if (!hasThread) return turnUsageToRaw(normalizeUsageTotals(null));
+  const totals = normalizeUsageTotals(session?.totalUsage);
+  if (!(totals.inputTokens > 0 || totals.cachedInputTokens > 0 || totals.outputTokens > 0)) return null;
+  return turnUsageToRaw(totals);
+}
+
 function recoveredSessionUsage(session, entry) {
   const previous = normalizeUsageTotals(session?.totalUsage);
   if (entry?.agent === 'codex' && entry.codexCumulativeUsage) {
@@ -3815,8 +3829,8 @@ function completedTurnStats(entry, completedAtMs) {
   let durationMs = hasTurnWindow ? turnEndMs - turnStartMs : (hasProcessWindow ? processEndMs - startMs : null);
   let durationSource = 'process_wall_time';
   let durationIncludesToolWait = true;
-  if (agent === 'claude' && Number(entry.apiDurationMs) > 0) {
-    durationMs = Number(entry.apiDurationMs);
+  if (agent === 'claude' && Number(entry.turnApiDurationMs) > 0) {
+    durationMs = Number(entry.turnApiDurationMs);
     durationSource = 'claude_api_duration';
     durationIncludesToolWait = false;
   } else if (agent === 'codex' && Number(entry.turnDurationMs) > 0) {
@@ -3825,10 +3839,6 @@ function completedTurnStats(entry, completedAtMs) {
     durationIncludesToolWait = false;
   } else if (agent === 'codex' && hasTurnWindow) {
     durationSource = 'codex_turn_started_to_completed';
-  } else if (agent === 'agy' && Number(entry.turnDurationMs) > 0) {
-    durationMs = Number(entry.turnDurationMs);
-    durationSource = 'agy_turn_duration';
-    durationIncludesToolWait = true;
   }
 
   return createTurnStats({
@@ -3839,7 +3849,7 @@ function completedTurnStats(entry, completedAtMs) {
     durationIncludesToolWait,
     usageSource: entry.usageSource || (agent === 'claude'
       ? (entry.claudeUsageFromResult ? 'claude_result' : 'claude_assistant')
-      : (agent === 'agy' ? 'agy_result' : 'codex_turn_completed')),
+      : (agent === 'agy' ? 'agy_step_usage' : 'codex_turn_completed')),
     completedAt: Number.isFinite(turnEndMs) ? new Date(turnEndMs).toISOString() : new Date().toISOString(),
   });
 }
@@ -4972,6 +4982,9 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     finalTurnStats = completedTurnStats(entry);
     if (session) {
       session.lastTurnStats = finalTurnStats;
+      if (entry.agent === 'claude' && Number.isFinite(entry.apiDurationMs)) {
+        session.claudeApiDurationBaselineMs = entry.apiDurationMs;
+      }
       session.updated = new Date().toISOString();
       saveSession(session);
     }
@@ -5334,9 +5347,13 @@ function recoverProcesses() {
           turnStartedAtMs: null,
           turnEndedAtMs: null,
           apiDurationMs: null,
+          turnApiDurationMs: null,
+          claudeApiDurationBaselineMs: Number.isFinite(session?.claudeApiDurationBaselineMs)
+            ? session.claudeApiDurationBaselineMs
+            : null,
           turnDurationMs: null,
           codexThreadUsageBaseline: agent === 'codex'
-            ? turnUsageToRaw(normalizeUsageTotals(session?.totalUsage))
+            ? codexThreadUsageBaseline(session)
             : null,
           claudeUsageByMessageId: new Map(),
           claudeUsageFromResult: false,
@@ -5378,6 +5395,9 @@ function recoverProcesses() {
         // 回放是同步的，start() 返回时历史事件已全部喂完；从这里开始走正常持久化路径。
         // 回放中跳过的 runtime 句柄写入在这里补一次，避免后续 resume 拿到旧句柄。
         entry.recoveryReplay = false;
+        if (entry.lastUsage && !entry.turnEndedAtMs) {
+          entry.turnEndedAtMs = outputCompletedAtMs || Date.now();
+        }
         const recoveredRuntimeId = entry.recoveredRuntimeSessionId;
         if (recoveredRuntimeId && session) {
           const currentRuntimeId = agent === 'codex' ? session.codexThreadId : session.claudeSessionId;
@@ -5406,9 +5426,13 @@ function recoverProcesses() {
             turnStartedAtMs: null,
             turnEndedAtMs: outputCompletedAtMs,
             apiDurationMs: null,
+            turnApiDurationMs: null,
+            claudeApiDurationBaselineMs: Number.isFinite(session?.claudeApiDurationBaselineMs)
+              ? session.claudeApiDurationBaselineMs
+              : null,
             turnDurationMs: null,
             codexThreadUsageBaseline: agent === 'codex'
-              ? turnUsageToRaw(normalizeUsageTotals(session?.totalUsage))
+              ? codexThreadUsageBaseline(session)
               : null,
             claudeUsageByMessageId: new Map(),
             claudeUsageFromResult: false,
@@ -5479,6 +5503,9 @@ function recoverProcesses() {
             }
             if (!tempEntry.lastError) {
               session.lastTurnStats = completedTurnStats(tempEntry, outputCompletedAtMs);
+            }
+            if (session.agent === 'claude' && Number.isFinite(tempEntry.apiDurationMs)) {
+              session.claudeApiDurationBaselineMs = tempEntry.apiDurationMs;
             }
             session.updated = new Date().toISOString();
             saveSession(session);
@@ -6389,6 +6416,7 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         }
         session.messages = [];
         clearRuntimeSessionId(session);
+        session.claudeApiDurationBaselineMs = null;
         session.lastTurnStats = null;
         session.updated = new Date().toISOString();
         saveSession(session);
@@ -8377,7 +8405,14 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
     turnStartedAtMs: null,
     turnEndedAtMs: null,
     apiDurationMs: null,
+    turnApiDurationMs: null,
+    claudeApiDurationBaselineMs: isClaudeSession(session)
+      ? (Number.isFinite(session.claudeApiDurationBaselineMs) ? session.claudeApiDurationBaselineMs : null)
+      : null,
     turnDurationMs: null,
+    codexThreadUsageBaseline: getSessionAgent(session) === 'codex'
+      ? codexThreadUsageBaseline(session)
+      : null,
     claudeUsageByMessageId: new Map(),
     claudeUsageFromResult: false,
     lastError: null,
@@ -8734,6 +8769,7 @@ function handleClaudeRecoveryChoice(ws, msg) {
   } else {
     const oldClaudeSessionId = session.claudeSessionId;
     session.claudeSessionId = null;
+    session.claudeApiDurationBaselineMs = null;
     session.updated = new Date().toISOString();
     saveSession(session);
     plog('INFO', 'claude_recovery_new_context', {

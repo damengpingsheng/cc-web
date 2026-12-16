@@ -26,7 +26,7 @@ Claude Code 会按 `cleanupPeriodDays` 清理 `~/.claude/projects/<project>/<ses
 
 `server.js` 中 `normalizeSession()` 在加载时统一字段默认值。**新增字段必须在 `normalizeSession` 设默认值**，保证前向兼容。
 
-当前在该函数设默认值的字段：`agent` / `claudeSessionId` / `codexThreadId` / `codexHomeDir` / `codexRuntimeKey` / `codexProvider` / `totalCost` / `totalUsage` / `lastTurnStats` / `taskMode` / `sshHostId` / `remoteCwd` / `group` / `titleSource` / `messages`。
+当前在该函数设默认值的字段：`agent` / `claudeSessionId` / `codexThreadId` / `codexHomeDir` / `codexRuntimeKey` / `codexProvider` / `totalCost` / `totalUsage` / `lastTurnStats` / `claudeApiDurationBaselineMs` / `taskMode` / `sshHostId` / `remoteCwd` / `group` / `titleSource` / `messages`。
 
 **不在该函数设默认值**（由创建/业务路径显式赋值）：
 - `permissionMode` — 由 `handleNewSession` / `handleMessage` 创建时赋值，默认 `'yolo'`
@@ -65,12 +65,15 @@ Claude Code 会按 `cleanupPeriodDays` 清理 `~/.claude/projects/<project>/<ses
 | `totalCost` | 累计美元成本 |
 | `totalUsage` | 累计 token 用量（`inputTokens` / `cachedInputTokens` / `outputTokens`） |
 | `lastTurnStats` | 最近完成一轮的用量、缓存命中率和输出速度；不含进行中的轮次 |
-
-Codex 的 `turn.completed.usage` 是线程累计值，不是当前轮值。`lastTurnStats.usage` 优先读取 rollout 的 `token_usage_record.payload.turn_token_usage`（`usageSource=codex_rollout_turn`）；读取不到时，用同一进程内前后两次累计值的差值（`usageSource=codex_thread_delta`）。`session.totalUsage` 保存累计值，不能逐轮相加。服务重启恢复已完成的 Codex 任务时，若输出里有 `turn.completed.usage`，直接覆盖 `totalUsage`；没有累计值时才按本轮 `lastUsage` 增加旧会话总量。缓存命中率只在 usage 明确包含缓存字段时计算，缺失时前端显示 `--`。
+| `claudeApiDurationBaselineMs` | 上一轮 Claude `result.duration_api_ms` 的会话累计值；下一轮用它求差得到本轮 API 耗时，`/clear` 和换上下文时清空 |
 | `hasUnread` | 是否有未读消息（侧栏高亮） |
 | `updated` | 最后更新时间戳（ISO） |
 | `group` | 所属分组 id（`''`=未分组，`normalizeSession` 设默认值） |
 | `titleSource` | 标题来源：`'prompt'` / `'auto'` / `'manual'` / `''`（旧数据）。自动整理只接管前两者 |
+
+Claude 的 `result.duration_api_ms` 是 CLI 会话累计 API 耗时（`costLedger.totalAPIDuration()`），不是本轮值。`lastTurnStats` 的速度用相邻两次累计值之差；拿不到基线（旧会话、`/clear`、新上下文）时回退到本轮进程墙钟。Antigravity 的 `result.duration_seconds` 同样是会话创建起累计的时长、`result.usage` 是会话累计用量，两者都不用于本轮；本轮速度按进程墙钟，本轮用量由 `step_update.usage` 按 `step_index` 去重后累加（`usageSource=agy_step_usage`）。
+
+Codex 的 `turn.completed.usage` 是线程累计值，不是当前轮值。`lastTurnStats.usage` 优先读取 rollout 的 `token_usage_record.payload.turn_token_usage`（`usageSource=codex_rollout_turn`）；读取不到时，用同一进程内前后两次累计值的差值（`usageSource=codex_thread_delta`）。没有累计基线（旧会话 `totalUsage` 为空）时不会把整条线程的累计用量当本轮值。`session.totalUsage` 保存累计值，不能逐轮相加。服务重启恢复已完成的 Codex 任务时，若输出里有 `turn.completed.usage`，直接覆盖 `totalUsage`；没有累计值时才按本轮 `lastUsage` 增加旧会话总量。启动回放不重新给 `turn.started` / `turn.completed` 打当前时间，避免长回合被压成几毫秒窗口。缓存命中率只在 usage 明确包含缓存字段时计算，缺失时前端显示 `--`。
 
 ### 会话分组持久化
 

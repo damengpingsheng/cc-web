@@ -3215,13 +3215,11 @@
     lines.push(`缓存命中 ${cachePercent === '--' ? '--' : `${cachePercent}%`}`);
     lines.push(`输出速度 ${speed === '--' ? '--' : `${speed} tok/s`}（${durationSeconds}s）`);
     if (stats.durationSource === 'claude_api_duration') {
-      lines.push('时间口径：Claude API 实际耗时，不含工具执行等待');
+      lines.push('时间口径：本轮 Claude API 实际耗时（累计 API 耗时减去上一轮基线），不含工具执行等待');
     } else if (stats.durationSource === 'codex_turn_started_to_completed') {
       lines.push('时间口径：Codex turn.started 至 turn.completed，包含工具执行等待，不含 CLI 启动');
     } else if (stats.durationSource === 'codex_turn_duration') {
       lines.push('时间口径：Codex turn.completed 自带的 duration，不含 CLI 启动');
-    } else if (stats.durationSource === 'agy_turn_duration') {
-      lines.push('时间口径：Antigravity result 自带的 duration_seconds');
     } else {
       lines.push('时间口径：本轮进程启动至结束，包含启动和工具执行等待');
     }

@@ -190,6 +190,14 @@ function readStdin() {
       state: 'DONE',
       step_type: 'agent_response',
       text_delta: replyText.slice(18),
+      duration_seconds: 0.04,
+      usage: {
+        input_tokens: 1000,
+        output_tokens: 250,
+        thinking_tokens: 50,
+        cache_read_tokens: 4000,
+        total_tokens: 5250,
+      },
     },
   })}\n`);
 
