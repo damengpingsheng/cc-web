@@ -383,6 +383,9 @@ body {
   overflow: hidden;
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
+  /* 代码区用了 Fira Code / Cascadia Code，不关连字会把 != 渲染成 ≠ */
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
 }
 
 /* 全局隐藏原生滚动条，聊天区由 custom-scrollbar 接管 */
