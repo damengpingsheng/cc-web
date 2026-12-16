@@ -8069,13 +8069,13 @@
     }
     // Default expansion policy:
     // - Always open AskUserQuestion (it is an actionable UI).
-    // - For non-Codex sessions, auto-open in-flight command execution so users can watch output.
-    // - For Codex sessions, keep everything collapsed by default (less noise), including in-flight commands.
+    // - For Claude sessions, auto-open in-flight command execution so users can watch output.
+    // - Codex / agy sessions keep everything collapsed by default (less noise), including in-flight commands.
     const agent = normalizeAgent(currentAgent);
     const kind = toolKind(tool);
     if (tool.name === 'AskUserQuestion') {
       details.open = true;
-    } else if (agent !== 'codex' && !done && kind === 'command_execution') {
+    } else if (agent === 'claude' && !done && kind === 'command_execution') {
       details.open = true;
     }
 
