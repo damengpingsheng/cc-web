@@ -1042,9 +1042,17 @@ let MODEL_MAP = {
 
 // claude CLI 的 --effort 合法取值（来源：claude --help，传错值时 CLI 也会回显这份列表）
 const CLAUDE_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
-// agy 的档位必须落在模型 ID 后缀里（gemini-4-<family>-<effort>），
-// 它没有 claude 的 max，也不接受 --model 与 --effort 同时传。
+// agy 的档位必须落在模型 ID 后缀里（gemini-<family>-<effort>，如 gemini-4-neon-medium、
+// gemini-helium-medium），它没有 claude 的 max，也不接受 --model 与 --effort 同时传。
 const AGY_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'];
+const AGY_TIERED_FAMILY_RE = /^gemini-(?:[0-9][a-z0-9.]*-)?[a-z][a-z0-9]*$/i;
+const AGY_TIERED_MODEL_RE = /^(gemini-(?:[0-9][a-z0-9.]*-)?[a-z][a-z0-9]*)-(low|medium|high|xhigh)$/i;
+
+function formatAgyFamilyName(base) {
+  return String(base || '').split('-').filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ');
+}
 
 // 网关模型列表缓存按上游分开。同一模型不一定同时存在于 APIRouter 和
 // llmproxy；不能用 ~/.claude/settings.json 当前指向的网关替代会话实际路由。
@@ -1076,13 +1084,12 @@ function formatAgyModelLabel(modelId) {
   if (id === 'gemini-pro-orchestrator') return 'Orchestrator (Carbon)';
   if (id === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)';
   if (id === 'gemini-pro-orchestrator-argon') return 'Orchestrator (Argon)';
-  const m = id.match(/^gemini-4-([a-z]+)-(low|medium|high|xhigh)$/i);
+  const m = id.match(AGY_TIERED_MODEL_RE);
   if (m) {
-    const family = m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase();
     const effort = m[2].toLowerCase() === 'xhigh'
       ? 'XHigh'
       : m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase();
-    return `Gemini 4 ${family} (${effort})`;
+    return `${formatAgyFamilyName(m[1])} (${effort})`;
   }
   return id;
 }
@@ -1090,7 +1097,7 @@ function formatAgyModelLabel(modelId) {
 function splitAgyModelSpec(model) {
   const raw = String(model || '').trim();
   if (!raw) return { base: '', effort: '' };
-  const m = raw.match(/^(gemini-4-[a-z]+)-(low|medium|high|xhigh)$/i);
+  const m = raw.match(AGY_TIERED_MODEL_RE);
   if (!m) return { base: raw, effort: '' };
   return { base: m[1].toLowerCase(), effort: m[2].toLowerCase() };
 }
@@ -1101,8 +1108,7 @@ function formatAgyFamilyLabel(modelId) {
   if (id === 'gemini-pro-orchestrator') return 'Orchestrator (Carbon)';
   if (id === 'gemini-pro-orchestrator-neon') return 'Orchestrator (Neon)';
   if (id === 'gemini-pro-orchestrator-argon') return 'Orchestrator (Argon)';
-  const m = id.match(/^gemini-4-([a-z]+)$/i);
-  if (m) return `Gemini 4 ${m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase()}`;
+  if (AGY_TIERED_FAMILY_RE.test(id)) return formatAgyFamilyName(id);
   return id;
 }
 
@@ -6520,14 +6526,15 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
           // 等待期间用户可能已完成一轮对话，返回后整份写回会把那一轮覆盖掉。
           const catalog = getCachedAgyCatalogModels();
           const spec = splitAgyModelSpec(modelInput);
-          const isTieredFamily = /^gemini-4-[a-z]+$/i.test(spec.base);
+          const familyTiers = catalog
+            .map((m) => splitAgyModelSpec(m.value))
+            .filter((s) => s.base === spec.base && s.effort)
+            .map((s) => s.effort);
+          const knownNonTiered = catalog.some((m) => m.value === modelInput && !splitAgyModelSpec(m.value).effort);
+          const isTieredFamily = familyTiers.length > 0 || (!knownNonTiered && AGY_TIERED_FAMILY_RE.test(spec.base));
           let nextModel = modelInput;
           let nextEffort = '';
           if (isTieredFamily) {
-            const familyTiers = catalog
-              .map((m) => splitAgyModelSpec(m.value))
-              .filter((s) => s.base === spec.base && s.effort)
-              .map((s) => s.effort);
             if (familyTiers.length > 0) {
               // 模型与 effort 分开配置，落盘前合成目录里实际存在的合法模型 ID。
               const desired = normalizedEffort
@@ -6677,12 +6684,13 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         // agy 的档位只能存在于模型 ID 后缀里，切换 effort 实际是换同 family 的模型。
         const currentModel = String(session?.model || '').trim() || resolveDefaultAgyModel() || '';
         const spec = splitAgyModelSpec(currentModel);
-        const isTieredFamily = /^gemini-4-[a-z]+$/i.test(spec.base);
         const catalog = getCachedAgyCatalogModels();
         const tiers = catalog
           .map((m) => splitAgyModelSpec(m.value))
           .filter((s) => s.base === spec.base && s.effort)
           .map((s) => s.effort);
+        const knownNonTiered = catalog.some((m) => m.value === currentModel && !splitAgyModelSpec(m.value).effort);
+        const isTieredFamily = tiers.length > 0 || (!knownNonTiered && AGY_TIERED_FAMILY_RE.test(spec.base));
         const effortArg = parts[1] ? parts[1].toLowerCase() : '';
         if (!effortArg) {
           wsSend(ws, {

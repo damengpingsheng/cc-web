@@ -37,7 +37,7 @@
 | `default` 权限模式 | `--permission-mode default` | `--full-auto` | `--mode accept-edits` |
 | `plan` 权限模式 | `--permission-mode plan` | `-s read-only` | `--mode plan` |
 | `yolo` 权限模式 | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
-| 思考强度参数 | `--effort <lvl>` | `-c model_reasoning_effort="<lvl>"` | 模型与 effort 分开配置，由 cc-web 合成 `gemini-4-<family>-<effort>` 后缀；不单独传 `--effort` |
+| 思考强度参数 | `--effort <lvl>` | `-c model_reasoning_effort="<lvl>"` | 模型与 effort 分开配置，由 cc-web 合成 `<family>-<effort>` 后缀（如 `gemini-4-carbon-high`、`gemini-helium-medium`）；不单独传 `--effort` |
 | 附件传递方式 | `--input-format stream-json` + base64 image block | `--image <path>` | `--add-dir <attachmentsDir>` + prompt 内附绝对路径（由 `view_file` 读取） |
 | 用量/费用口径 | `result.total_cost_usd`（美元费用） | `turn.completed.usage`（Token 计数） | `step_update.usage` 按步累加（`result.usage` 是整个会话累计值，不用于本轮） |
 | Print 模式 `/compact` | 原生支持 | 原生支持 | **不支持**（会被当作普通用户提问消耗 Token） |
@@ -159,7 +159,7 @@ resolveDefaultModelForAgent(agent)  // claude -> MODEL_MAP.opus, codex -> resolv
   - 当 `agent === 'agy'` 时，`stdin` 始终走 `pipe` 写入 `{"event":"user","message":{"content":[{"type":"text","text":...}]}}\n`；若有附件，将附件路径列表附加在文本末尾提示模型使用 `view_file` 查看。
   - 预防性水位压缩（P2）分支：对 `agent === 'agy'` 直接跳过，不触发 `/compact` 重放。
 - 斜杠命令处理（`handleSlashCommand`）：
-  - `/model`：`agy` 分支把模型与可选 `effort` 合成目录里实际存在的 `gemini-4-<family>-<effort>`；该 family 没有的档位回落到模型自带档位并提示。未知模型仍按原样放行。
+  - `/model`：`agy` 分支把模型与可选 `effort` 合成目录里实际存在的 `<family>-<effort>`（如 `gemini-4-neon-medium`、`gemini-helium-high`）；该 family 没有的档位回落到模型自带档位并提示。未知模型仍按原样放行。
   - `/effort`：`agy` 分支支持 `low | medium | high | xhigh`（无 `max`），实际通过切换同 family 的模型后缀生效。
   - `/cost`：复用 `usesTokenUsageAccounting(agent)`，展示累计输入/缓存/输出 Token。
   - `/compact`：`agent === 'agy'` 时直接回显系统提示：“Antigravity CLI 非交互模式暂不支持手动 `/compact`，其运行时会在内部自动管理上下文；若需彻底清空历史请新建会话。”（避免误发给模型白烧 Token）。

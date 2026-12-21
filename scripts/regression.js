@@ -5765,6 +5765,9 @@ async function testAntigravityIntegration() {
       list: [
         { modelId: 'gemini-4-hydrogen-medium' },
         { modelId: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)' },
+        { modelId: 'gemini-helium-low' },
+        { modelId: 'gemini-helium-medium' },
+        { modelId: 'gemini-helium-high' },
       ],
     },
   }));
@@ -5793,14 +5796,21 @@ async function testAntigravityIntegration() {
 
     ws.send(JSON.stringify({ type: 'list_models' }));
     const modelOpts = await nextMessage(messages, ws, (msg) => msg.type === 'model_options');
-    assert(Array.isArray(modelOpts.agyModels) && modelOpts.agyModels.length === 2, 'model_options must include agyModels');
+    assert(Array.isArray(modelOpts.agyModels) && modelOpts.agyModels.length === 5, 'model_options must include agyModels');
     assert(modelOpts.agyDefaultModel === 'gemini-4-hydrogen-medium', 'agyDefaultModel must match admin_settings first model');
-    assert(Array.isArray(modelOpts.agyFamilies) && modelOpts.agyFamilies.length === 2,
+    assert(Array.isArray(modelOpts.agyFamilies) && modelOpts.agyFamilies.length === 3,
       'model_options must group agy variants into base families');
     const carbonFamily = modelOpts.agyFamilies.find((f) => f.value === 'gemini-4-carbon');
     assert(carbonFamily && carbonFamily.label === 'Gemini 4 Carbon'
       && JSON.stringify(carbonFamily.efforts) === JSON.stringify(['high']),
       `agy family must expose only tiers present in the catalog: ${JSON.stringify(carbonFamily)}`);
+    const heliumFamily = modelOpts.agyFamilies.find((f) => f.value === 'gemini-helium');
+    assert(heliumFamily && heliumFamily.label === 'Gemini Helium'
+      && JSON.stringify(heliumFamily.efforts) === JSON.stringify(['low', 'medium', 'high']),
+      `agy family must group non gemini-4 families too: ${JSON.stringify(heliumFamily)}`);
+    const heliumModel = modelOpts.agyModels.find((m) => m.value === 'gemini-helium-medium');
+    assert(heliumModel && heliumModel.label === 'Gemini Helium (Medium)',
+      `agy model label must format non gemini-4 families: ${JSON.stringify(heliumModel)}`);
     assert(Array.isArray(modelOpts.agyEfforts) && modelOpts.agyEfforts.join(',') === 'low,medium,high,xhigh',
       'agyEfforts must not include claude-only max');
 
@@ -5848,6 +5858,11 @@ async function testAntigravityIntegration() {
     assert(unknownWarn, 'agy /model should warn when model is not in catalog');
     const customChanged = await nextMessage(messages, ws, (msg) => msg.type === 'model_changed' && msg.model === 'custom-agy-preview');
     assert(customChanged.effort === 'medium', 'agy /model should still apply unknown model with effort');
+
+    ws.send(JSON.stringify({ type: 'message', text: '/model gemini-helium high', sessionId, mode: 'plan', agent: 'agy' }));
+    const heliumChanged = await nextMessage(messages, ws, (msg) => msg.type === 'model_changed' && msg.model === 'gemini-helium-high');
+    assert(heliumChanged.model === 'gemini-helium-high' && heliumChanged.effort === 'high',
+      'agy /model must compose tier ids for non gemini-4 families');
 
     ws.send(JSON.stringify({ type: 'message', text: '/model gemini-4-carbon-high xhigh', sessionId, mode: 'plan', agent: 'agy' }));
     const unsupportedEffort = await nextMessage(messages, ws,
@@ -6757,6 +6772,17 @@ async function testAntigravityReviewRound2Fixes() {
     assert(!Object.prototype.hasOwnProperty.call(agySpec.env, 'CC_WEB_PASSWORD'),
       'buildAgySpawnSpec must reuse sanitizeAgentChildEnv');
     assert(agySpec.env.CC_WEB_SESSION === '1', 'buildAgySpawnSpec must mark CC_WEB_SESSION');
+
+    const heliumSpec = runtime.buildAgySpawnSpec({ agent: 'agy', codexGateway: '', model: 'gemini-helium', effort: 'high' });
+    const heliumModelIdx = heliumSpec.args.indexOf('--model');
+    assert(heliumModelIdx >= 0 && heliumSpec.args[heliumModelIdx + 1] === 'gemini-helium-high',
+      `buildAgySpawnSpec must compose tier suffix for non gemini-4 families: ${JSON.stringify(heliumSpec.args)}`);
+    const orchestratorSpec = runtime.buildAgySpawnSpec({
+      agent: 'agy', codexGateway: '', model: 'gemini-pro-orchestrator-neon', effort: 'high',
+    });
+    const orchestratorModelIdx = orchestratorSpec.args.indexOf('--model');
+    assert(orchestratorModelIdx >= 0 && orchestratorSpec.args[orchestratorModelIdx + 1] === 'gemini-pro-orchestrator-neon',
+      `buildAgySpawnSpec must not append tier suffix to orchestrator models: ${JSON.stringify(orchestratorSpec.args)}`);
 
     const codexSpec = runtime.buildCodexSpawnSpec({ agent: 'codex', codexGateway: 'direct-apirouter', model: 'gpt-unit' });
     assert(!codexSpec.error, `buildCodexSpawnSpec must not error in unit env: ${codexSpec.error}`);

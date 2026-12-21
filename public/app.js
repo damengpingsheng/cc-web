@@ -3508,7 +3508,7 @@
 	  function _splitAgyThinkingModel(model) {
 	    const raw = String(model || '').trim();
 	    if (!raw) return { base: '', level: '' };
-	    const m = raw.match(/^(gemini-4-[a-z]+)-(low|medium|high|xhigh)$/i);
+	    const m = raw.match(/^(gemini-(?:[0-9][a-z0-9.]*-)?[a-z][a-z0-9]*)-(low|medium|high|xhigh)$/i);
 	    if (!m) return { base: raw, level: '' };
 	    return { base: m[1].toLowerCase(), level: m[2].toLowerCase() };
 	  }
