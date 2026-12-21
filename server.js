@@ -681,10 +681,20 @@ function ensureAuthLoaded() {
 // record 含 issuedAt/expiresAt，lastActive 用于内存活跃续期
 let tokenMemory = new Map();
 const TOKEN_TTL = authStore.TOKEN_TTL_MS;
+const TOKEN_PERSIST_MIN_INTERVAL_MS = 60 * 1000;
+let lastTokenPersistAt = 0;
 
 function persistTokens() {
+  lastTokenPersistAt = Date.now();
   const records = Array.from(tokenMemory.values()).map((entry) => entry.record);
   authStore.saveTokens(records);
+}
+
+// 每次鉴权/API 校验都会续期，写盘按最小间隔节流；磁盘最多滞后一个间隔，
+// 24h 窗口远大于该滞后，服务重启后仍能读到续期后的过期时间。
+function persistTokensAfterRenewal() {
+  if (Date.now() - lastTokenPersistAt < TOKEN_PERSIST_MIN_INTERVAL_MS) return;
+  persistTokens();
 }
 
 // 校验 token：内存命中优先（续期 lastActive + expiresAt），否则算 digest 比对磁盘
@@ -710,6 +720,7 @@ function isTokenValid(token) {
     // 续期：滚动 24h 活跃窗口（不动 absoluteExpiresAt）
     hit.lastActive = now;
     hit.record.expiresAt = new Date(now + TOKEN_TTL).toISOString();
+    persistTokensAfterRenewal();
     return true;
   }
   // 磁盘兜底（服务重启后内存空，但 token 仍可能在有效期内）
