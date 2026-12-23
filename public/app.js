@@ -268,20 +268,24 @@
   let currentCodexGateway = '';
   let currentClaudeMode = 'local';
   const GATEWAY_OPTIONS = [
-    ['proxy-apirouter', '代理走 apirouter'],
-    ['proxy-llmproxy', '代理走 llmproxy'],
-    ['direct-apirouter', '直连 apirouter'],
-    ['direct-llmproxy', '直连 llmproxy'],
-    ['direct-mm_magpie', '直连 mm_magpie'],
+    ['direct-apirouter', 'apirouter'],
+    ['direct-llmproxy', 'llmproxy'],
+    ['direct-mm_magpie', 'mm_magpie'],
   ];
   const GATEWAY_LABELS = Object.fromEntries(GATEWAY_OPTIONS);
-  const GATEWAY_ALIASES = { apirouter: 'direct-apirouter', localproxy: 'proxy-apirouter' };
+  const GATEWAY_ALIASES = {
+    apirouter: 'direct-apirouter',
+    localproxy: 'direct-apirouter',
+    'proxy-apirouter': 'direct-apirouter',
+    'proxy-llmproxy': 'direct-llmproxy',
+    'proxy-mm_magpie': 'direct-mm_magpie',
+  };
   // agy 的空字符串/该哨兵值表示「不绑定网关」，交给 CLI 读 ~/.agents/antigravity.env
   // 或团队默认配置；其余 agent 仍必须有明确路由。
   const CLI_DEFAULT_GATEWAY = 'cli-default';
   const DEFAULT_NEW_SESSION_GATEWAYS = {
     claude: 'direct-llmproxy',
-    codex: 'proxy-llmproxy',
+    codex: 'direct-llmproxy',
     agy: '',
   };
   function normalizeGateway(value) {
@@ -308,7 +312,7 @@
     const targetAgent = normalizeAgent(agent);
     const active = normalizeGatewayForAgent(targetAgent, selected);
     const options = targetAgent === 'agy'
-      ? [[CLI_DEFAULT_GATEWAY, 'CLI / 默认配置'], ...GATEWAY_OPTIONS.filter(([value]) => value.startsWith('direct-'))]
+      ? [[CLI_DEFAULT_GATEWAY, 'CLI / 默认配置'], ...GATEWAY_OPTIONS]
       : GATEWAY_OPTIONS;
     return options.map(([value, label]) =>
       `<option value="${value}"${value === active ? ' selected' : ''}>${label}</option>`).join('');
@@ -2141,8 +2145,8 @@
     return {
       label: GATEWAY_LABELS[gateway],
       title: selected
-        ? `该会话代理选项：${GATEWAY_LABELS[gateway]}`
-        : `该会话未单独指定代理选项，当前跟随全局设置：${GATEWAY_LABELS[gateway]}`,
+        ? `该会话网关：${GATEWAY_LABELS[gateway]}`
+        : `该会话未单独指定网关，当前跟随全局设置：${GATEWAY_LABELS[gateway]}`,
     };
   }
 
@@ -2713,7 +2717,7 @@
       chatGateway.textContent = '自定义 Profile';
       chatGateway.title = `当前网关: 自定义 Profile${profile?.name ? `（${profile.name}）` : ''}`
         + `\nAPI Base: ${profile?.apiBase || '未设置'}`
-        + '\ncustom 模式不走四路由，要切网关先在设置里改回「本地配置」';
+        + '\ncustom 模式不走内置网关，要切网关先在设置里改回「本地配置」';
       chatGateway.disabled = true;
       chatGateway.hidden = false;
       if (chatGatewayAnchor) chatGatewayAnchor.hidden = false;
@@ -2722,7 +2726,7 @@
     }
     if (currentAgent === 'claude' && currentClaudeMode === 'custom') {
       chatGateway.textContent = '自定义模板';
-      chatGateway.title = '当前使用 Claude 自定义模板 endpoint，不经过四路由；切回「本地配置」后可选择代理或直连。';
+      chatGateway.title = '当前使用 Claude 自定义模板 endpoint，不经过内置网关；切回「本地配置」后可切换网关。';
       chatGateway.disabled = true;
       chatGateway.hidden = false;
       if (chatGatewayAnchor) chatGatewayAnchor.hidden = false;
@@ -2747,7 +2751,7 @@
       + `\n来源: ${sessionLevel ? '本会话创建时选择' : '全局配置（本会话未单独指定）'}`
       + (currentAgent === 'agy'
         ? '\nAntigravity 直接连接选定网关（下一轮生效）'
-        : '\n代理模式由 CC-Web 自动启动和守护；点击切换（下一轮生效）');
+        : '\n点击切换网关（下一轮生效）');
     chatGateway.disabled = false;
     chatGateway.hidden = false;
     if (chatGatewayAnchor) chatGatewayAnchor.hidden = false;
@@ -2759,11 +2763,8 @@
     if (!chatGatewayMenu) return;
     chatGatewayMenu.querySelectorAll('[data-gateway]').forEach((btn) => {
       const gatewayId = String(btn.dataset.gateway || '');
-      const isProxy = gatewayId.startsWith('proxy-');
-      // agy 只能选直连或 CLI 默认；其余 agent 没有「CLI 默认」这一档。
-      btn.hidden = currentAgent === 'agy'
-        ? isProxy
-        : gatewayId === CLI_DEFAULT_GATEWAY;
+      // 只有 agy 有「CLI 默认」这一档。
+      btn.hidden = currentAgent !== 'agy' && gatewayId === CLI_DEFAULT_GATEWAY;
       btn.classList.toggle('active', !!activeGateway && gatewayId === activeGateway);
     });
     // 没有可选中的网关（claude 会话、custom 模式、欢迎页）就不留开着的一半菜单
@@ -11326,8 +11327,7 @@
             </select>
           </div>
           <div class="settings-inline-note">
-            直接复用本机 <code>codex</code> 的登录态与 <code>~/.codex/config.toml</code>。
-            代理选项由 CC-Web 自动启动并守护 <code>codex_api_proxy.py</code>（127.0.0.1:8787）；直连选项不经过代理。
+            直接复用本机 <code>codex</code> 的登录态与 <code>~/.codex/config.toml</code>，请求直接发送到所选网关。
           </div>
         `;
         panel.querySelector('#codex-profile-select').addEventListener('change', (e) => {
@@ -11953,7 +11953,7 @@
           </div>
           <div style="display:flex;gap:8px;align-items:center;margin-bottom:12px">
             <span style="opacity:0.75;white-space:nowrap;font-size:0.92em">网关</span>
-            <select class="settings-select" id="ns-gateway-select" style="flex:1" title="${targetAgent === 'agy' ? '选择 Antigravity 直连网关' : '选择本会话的代理/直连及上游；代理由 CC-Web 自动启动和守护'}">
+            <select class="settings-select" id="ns-gateway-select" style="flex:1" title="${targetAgent === 'agy' ? '选择 Antigravity 网关' : '选择本会话使用的网关'}">
               ${gatewayOptionsHtml(defaultNewSessionGateway(targetAgent), targetAgent)}
             </select>
           </div>

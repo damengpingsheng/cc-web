@@ -91,10 +91,6 @@ const {
   defaultNewSessionGateway,
 } = require(path.join(REPO_DIR, 'lib', 'gateway-routing.js'));
 const {
-  createCodexProxyManager,
-  isCompatibleHealth,
-} = require(path.join(REPO_DIR, 'lib', 'codex-proxy-manager.js'));
-const {
   calculateCacheHitRate,
   calculateOutputTokensPerSecond,
   createTurnStats,
@@ -865,8 +861,6 @@ function testGatewayEnv() {
 
 function testGatewayRouting() {
   const expected = [
-    ['proxy-apirouter', 'proxy', 'apirouter'],
-    ['proxy-llmproxy', 'proxy', 'llmproxy'],
     ['direct-apirouter', 'direct', 'apirouter'],
     ['direct-llmproxy', 'direct', 'llmproxy'],
     ['direct-mm_magpie', 'direct', 'mm_magpie'],
@@ -876,11 +870,14 @@ function testGatewayRouting() {
     assert(normalizeGateway(id) === id, `Route ${id} must survive normalization`);
   }
   assert(normalizeGateway('apirouter') === 'direct-apirouter', 'Legacy apirouter must map to direct-apirouter');
-  assert(normalizeGateway('localproxy') === 'proxy-apirouter', 'Legacy localproxy must map to proxy-apirouter');
+  assert(normalizeGateway('localproxy') === 'direct-apirouter', 'Legacy localproxy must map to direct-apirouter');
+  assert(normalizeGateway('proxy-apirouter') === 'direct-apirouter', 'Legacy proxy-apirouter must map to direct-apirouter');
+  assert(normalizeGateway('proxy-llmproxy') === 'direct-llmproxy', 'Legacy proxy-llmproxy must map to direct-llmproxy');
+  assert(normalizeGateway('proxy-mm_magpie') === 'direct-mm_magpie', 'Legacy proxy-mm_magpie must map to direct-mm_magpie');
   assert(defaultNewSessionGateway('claude') === 'direct-llmproxy',
     'New Claude sessions must default to direct llmproxy');
-  assert(defaultNewSessionGateway('codex') === 'proxy-llmproxy',
-    'New Codex sessions must default to proxy llmproxy');
+  assert(defaultNewSessionGateway('codex') === 'direct-llmproxy',
+    'New Codex sessions must default to direct llmproxy');
   assert(defaultNewSessionGateway('agy') === '',
     'New Antigravity sessions must default to the CLI default (empty gateway)');
 
@@ -907,7 +904,8 @@ function testAntigravityRuntimeErrorClassification() {
     + 'this account\'s access to Antigravity for violating the Terms of Service (HTTP 403)"}';
   const disabledMessage = classify(disabled, 'direct-mm_magpie');
   assert(/上游账号不可用/.test(disabledMessage)
-    && /直连 mm_magpie/.test(disabledMessage)
+    && /mm_magpie/.test(disabledMessage)
+    && !/直连/.test(disabledMessage)
     && /Google 禁用/.test(disabledMessage),
   `A disabled upstream Antigravity account must be named explicitly (got ${disabledMessage})`);
   assert(!/(?:请检查|请确认).*API Key/.test(disabledMessage),
@@ -921,7 +919,8 @@ function testAntigravityRuntimeErrorClassification() {
   const unauthorized = 'HTTP 401 authentication failed: invalid API key';
   const unauthorizedMessage = classify(unauthorized, 'direct-mm_magpie');
   assert(/网关鉴权失败/.test(unauthorizedMessage)
-    && /直连 mm_magpie/.test(unauthorizedMessage)
+    && /mm_magpie/.test(unauthorizedMessage)
+    && !/直连/.test(unauthorizedMessage)
     && /该网关对应的 API Key/.test(unauthorizedMessage),
   `A real 401 must identify the selected gateway key (got ${unauthorizedMessage})`);
   assert(!/antigravity\.env/.test(unauthorizedMessage),
@@ -958,11 +957,10 @@ function testCodexGatewayHeaderCases() {
       : upstream === 'mm_magpie'
         ? { baseUrl: 'https://mm.example', authToken: 'mm-magpie-token' }
         : { baseUrl: 'https://apirouter.example', authToken: 'apirouter-token' },
-    codexProxyBaseUrl: () => 'http://127.0.0.1:8799',
     gatewayParts,
     CLAUDE_PATH: '', CODEX_PATH: '', MODEL_MAP: {},
     loadModelConfig: () => ({}), applyCustomTemplateToSettings: () => {},
-    loadCodexConfig: () => ({ gateway: 'proxy-apirouter' }),
+    loadCodexConfig: () => ({ gateway: 'direct-apirouter' }),
     prepareCodexCustomRuntime: () => ({ mode: 'local' }),
     wsSend: () => {}, truncateObj: (x) => x, sanitizeToolInput: (_, x) => x,
     isInjectedClaudeUserEntry: () => false, loadSession: () => null, saveSession: () => {},
@@ -973,15 +971,15 @@ function testCodexGatewayHeaderCases() {
   });
   const providerOverride = spec.args.find((arg) => arg.startsWith('model_providers.ccweb_gateway={'));
   assert(providerOverride, 'Codex gateway provider must be passed as one TOML table');
-  assert(providerOverride.includes('base_url="http://127.0.0.1:8799/llmproxy/v1"'), 'Codex proxy llmproxy route must use the managed proxy base URL');
+  assert(providerOverride.includes('base_url="https://llmproxy.example/v1"'), 'Codex legacy proxy-llmproxy route must connect directly to llmproxy');
   assert(providerOverride.includes('env_key="LLMPROXY_API_KEY"'),
-    'Codex proxy llmproxy route must read the route-specific key, not the shared OPENAI_API_KEY');
+    'Codex llmproxy route must read the route-specific key, not the shared OPENAI_API_KEY');
   assert(providerOverride.includes('env_http_headers={"X-LiteLLM-End-User-Id"="CODEX_LITELLM_END_USER_ID",'),
-    'Codex localproxy provider must send the LiteLLM end-user header from the injected environment');
+    'Codex provider must send the LiteLLM end-user header from the injected environment');
   assert(providerOverride.includes('"X-Client-Hostname"="CODEX_CLIENT_HOSTNAME"}'),
-    'Codex localproxy provider must send the client hostname from the injected environment');
+    'Codex provider must send the client hostname from the injected environment');
   assert(providerOverride.includes('capabilities={remote_compaction="unsupported"}'),
-    'Codex gateway provider must disable remote compaction: name="OpenAI" would otherwise trip the proxy on compaction_trigger');
+    'Codex gateway provider must disable remote compaction: name="OpenAI" would otherwise trigger compaction_trigger');
   assert(spec.env.CODEX_LITELLM_END_USER_ID === 'huxiaojie', 'Codex child process must receive the end-user environment');
   assert(spec.env.CODEX_CLIENT_HOSTNAME === 'test-host', 'Codex child process must receive the client-hostname environment');
   assert(spec.codexProvider === 'ccweb_gateway', 'A new Codex thread must use the ccweb_gateway provider identity');
@@ -990,18 +988,17 @@ function testCodexGatewayHeaderCases() {
     model: 'gpt-6-astra', permissionMode: 'yolo', cwd: '/tmp', codexGateway: 'direct-apirouter',
   });
   const directProvider = direct.args.find((arg) => arg.startsWith('model_providers.ccweb_gateway={'));
-  assert(directProvider.includes('base_url="https://apirouter.example/v1"'), 'Codex direct route must bypass the proxy');
+  assert(directProvider.includes('base_url="https://apirouter.example/v1"'), 'Codex direct route must use apirouter directly');
   assert(directProvider.includes('env_key="APIROUTER_API_KEY"'),
-    'Codex direct apirouter route must read APIROUTER_API_KEY even when the CLI wrapper reloads shared env');
-  assert(!direct.args.join(' ').includes('127.0.0.1:8799'), 'Codex direct route must not reference the proxy');
+    'Codex apirouter route must read APIROUTER_API_KEY even when the CLI wrapper reloads shared env');
 
-  const proxyApiRouter = runtime.buildCodexSpawnSpec({
+  const legacyProxyApiRouter = runtime.buildCodexSpawnSpec({
     model: 'gpt-6-astra', permissionMode: 'yolo', cwd: '/tmp', codexGateway: 'proxy-apirouter',
   });
-  const proxyApiRouterProvider = proxyApiRouter.args.find((arg) => arg.startsWith('model_providers.ccweb_gateway={'));
-  assert(proxyApiRouterProvider.includes('base_url="http://127.0.0.1:8799/apirouter/v1"')
-    && proxyApiRouterProvider.includes('env_key="APIROUTER_API_KEY"'),
-  'Codex new proxy-apirouter threads must use the APIRouter path and route-specific key');
+  const legacyProxyApiRouterProvider = legacyProxyApiRouter.args.find((arg) => arg.startsWith('model_providers.ccweb_gateway={'));
+  assert(legacyProxyApiRouterProvider.includes('base_url="https://apirouter.example/v1"')
+    && legacyProxyApiRouterProvider.includes('env_key="APIROUTER_API_KEY"'),
+  'Codex legacy proxy-apirouter threads must connect directly to APIRouter with its route-specific key');
 
   const directLlmproxy = runtime.buildCodexSpawnSpec({
     model: 'gpt-6-astra', permissionMode: 'yolo', cwd: '/tmp', codexGateway: 'direct-llmproxy',
@@ -1027,8 +1024,8 @@ function testCodexGatewayHeaderCases() {
   assert(resumedProxy.args.includes('model_provider="localproxy"'),
     'Resuming a historical Codex thread must preserve its provider identity');
   const resumedProxyOverride = resumedProxy.args.find((arg) => arg.startsWith('model_providers.localproxy={'));
-  assert(resumedProxyOverride?.includes('base_url="http://127.0.0.1:8799/llmproxy/v1"'),
-    'A resumed thread must use the current route base URL under its historical provider');
+  assert(resumedProxyOverride?.includes('base_url="https://llmproxy.example/v1"'),
+    'A resumed thread must connect directly to the selected route base URL under its historical provider');
   assert(!resumedProxy.args.join(' ').includes('model_provider="ccweb_gateway"'),
     'A resumed historical thread must not be switched to ccweb_gateway');
 
@@ -1042,25 +1039,25 @@ function testCodexGatewayHeaderCases() {
   assert(resumedDirectOverride?.includes('base_url="https://apirouter.example/v1"'),
     'A resumed thread direct route must update base_url without renaming the provider');
 
-  const claudeProxySettingsPath = '/tmp/cc-web-claude-proxy-settings.json';
-  const claudeProxy = runtime.buildClaudeSpawnSpec(
+  const claudeLegacyProxySettingsPath = '/tmp/cc-web-claude-proxy-settings.json';
+  const claudeLegacyProxy = runtime.buildClaudeSpawnSpec(
     { model: 'claude-opus', permissionMode: 'yolo', cwd: '/tmp', codexGateway: 'proxy-apirouter' },
-    { settingsPath: claudeProxySettingsPath },
+    { settingsPath: claudeLegacyProxySettingsPath },
   );
-  assert(claudeProxy.env.ANTHROPIC_BASE_URL === 'http://127.0.0.1:8799/apirouter', 'Claude proxy route must use the selected proxy path');
-  assert(claudeProxy.env.ANTHROPIC_AUTH_TOKEN === 'apirouter-token', 'Claude proxy route must use the selected upstream token');
-  assert(claudeProxy.args[claudeProxy.args.indexOf('--settings') + 1] === claudeProxySettingsPath,
+  assert(claudeLegacyProxy.env.ANTHROPIC_BASE_URL === 'https://apirouter.example', 'Claude legacy proxy route must connect directly to apirouter');
+  assert(claudeLegacyProxy.env.ANTHROPIC_AUTH_TOKEN === 'apirouter-token', 'Claude route must use the selected upstream token');
+  assert(claudeLegacyProxy.args[claudeLegacyProxy.args.indexOf('--settings') + 1] === claudeLegacyProxySettingsPath,
     'Claude --settings must reference a private file instead of embedding credentials in argv');
-  assert(!claudeProxy.args.join(' ').includes('apirouter-token'),
+  assert(!claudeLegacyProxy.args.join(' ').includes('apirouter-token'),
     'Claude auth token must never be exposed through process arguments or spawn logs');
-  const claudeProxySettings = claudeProxy.settingsEnv;
-  assert(claudeProxySettings.ANTHROPIC_BASE_URL === 'http://127.0.0.1:8799/apirouter',
-    'Claude proxy settings must override the wrapper login environment base URL');
-  assert(claudeProxySettings.ANTHROPIC_AUTH_TOKEN === 'apirouter-token',
-    'Claude proxy settings must override the wrapper login environment token');
-  assert(claudeProxySettings.ANTHROPIC_CUSTOM_HEADERS.includes('X-LiteLLM-End-User-Id: huxiaojie'),
+  const claudeLegacyProxySettings = claudeLegacyProxy.settingsEnv;
+  assert(claudeLegacyProxySettings.ANTHROPIC_BASE_URL === 'https://apirouter.example',
+    'Claude settings must override the wrapper login environment base URL');
+  assert(claudeLegacyProxySettings.ANTHROPIC_AUTH_TOKEN === 'apirouter-token',
+    'Claude settings must override the wrapper login environment token');
+  assert(claudeLegacyProxySettings.ANTHROPIC_CUSTOM_HEADERS.includes('X-LiteLLM-End-User-Id: huxiaojie'),
     'Claude route settings must preserve the LiteLLM end-user header');
-  assert(claudeProxySettings.ANTHROPIC_CUSTOM_HEADERS.includes('X-Client-Hostname: test-host'),
+  assert(claudeLegacyProxySettings.ANTHROPIC_CUSTOM_HEADERS.includes('X-Client-Hostname: test-host'),
     'Claude route settings must preserve the client hostname header');
   const claudeDirectSettingsPath = '/tmp/cc-web-claude-direct-settings.json';
   const claudeDirect = runtime.buildClaudeSpawnSpec(
@@ -1076,232 +1073,6 @@ function testCodexGatewayHeaderCases() {
     && claudeDirectSettings.ANTHROPIC_AUTH_TOKEN === 'llmproxy-token',
   'Claude direct llmproxy settings must match the selected route');
   console.log('Gateway runtime checks passed.');
-}
-
-async function testCodexProxyManager() {
-  const compatibleHealth = {
-    status: 200,
-    body: {
-      ok: true,
-      version: 2,
-      routes: ['/apirouter/v1/responses', '/llmproxy/v1/responses', '/apirouter/v1/messages', '/llmproxy/v1/messages'],
-      upstreams: { apirouter: true, llmproxy: true },
-    },
-  };
-  assert(isCompatibleHealth(compatibleHealth), 'Version 2 dual-route health response must be compatible');
-  assert(!isCompatibleHealth({ status: 200, body: { ok: true, upstream: 'legacy' } }), 'Legacy proxy health must not be reused');
-
-  const external = createCodexProxyManager({
-    port: 8787,
-    proxyPath: __filename,
-    logsDir: os.tmpdir(),
-    healthImpl: async () => compatibleHealth,
-  });
-  assert(await external.ensureReady() === 'http://127.0.0.1:8787', 'Compatible external proxy must be reused');
-  assert(external.status().managed === false, 'Reused external proxy must not be marked as owned');
-
-  let externalAlive = true;
-  let ownedStarted = false;
-  let takeoverAttempts = 0;
-  const takeoverLogs = [];
-  const takeoverPort = await getFreePort();
-  const takeover = createCodexProxyManager({
-    port: takeoverPort,
-    proxyPath: path.join(REPO_DIR, 'lib', 'gateway-routing.js'),
-    logsDir: os.tmpdir(),
-    spawnImpl: () => {
-      takeoverAttempts += 1;
-      ownedStarted = true;
-      const replacement = new (require('events').EventEmitter)();
-      replacement.pid = 4244;
-      replacement.exitCode = null;
-      return replacement;
-    },
-    portAvailableImpl: async () => true,
-    healthImpl: async (port) => {
-      if (port !== takeoverPort) return { status: 0 };
-      if (!externalAlive) await sleep(20);
-      return externalAlive || ownedStarted ? compatibleHealth : { status: 0 };
-    },
-    log: (level, event, detail) => takeoverLogs.push({ level, event, detail }),
-    resolveUpstreams: () => ({ apirouter: 'https://api.example/v1', llmproxy: 'https://llm.example/v1' }),
-    healthCheckIntervalMs: 10,
-    externalFailureThreshold: 2,
-    takeoverTimeoutMs: 300,
-  });
-  assert(await takeover.ensureReady() === `http://127.0.0.1:${takeoverPort}`,
-    'External proxy must still be reused before takeover');
-  await sleep(50);
-  assert(takeoverAttempts === 0, 'A healthy reused proxy must not be replaced');
-  externalAlive = false;
-  const takeoverDeadline = Date.now() + 1500;
-  while (!takeover.status().managed && Date.now() < takeoverDeadline) await sleep(20);
-  assert(takeover.status().managed === true,
-    'CC-Web must take over a vanished external proxy so an already-running CLI can reconnect');
-  assert(takeover.status().port === takeoverPort,
-    'External proxy takeover must reuse the original port instead of moving to a nearby one');
-  assert(takeoverAttempts === 1, 'External proxy takeover must start exactly one owned process');
-  assert(takeoverLogs.filter((entry) => entry.event === 'codex_proxy_external_missing').length === 1,
-    'Concurrent health checks must schedule exactly one external proxy takeover');
-  takeover.stop();
-
-  let flapping = false;
-  let flappingStarts = 0;
-  const flappingPort = await getFreePort();
-  const flappingManager = createCodexProxyManager({
-    port: flappingPort,
-    proxyPath: path.join(REPO_DIR, 'lib', 'gateway-routing.js'),
-    logsDir: os.tmpdir(),
-    spawnImpl: () => {
-      flappingStarts += 1;
-      const replacement = new (require('events').EventEmitter)();
-      replacement.pid = 4245;
-      replacement.exitCode = null;
-      return replacement;
-    },
-    portAvailableImpl: async () => true,
-    healthImpl: async () => (flapping ? { status: 0 } : compatibleHealth),
-    resolveUpstreams: () => ({ apirouter: 'https://api.example/v1', llmproxy: 'https://llm.example/v1' }),
-    healthCheckIntervalMs: 10,
-    externalFailureThreshold: 2,
-  });
-  assert(await flappingManager.ensureReady() === `http://127.0.0.1:${flappingPort}`,
-    'Flapping test must begin by reusing the external proxy');
-  flapping = true;
-  await sleep(25);
-  flapping = false;
-  await sleep(100);
-  assert(flappingStarts === 0, 'A transient external health failure must not replace a recovered proxy');
-  flappingManager.stop();
-
-  let fallbackHealthPort = null;
-  let fallbackHealthUp = false;
-  let fallbackSpawned = false;
-  let fallbackExternalAlive = true;
-  const fallbackPort = await getFreePort();
-  const fallbackManager = createCodexProxyManager({
-    port: fallbackPort,
-    proxyPath: path.join(REPO_DIR, 'lib', 'gateway-routing.js'),
-    logsDir: os.tmpdir(),
-    spawnImpl: () => {
-      fallbackSpawned = true;
-      const replacement = new (require('events').EventEmitter)();
-      replacement.pid = 4246;
-      replacement.exitCode = null;
-      return replacement;
-    },
-    portAvailableImpl: async (port) => port !== fallbackPort,
-    healthImpl: async (port) => {
-      if (port === fallbackPort && fallbackExternalAlive && !fallbackSpawned) return compatibleHealth;
-      return fallbackHealthUp && port === fallbackHealthPort ? compatibleHealth : { status: 0 };
-    },
-    resolveUpstreams: () => ({ apirouter: 'https://api.example/v1', llmproxy: 'https://llm.example/v1' }),
-    healthCheckIntervalMs: 10,
-    externalFailureThreshold: 2,
-    takeoverTimeoutMs: 100,
-  });
-  assert(await fallbackManager.ensureReady() === `http://127.0.0.1:${fallbackPort}`,
-    'Fallback test must begin by reusing the external proxy');
-  fallbackExternalAlive = false;
-  fallbackHealthPort = await getFreePort();
-  fallbackHealthUp = true;
-  const fallbackDeadline = Date.now() + 1500;
-  while (!fallbackManager.status().managed && Date.now() < fallbackDeadline) await sleep(20);
-  assert(fallbackManager.status().managed === true,
-    'A taken-over proxy must recover on a nearby port when another process occupies the preferred port');
-  assert(fallbackManager.status().port !== fallbackPort,
-    'Busy-port fallback must use a different port');
-  fallbackManager.stop();
-
-  let interruptedFallbackSpawned = false;
-  let interruptedExternalAlive = true;
-  const interruptedLogs = [];
-  const interruptedPort = await getFreePort();
-  const interruptedManager = createCodexProxyManager({
-    port: interruptedPort,
-    proxyPath: path.join(REPO_DIR, 'lib', 'gateway-routing.js'),
-    logsDir: os.tmpdir(),
-    spawnImpl: () => {
-      interruptedFallbackSpawned = true;
-      const replacement = new (require('events').EventEmitter)();
-      replacement.pid = 4247;
-      replacement.exitCode = null;
-      return replacement;
-    },
-    portAvailableImpl: async (port) => port !== interruptedPort,
-    healthImpl: async (port) => {
-      if (port === interruptedPort && interruptedExternalAlive && !interruptedFallbackSpawned) {
-        return compatibleHealth;
-      }
-      return { status: 0 };
-    },
-    log: (level, event, detail) => interruptedLogs.push({ level, event, detail }),
-    resolveUpstreams: () => ({ apirouter: 'https://api.example/v1', llmproxy: 'https://llm.example/v1' }),
-    healthCheckIntervalMs: 10,
-    externalFailureThreshold: 2,
-    takeoverTimeoutMs: 50,
-    startupTimeoutMs: 500,
-  });
-  assert(await interruptedManager.ensureReady() === `http://127.0.0.1:${interruptedPort}`,
-    'Interrupted fallback test must begin by reusing the external proxy');
-  interruptedExternalAlive = false;
-  const interruptedDeadline = Date.now() + 1000;
-  while (!interruptedFallbackSpawned && Date.now() < interruptedDeadline) await sleep(10);
-  assert(interruptedFallbackSpawned, 'Interrupted fallback test must reach the nearby-port spawn');
-  interruptedManager.stop();
-  await sleep(100);
-  assert(!interruptedLogs.some((entry) => entry.event === 'codex_proxy_takeover_failed'),
-    'Stopping during nearby-port fallback must not report a takeover failure');
-
-  const fakeChild = new (require('events').EventEmitter)();
-  fakeChild.pid = 4242;
-  fakeChild.exitCode = null;
-  let spawnedArgs = null;
-  let healthChecks = 0;
-  const owned = createCodexProxyManager({
-    port: 8787,
-    proxyPath: path.join(REPO_DIR, 'lib', 'gateway-routing.js'),
-    logsDir: os.tmpdir(),
-    spawnImpl: (command, args) => { spawnedArgs = { command, args }; return fakeChild; },
-    portAvailableImpl: async (port) => port === 8788,
-    healthImpl: async (port) => (port < 8788 ? { status: 0 } : compatibleHealth),
-    resolveUpstreams: () => ({ apirouter: 'https://api.example/v1', llmproxy: 'https://llm.example/v1' }),
-    startupTimeoutMs: 500,
-  });
-  assert(await owned.ensureReady() === 'http://127.0.0.1:8788', 'Occupied incompatible port must select a nearby free port');
-  assert(spawnedArgs.args.includes('--apirouter-upstream') && spawnedArgs.args.includes('--llmproxy-upstream'), 'Managed proxy must receive both upstream arguments');
-  assert(owned.status().managed === true, 'Self-started proxy must be marked as owned');
-  owned.stop();
-  assert(owned.status().managed === true, 'Stopping must not start another proxy');
-
-  let attempts = 0;
-  const retryPort = await getFreePort();
-  const retryable = createCodexProxyManager({
-    port: retryPort,
-    proxyPath: path.join(REPO_DIR, 'lib', 'gateway-routing.js'),
-    logsDir: os.tmpdir(),
-    spawnImpl: () => {
-      attempts += 1;
-      if (attempts === 1) throw new Error('transient spawn failure');
-      const retryChild = new (require('events').EventEmitter)();
-      retryChild.pid = 4243;
-      retryChild.exitCode = null;
-      return retryChild;
-    },
-    portAvailableImpl: async () => true,
-    healthImpl: async (port) => ((port === retryPort && attempts < 2) ? { status: 0 } : compatibleHealth),
-    resolveUpstreams: () => ({ apirouter: 'https://api.example/v1', llmproxy: 'https://llm.example/v1' }),
-    startupTimeoutMs: 500,
-  });
-  let firstStartError = null;
-  try { await retryable.ensureReady(); } catch (error) { firstStartError = error; }
-  assert(firstStartError && /transient spawn failure/.test(firstStartError.message),
-    'The first managed proxy startup failure must be reported to its caller');
-  assert(await retryable.ensureReady() === `http://127.0.0.1:${retryPort}`,
-    'A failed initial proxy startup must be retryable without restarting CC-Web');
-  assert(attempts === 2, 'Retry must invoke the proxy spawn path again');
-  retryable.stop();
-  console.log('Codex proxy manager checks passed.');
 }
 
 async function testPerSessionGatewayRoutes() {
@@ -1341,7 +1112,7 @@ async function testPerSessionGatewayRoutes() {
   const proxyPort = proxyServer.address().port;
   const port = await getFreePort();
   const password = 'GatewayRoutes!234';
-  const gateways = ['proxy-apirouter', 'proxy-llmproxy', 'direct-apirouter', 'direct-llmproxy', 'direct-mm_magpie'];
+  const gateways = ['direct-apirouter', 'direct-llmproxy', 'direct-mm_magpie'];
 
   try {
     await withServer({
@@ -1412,8 +1183,6 @@ async function testPerSessionGatewayRoutes() {
         .map((line) => { try { return JSON.parse(line); } catch { return null; } })
         .filter((item) => item?.event === 'process_spawn' && item.agent === 'codex');
       const expectedUrls = {
-        'proxy-apirouter': `http://127.0.0.1:${proxyPort}/apirouter/v1`,
-        'proxy-llmproxy': `http://127.0.0.1:${proxyPort}/llmproxy/v1`,
         'direct-apirouter': 'https://apirouter.example/v1',
         'direct-llmproxy': 'https://llmproxy.example/v1',
         'direct-mm_magpie': 'https://mm.example/v1',
@@ -1471,11 +1240,11 @@ async function testPerSessionGatewayRoutes() {
         'Legacy resume must retain the thread provider instead of using ccweb_gateway');
       assert(legacySpawn.args.includes('model_providers.localproxy={'),
         'Legacy resume must define the provider table under the historical name');
-      assert(legacySpawn.args.includes(`base_url="http://127.0.0.1:${proxyPort}/llmproxy/v1"`),
-        'Legacy resume must still honor the currently selected gateway route');
+      assert(legacySpawn.args.includes('base_url="https://llmproxy.example/v1"'),
+        'Legacy resume must connect directly to the normalized gateway route');
 
       pages[0].ws.send(JSON.stringify({
-        type: 'set_session_gateway', sessionId: legacySessionId, gateway: 'proxy-apirouter',
+        type: 'set_session_gateway', sessionId: legacySessionId, gateway: 'direct-apirouter',
       }));
       await nextMessage(pages[0].messages, pages[0].ws,
         (msg) => msg.type === 'session_gateway' && msg.sessionId === legacySessionId);
@@ -1493,7 +1262,7 @@ async function testPerSessionGatewayRoutes() {
         .pop();
       assert(switchedSpawn?.args.includes('model_provider="localproxy"'),
         'Switching the route must not change the legacy thread provider identity');
-      assert(switchedSpawn?.args.includes(`base_url="http://127.0.0.1:${proxyPort}/apirouter/v1"`),
+      assert(switchedSpawn?.args.includes('base_url="https://apirouter.example/v1"'),
         'Switching the route must update the legacy provider base_url');
       for (const page of pages) page.ws.close();
     });
@@ -2252,7 +2021,6 @@ async function main() {
   testGatewayRouting();
   testAntigravityRuntimeErrorClassification();
   testCodexGatewayHeaderCases();
-  await testCodexProxyManager();
   await testPerSessionGatewayRoutes();
   testApirouterUsageFormatting();
   testSessionHistorySync();
@@ -5942,7 +5710,8 @@ async function testAntigravityIntegration() {
     ws.send(JSON.stringify({ type: 'message', text: 'trigger agy upstream disabled', sessionId, mode: 'yolo', agent: 'agy' }));
     const disabledErr = await nextMessage(messages, ws, (msg) => msg.type === 'error');
     assert(/Antigravity 上游账号不可用/.test(disabledErr.message || '')
-      && /直连 apirouter/.test(disabledErr.message || '')
+      && /apirouter/.test(disabledErr.message || '')
+      && !/直连/.test(disabledErr.message || '')
       && /Google 禁用/.test(disabledErr.message || ''),
     `agy disabled upstream account must surface as an upstream account failure (got ${disabledErr.message})`);
     assert(!/(?:请检查|请确认).*API Key/.test(disabledErr.message || ''),
@@ -6200,21 +5969,19 @@ async function testAntigravityReviewFixes() {
       (a) => (a === 'codex' || a === 'agy' ? a : 'claude'),
       normalizeGatewayForAgent,
       {
-        'proxy-apirouter': '代理走 apirouter',
-        'proxy-llmproxy': '代理走 llmproxy',
-        'direct-apirouter': '直连 apirouter',
-        'direct-llmproxy': '直连 llmproxy',
-        'direct-mm_magpie': '直连 mm_magpie',
+        'direct-apirouter': 'apirouter',
+        'direct-llmproxy': 'llmproxy',
+        'direct-mm_magpie': 'mm_magpie',
       },
       'local',
-      { gateway: 'proxy-apirouter' },
+      { gateway: 'direct-apirouter' },
     );
     const emptyAgyOverview = getGatewayFn({ agent: 'agy', codexGateway: '' });
     assert(emptyAgyOverview.label === 'CLI / 默认配置',
       `Empty agy session overview gateway must show CLI / 默认配置, got ${emptyAgyOverview.label}`);
     const explicitAgyOverview = getGatewayFn({ agent: 'agy', codexGateway: 'direct-llmproxy' });
-    assert(explicitAgyOverview.label === '直连 llmproxy',
-      `Explicit agy session overview gateway must show 直连 llmproxy, got ${explicitAgyOverview.label}`);
+    assert(explicitAgyOverview.label === 'llmproxy',
+      `Explicit agy session overview gateway must show llmproxy, got ${explicitAgyOverview.label}`);
   }
 
   // 3. Async new_session stale view guards under slow `agy models`
@@ -6923,11 +6690,9 @@ async function testAntigravityReviewRound2Fixes() {
       uiNormalizeAgent,
       uiNormalizeGatewayForAgent,
       [
-        ['proxy-apirouter', '代理走 apirouter'],
-        ['proxy-llmproxy', '代理走 llmproxy'],
-        ['direct-apirouter', '直连 apirouter'],
-        ['direct-llmproxy', '直连 llmproxy'],
-        ['direct-mm_magpie', '直连 mm_magpie'],
+        ['direct-apirouter', 'apirouter'],
+        ['direct-llmproxy', 'llmproxy'],
+        ['direct-mm_magpie', 'mm_magpie'],
       ],
       CLI_DEFAULT_GATEWAY,
     );
@@ -9118,232 +8883,6 @@ async function testReviewRound7Checks() {
     }
   }
 
-  // 7. D1：RUNTIME.md 承诺 CLI 启动前停止不留历史。让 Codex 的代理就绪一直
-  //    pending，在待启动窗口内停止：CLI 启动 0 次，历史也不能留下已取消的消息。
-  {
-    const proxyServer = http.createServer((req, res) => {
-      if (req.url !== '/health') {
-        res.writeHead(404);
-        res.end();
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        ok: true,
-        version: 2,
-        routes: ['/apirouter/v1/responses', '/llmproxy/v1/responses', '/apirouter/v1/messages', '/llmproxy/v1/messages'],
-        upstreams: { apirouter: true, llmproxy: true },
-      }));
-    });
-    await new Promise((resolve, reject) => {
-      proxyServer.once('error', reject);
-      proxyServer.listen(0, '127.0.0.1', resolve);
-    });
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-pending-stop-history-'));
-    const cfg = path.join(root, 'config');
-    const sess = path.join(root, 'sessions');
-    const logs = path.join(root, 'logs');
-    const home = path.join(root, 'home');
-    for (const d of [cfg, sess, logs, home]) mkdirp(d);
-    // 不返回健康响应的假代理：ensureReady 会一直轮询到 startupTimeout，
-    // 给待启动窗口留出稳定的 await 区间（真实场景是代理启动慢）。
-    const fakeProxyPath = path.join(root, 'fake_codex_api_proxy.py');
-    const fakeProxyPidFile = path.join(root, 'fake-proxy.pid');
-    const fakeProxyHitFile = path.join(root, 'fake-proxy.hit');
-    fs.writeFileSync(fakeProxyPath, [
-      'import sys, os, http.server',
-      'args = sys.argv[1:]',
-      'port = int(args[args.index("--port") + 1])',
-      'open(os.environ["FAKE_PROXY_PID_FILE"], "w").write(str(os.getpid()))',
-      'class H(http.server.BaseHTTPRequestHandler):',
-      '    def do_GET(self):',
-      '        open(os.environ["FAKE_PROXY_HIT_FILE"], "w").write(self.path)',
-      '        self.send_response(503)',
-      '        self.end_headers()',
-      '    def log_message(self, *a):',
-      '        pass',
-      'http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()',
-    ].join('\n'));
-    const readSpawnCount = makeSpawnCounter(path.join(logs, 'process.log'));
-    const sessionId = 'codex-pending-stop-history';
-    fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
-      id: sessionId,
-      title: 'codex pending stop',
-      titleSource: 'prompt',
-      created: '2026-12-01T00:00:00.000Z',
-      updated: '2026-12-01T00:00:00.000Z',
-      agent: 'codex',
-      model: 'gpt-5.5',
-      codexGateway: 'direct-apirouter',
-      permissionMode: 'yolo',
-      totalCost: 0,
-      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
-      messages: [],
-      cwd: home,
-    }, null, 2));
-
-    const port = await getFreePort();
-    const pass = 'PendingStopHistory!123';
-    try {
-      await withServer({
-        PORT: String(port),
-        CC_WEB_PASSWORD: pass,
-        CC_WEB_CONFIG_DIR: cfg,
-        CC_WEB_SESSIONS_DIR: sess,
-        CC_WEB_LOGS_DIR: logs,
-        HOME: home,
-        CLAUDE_PATH: MOCK_CLAUDE,
-        CODEX_PATH: MOCK_CODEX,
-        AGY_PATH: MOCK_AGY,
-        CC_WEB_CODEX_PROXY_DISABLED: '0',
-        CC_WEB_CODEX_PROXY_PATH: fakeProxyPath,
-        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
-        // 独立端口，避免连到本机已在跑的 codex_api_proxy 而绕过假代理。
-        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
-        FAKE_PROXY_PID_FILE: fakeProxyPidFile,
-        FAKE_PROXY_HIT_FILE: fakeProxyHitFile,
-        APIROUTER_BASE_URL: `http://127.0.0.1:${proxyServer.address().port}/apirouter/v1`,
-        APIROUTER_API_KEY: 'sk-api-unit',
-        LLMPROXY_BASE_URL: `http://127.0.0.1:${proxyServer.address().port}/llmproxy/v1`,
-        LLMPROXY_API_KEY: 'sk-llm-unit',
-      }, async () => {
-        const tab = await connectWs(port, pass);
-        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
-        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
-        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
-        const spawnsBefore = readSpawnCount();
-
-        // proxy-apirouter 走代理，ensureReady 在待启动窗口里 await。
-        tab.ws.send(JSON.stringify({
-          type: 'set_session_gateway', sessionId, gateway: 'proxy-apirouter',
-        }));
-        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_gateway' && m.sessionId === sessionId, 15000);
-        tab.ws.send(JSON.stringify({
-          type: 'message', text: 'cancelled before the CLI starts', sessionId, agent: 'codex', mode: 'yolo',
-        }));
-        // 等到假代理真的收到健康检查再停止：固定 sleep 可能停在校验之前，
-        // 断言就变成“没进入待启动窗口也不会启动”，测不出落盘时序。
-        await waitForCondition(() => fs.existsSync(fakeProxyHitFile),
-          'The fake codex proxy must receive a health check before stop', 15000);
-        tab.ws.send(JSON.stringify({ type: 'abort' }));
-        const done = await nextMessage(tab.messages, tab.ws,
-          (m) => m.type === 'done' && (m.sessionId === sessionId || !m.sessionId), 30000);
-        assert(done.willContinue === false, 'A pending stop must reply willContinue=false');
-        assert(readSpawnCount() - spawnsBefore === 0,
-          `A stop before the CLI starts must not spawn anything (got ${readSpawnCount() - spawnsBefore})`);
-        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
-        assert(!saved.messages.some((m) => m.role === 'user' && /cancelled before the CLI starts/.test(m.content || '')),
-          'A cancelled pending turn must not leave its user message in history');
-        tab.ws.close();
-      });
-    } finally {
-      try {
-        const fakePid = Number(fs.readFileSync(fakeProxyPidFile, 'utf8').trim());
-        if (fakePid) process.kill(fakePid, 'SIGKILL');
-      } catch {}
-      fs.rmSync(root, { recursive: true, force: true });
-      proxyServer.close();
-    }
-  }
-
-  // 8. R1：欢迎页首条 Codex 消息在等代理就绪时，session_info 必须标记运行中，
-  //    前端才会保留停止按钮；同一 WS 上被占用检查拒绝的第二条消息不能挤掉
-  //    第一条的取消 token（否则 abort 找不到它，第一条仍会启动 CLI）。
-  {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-pending-first-turn-'));
-    const cfg = path.join(root, 'config');
-    const sess = path.join(root, 'sessions');
-    const logs = path.join(root, 'logs');
-    const home = path.join(root, 'home');
-    for (const d of [cfg, sess, logs, home]) mkdirp(d);
-    const fakeProxyPath = path.join(root, 'fake_codex_api_proxy.py');
-    const fakeProxyPidFile = path.join(root, 'fake-proxy.pid');
-    const fakeProxyHitFile = path.join(root, 'fake-proxy.hit');
-    fs.writeFileSync(fakeProxyPath, [
-      'import sys, os, http.server',
-      'args = sys.argv[1:]',
-      'port = int(args[args.index("--port") + 1])',
-      'open(os.environ["FAKE_PROXY_PID_FILE"], "w").write(str(os.getpid()))',
-      'class H(http.server.BaseHTTPRequestHandler):',
-      '    def do_GET(self):',
-      '        open(os.environ["FAKE_PROXY_HIT_FILE"], "w").write(self.path)',
-      '        self.send_response(503)',
-      '        self.end_headers()',
-      '    def log_message(self, *a):',
-      '        pass',
-      'http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()',
-    ].join('\n'));
-    const readSpawnCount = makeSpawnCounter(path.join(logs, 'process.log'));
-    const port = await getFreePort();
-    const pass = 'PendingFirstTurn!123';
-    try {
-      await withServer({
-        PORT: String(port),
-        CC_WEB_PASSWORD: pass,
-        CC_WEB_CONFIG_DIR: cfg,
-        CC_WEB_SESSIONS_DIR: sess,
-        CC_WEB_LOGS_DIR: logs,
-        HOME: home,
-        CLAUDE_PATH: MOCK_CLAUDE,
-        CODEX_PATH: MOCK_CODEX,
-        AGY_PATH: MOCK_AGY,
-        CC_WEB_CODEX_PROXY_DISABLED: '0',
-        CC_WEB_CODEX_PROXY_PATH: fakeProxyPath,
-        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
-        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
-        FAKE_PROXY_PID_FILE: fakeProxyPidFile,
-        FAKE_PROXY_HIT_FILE: fakeProxyHitFile,
-        APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
-        APIROUTER_API_KEY: 'sk-api-unit',
-        LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
-        LLMPROXY_API_KEY: 'sk-llm-unit',
-      }, async () => {
-        const tab = await connectWs(port, pass);
-        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
-        const requestId = 'first-pending-turn';
-        tab.ws.send(JSON.stringify({
-          type: 'message',
-          text: 'first turn waiting for the proxy',
-          agent: 'codex',
-          mode: 'yolo',
-          codexGateway: 'proxy-apirouter',
-          requestId,
-        }));
-        const info = await nextMessage(tab.messages, tab.ws,
-          (m) => m.type === 'session_info' && m.requestId === requestId, 20000);
-        assert(info.isRunning === true,
-          'The first pending turn must report isRunning=true so the stop button stays visible');
-        const createdId = info.sessionId;
-        assert(createdId, 'The pending first turn must create a session');
-
-        // 同一 WS 的第二条消息被占用检查拒绝，不能覆盖第一条的取消入口。
-        tab.ws.send(JSON.stringify({
-          type: 'message', text: 'rejected second turn', sessionId: createdId, agent: 'codex', mode: 'yolo',
-        }));
-        await nextMessage(tab.messages, tab.ws,
-          (m) => m.type === 'error' && /正在处理中/.test(m.message || ''), 10000);
-
-        await waitForCondition(() => fs.existsSync(fakeProxyHitFile),
-          'The first turn must reach the codex proxy readiness check', 15000);
-        tab.ws.send(JSON.stringify({ type: 'abort' }));
-        const done = await nextMessage(tab.messages, tab.ws,
-          (m) => m.type === 'done' && (m.sessionId === createdId || !m.sessionId), 30000);
-        assert(done.willContinue === false, 'A pending stop must reply willContinue=false');
-        assert(readSpawnCount() === 0, 'The cancelled first turn must not spawn the CLI');
-        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${createdId}.json`), 'utf8'));
-        assert(!saved.messages.some((m) => m.role === 'user'),
-          'A cancelled pending first turn must not leave its user message in history');
-        tab.ws.close();
-      });
-    } finally {
-      try {
-        const fakePid = Number(fs.readFileSync(fakeProxyPidFile, 'utf8').trim());
-        if (fakePid) process.kill(fakePid, 'SIGKILL');
-      } catch {}
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }
-
   // 9. R1 前端：带 requestId 且 isRunning 的快照保留生成态（停止按钮），
   //    没有该标记的快照仍然重置。
   {
@@ -9374,51 +8913,6 @@ async function testReviewRound7Checks() {
 
 async function testReviewRound8Checks() {
   const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
-
-  const writeFakeProxy = (root) => {
-    const script = path.join(root, 'fake_codex_api_proxy.py');
-    const pidFile = path.join(root, 'fake-proxy.pid');
-    const hitFile = path.join(root, 'fake-proxy.hit');
-    const okFile = path.join(root, 'fake-proxy.ok');
-    fs.writeFileSync(script, [
-      'import sys, os, json, http.server',
-      'args = sys.argv[1:]',
-      'port = int(args[args.index("--port") + 1])',
-      'open(os.environ["FAKE_PROXY_PID_FILE"], "w").write(str(os.getpid()))',
-      'ok_file = os.environ.get("FAKE_PROXY_OK_FILE", "")',
-      'body = json.dumps({"ok": True, "version": 2, "routes": ["/apirouter/v1/responses", "/llmproxy/v1/responses", "/apirouter/v1/messages", "/llmproxy/v1/messages"], "upstreams": {"apirouter": True, "llmproxy": True}}).encode()',
-      'class H(http.server.BaseHTTPRequestHandler):',
-      '    def do_GET(self):',
-      '        with open(os.environ["FAKE_PROXY_HIT_FILE"], "a") as f:',
-      '            f.write(self.path + "\\n")',
-      '        if ok_file and os.path.exists(ok_file):',
-      '            self.send_response(200)',
-      '            self.send_header("Content-Type", "application/json")',
-      '            self.send_header("Content-Length", str(len(body)))',
-      '            self.end_headers()',
-      '            self.wfile.write(body)',
-      '        else:',
-      '            self.send_response(503)',
-      '            self.end_headers()',
-      '    def log_message(self, *a):',
-      '        pass',
-      'http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()',
-    ].join('\n'));
-    return { script, pidFile, hitFile, okFile };
-  };
-
-  const readProxyHits = (hitFile) => (
-    fs.existsSync(hitFile)
-      ? fs.readFileSync(hitFile, 'utf8').trim().split('\n').filter(Boolean).length
-      : 0
-  );
-
-  const stopFakeProxy = (pidFile) => {
-    try {
-      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
-      if (pid) process.kill(pid, 'SIGKILL');
-    } catch {}
-  };
 
   const writeCodexSession = (sess, home, sessionId, gateway) => {
     fs.writeFileSync(path.join(sess, `${sessionId}.json`), JSON.stringify({
@@ -9529,183 +9023,6 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments, setAtta
       'A failed spawn (resetHistory) must invalidate the cached snapshot containing its temporary user bubble');
   }
 
-  // 4. R8-1 + R8-3：等待代理就绪时重连，新 WS 的列表/快照仍须标运行中并能取消；
-  //    同一 WS 的第二条消息只提示忙，不能挤掉第一条的取消入口。
-  {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round8-reconnect-'));
-    const cfg = path.join(root, 'config');
-    const sess = path.join(root, 'sessions');
-    const logs = path.join(root, 'logs');
-    const home = path.join(root, 'home');
-    for (const d of [cfg, sess, logs, home]) mkdirp(d);
-    const proxy = writeFakeProxy(root);
-    const logPath = path.join(logs, 'process.log');
-    const sessionId = 'round8-reconnect-pending';
-    writeCodexSession(sess, home, sessionId, 'proxy-apirouter');
-    const port = await getFreePort();
-    const pass = 'Round8Reconnect!123';
-    try {
-      await withServer({
-        PORT: String(port),
-        CC_WEB_PASSWORD: pass,
-        CC_WEB_CONFIG_DIR: cfg,
-        CC_WEB_SESSIONS_DIR: sess,
-        CC_WEB_LOGS_DIR: logs,
-        HOME: home,
-        CLAUDE_PATH: MOCK_CLAUDE,
-        CODEX_PATH: MOCK_CODEX,
-        AGY_PATH: MOCK_AGY,
-        CC_WEB_CODEX_PROXY_DISABLED: '0',
-        CC_WEB_CODEX_PROXY_PATH: proxy.script,
-        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
-        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
-        FAKE_PROXY_PID_FILE: proxy.pidFile,
-        FAKE_PROXY_HIT_FILE: proxy.hitFile,
-        FAKE_PROXY_OK_FILE: proxy.okFile,
-        APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
-        APIROUTER_API_KEY: 'sk-api-unit',
-        LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
-        LLMPROXY_API_KEY: 'sk-llm-unit',
-      }, async () => {
-        const first = await connectWs(port, pass);
-        await nextMessage(first.messages, first.ws, (m) => m.type === 'session_list');
-        first.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
-        await nextMessage(first.messages, first.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
-        first.ws.send(JSON.stringify({
-          type: 'message', text: 'pending across reconnect', sessionId, agent: 'codex', mode: 'yolo',
-        }));
-        await waitForCondition(() => fs.existsSync(proxy.hitFile),
-          'The pending turn must reach the codex proxy readiness check', 15000);
-
-        first.ws.send(JSON.stringify({
-          type: 'message', text: 'busy second message', sessionId, agent: 'codex', mode: 'yolo',
-        }));
-        const busy = await nextMessage(first.messages, first.ws,
-          (m) => m.type === 'error' && /正在处理中/.test(m.message || ''), 10000);
-        assert(busy.reason === 'busy',
-          'A second message rejected by the occupancy check must carry reason=busy');
-
-        const second = await connectWs(port, pass);
-        await nextMessage(second.messages, second.ws, (m) => m.type === 'session_list');
-        second.ws.send(JSON.stringify({ type: 'list_sessions' }));
-        await nextMessage(second.messages, second.ws,
-          (m) => m.type === 'session_list' && (m.sessions || []).some((item) => (
-            item.id === sessionId && item.isRunning === true
-          )), 10000);
-        second.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
-        const info = await nextMessage(second.messages, second.ws,
-          (m) => m.type === 'session_info' && m.sessionId === sessionId);
-        assert(info.isRunning === true,
-          'After reconnecting, a pending session must still report isRunning=true');
-
-        second.ws.send(JSON.stringify({ type: 'abort' }));
-        const done = await nextMessage(first.messages, first.ws,
-          (m) => m.type === 'done' && (m.sessionId === sessionId || !m.sessionId), 30000);
-        assert(done.willContinue === false, 'A pending stop must reply willContinue=false');
-        assert(done.cancelled === true,
-          'A pending stop must mark done as cancelled so the client drops the optimistic bubble');
-        assert(readSpawns(logPath, sessionId).length === 0,
-          'A stop issued from the reconnected page must prevent the pending CLI spawn');
-        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
-        assert(!saved.messages.some((m) => m.role === 'user'),
-          'A cancelled pending turn must not leave its user message in history');
-
-        second.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
-        const settled = await nextMessage(second.messages, second.ws,
-          (m) => m.type === 'session_info' && m.sessionId === sessionId);
-        assert(settled.isRunning === false,
-          'After the pending turn is cancelled the session must report idle again');
-        first.ws.close();
-        second.ws.close();
-      });
-    } finally {
-      stopFakeProxy(proxy.pidFile);
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }
-
-  // 5. S8-1：走真实的停止按钮回调（不是直接发 abort），并让假代理在取消后
-  //    变为健康，覆盖「就绪校验通过但检查点已取消、仍不得 spawn」的竞态。
-  {
-    const abortStart = appSource.indexOf("abortBtn.addEventListener('click', () => {");
-    const arrowStart = appSource.indexOf('() => {', abortStart);
-    const arrowEnd = appSource.indexOf('\n  });', arrowStart);
-    assert(abortStart >= 0 && arrowStart > abortStart && arrowEnd > arrowStart,
-      'Could not locate the abort button click handler in public/app.js');
-    const clickAbort = new Function('pauseActiveMessageQueue', 'send',
-      appSource.slice(arrowStart + '() => {'.length, arrowEnd));
-
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round8-abort-button-'));
-    const cfg = path.join(root, 'config');
-    const sess = path.join(root, 'sessions');
-    const logs = path.join(root, 'logs');
-    const home = path.join(root, 'home');
-    for (const d of [cfg, sess, logs, home]) mkdirp(d);
-    const proxy = writeFakeProxy(root);
-    const logPath = path.join(logs, 'process.log');
-    const sessionId = 'round8-abort-button-race';
-    writeCodexSession(sess, home, sessionId, 'proxy-apirouter');
-    const port = await getFreePort();
-    const pass = 'Round8AbortButton!123';
-    try {
-      await withServer({
-        PORT: String(port),
-        CC_WEB_PASSWORD: pass,
-        CC_WEB_CONFIG_DIR: cfg,
-        CC_WEB_SESSIONS_DIR: sess,
-        CC_WEB_LOGS_DIR: logs,
-        HOME: home,
-        CLAUDE_PATH: MOCK_CLAUDE,
-        CODEX_PATH: MOCK_CODEX,
-        AGY_PATH: MOCK_AGY,
-        CC_WEB_CODEX_PROXY_DISABLED: '0',
-        CC_WEB_CODEX_PROXY_PATH: proxy.script,
-        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
-        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
-        FAKE_PROXY_PID_FILE: proxy.pidFile,
-        FAKE_PROXY_HIT_FILE: proxy.hitFile,
-        FAKE_PROXY_OK_FILE: proxy.okFile,
-        APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
-        APIROUTER_API_KEY: 'sk-api-unit',
-        LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
-        LLMPROXY_API_KEY: 'sk-llm-unit',
-      }, async () => {
-        const tab = await connectWs(port, pass);
-        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
-        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
-        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
-        tab.ws.send(JSON.stringify({
-          type: 'message', text: 'abort from the real button', sessionId, agent: 'codex', mode: 'yolo',
-        }));
-        await waitForCondition(() => fs.existsSync(proxy.hitFile),
-          'The pending turn must reach the codex proxy readiness check', 15000);
-        const hitsBeforeAbort = readProxyHits(proxy.hitFile);
-
-        let paused = '';
-        clickAbort((message) => { paused = message; }, (payload) => tab.ws.send(JSON.stringify(payload)));
-        assert(/已停止当前任务/.test(paused),
-          'The abort button must pause the message queue through pauseActiveMessageQueue');
-        fs.writeFileSync(proxy.okFile, '1');
-        await waitForCondition(() => readProxyHits(proxy.hitFile) > hitsBeforeAbort,
-          'The fake proxy must be polled again after it becomes healthy', 15000);
-
-        const done = await nextMessage(tab.messages, tab.ws,
-          (m) => m.type === 'done' && (m.sessionId === sessionId || !m.sessionId), 30000);
-        assert(done.cancelled === true,
-          'Stopping through the UI must still mark the pending done as cancelled');
-        assert(readSpawns(logPath, sessionId).length === 0,
-          'A healthy readiness check after the cancel checkpoint must not spawn the CLI');
-        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
-        assert(!saved.messages.some((m) => m.role === 'user'),
-          'A turn cancelled by the stop button must not leave its user message in history');
-        tab.ws.close();
-      });
-    } finally {
-      stopFakeProxy(proxy.pidFile);
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }
-
   // 6. R8-2：自动 /compact 还在飞行中时 /clear，旧的重放标记必须一起清掉；
   //    清空后发的新消息正常完成，不能再出现清空前提示的重放。
   {
@@ -9813,137 +9130,11 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments, setAtta
     }
   }
 
-  // 7. R8-6：等待旧代理就绪期间切换网关，本轮仍按提交时的网关校验和启动，
-  //    磁盘上保留新选择；下一次请求才使用新网关。
-  {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-round8-gateway-snapshot-'));
-    const cfg = path.join(root, 'config');
-    const sess = path.join(root, 'sessions');
-    const logs = path.join(root, 'logs');
-    const home = path.join(root, 'home');
-    for (const d of [cfg, sess, logs, home]) mkdirp(d);
-    const proxy = writeFakeProxy(root);
-    const logPath = path.join(logs, 'process.log');
-    const sessionId = 'round8-gateway-snapshot';
-    writeCodexSession(sess, home, sessionId, 'proxy-apirouter');
-    const port = await getFreePort();
-    const pass = 'Round8GatewaySnapshot!123';
-    try {
-      await withServer({
-        PORT: String(port),
-        CC_WEB_PASSWORD: pass,
-        CC_WEB_CONFIG_DIR: cfg,
-        CC_WEB_SESSIONS_DIR: sess,
-        CC_WEB_LOGS_DIR: logs,
-        HOME: home,
-        CLAUDE_PATH: MOCK_CLAUDE,
-        CODEX_PATH: MOCK_CODEX,
-        AGY_PATH: MOCK_AGY,
-        CC_WEB_CODEX_PROXY_DISABLED: '0',
-        CC_WEB_CODEX_PROXY_PATH: proxy.script,
-        CC_WEB_PYTHON_PATH: '/usr/bin/python3',
-        CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
-        FAKE_PROXY_PID_FILE: proxy.pidFile,
-        FAKE_PROXY_HIT_FILE: proxy.hitFile,
-        FAKE_PROXY_OK_FILE: proxy.okFile,
-        APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
-        APIROUTER_API_KEY: 'sk-api-unit',
-        // 新网关的 base URL 带唯一标记，用来断言本轮没有误用它。
-        LLMPROXY_BASE_URL: 'http://127.0.0.1:9/new-gateway-marker/v1',
-        LLMPROXY_API_KEY: 'sk-llm-unit',
-      }, async () => {
-        const tab = await connectWs(port, pass);
-        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
-        tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
-        await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
-        tab.ws.send(JSON.stringify({
-          type: 'message', text: 'gateway fixed before readiness', sessionId, agent: 'codex', mode: 'yolo',
-        }));
-        await waitForCondition(() => fs.existsSync(proxy.hitFile),
-          'The pending turn must reach the old gateway readiness check', 15000);
-
-        tab.ws.send(JSON.stringify({
-          type: 'set_session_gateway', sessionId, gateway: 'direct-llmproxy',
-        }));
-        const switched = await nextMessage(tab.messages, tab.ws,
-          (m) => m.type === 'session_gateway' && m.sessionId === sessionId, 15000);
-        assert(switched.codexGateway === 'direct-llmproxy',
-          'The gateway switch made while pending must be saved for the next request');
-
-        fs.writeFileSync(proxy.okFile, '1');
-        await nextMessage(tab.messages, tab.ws,
-          (m) => m.type === 'done' && m.sessionId === sessionId, 30000);
-
-        const spawns = readSpawns(logPath, sessionId);
-        assert(spawns.length === 1,
-          `The pending turn must spawn exactly once (got ${spawns.length})`);
-        const args = String(spawns[0].args || '');
-        assert(args.includes('/apirouter/v1'),
-          `The in-flight turn must keep the gateway chosen at submit time (args: ${args})`);
-        assert(!args.includes('new-gateway-marker'),
-          `A gateway switched during readiness must not affect the current turn (args: ${args})`);
-        const saved = JSON.parse(fs.readFileSync(path.join(sess, `${sessionId}.json`), 'utf8'));
-        assert(saved.codexGateway === 'direct-llmproxy',
-          `The new gateway choice must stay persisted on disk (got ${saved.codexGateway})`);
-        tab.ws.close();
-      });
-    } finally {
-      stopFakeProxy(proxy.pidFile);
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }
-
   console.log('Review round 8 checks passed.');
 }
 
 async function testReviewRound9Checks() {
   const appSource = fs.readFileSync(path.join(REPO_DIR, 'public', 'app.js'), 'utf8');
-
-  const writeFakeProxy = (root) => {
-    const script = path.join(root, 'fake_codex_api_proxy.py');
-    const pidFile = path.join(root, 'fake-proxy.pid');
-    const hitFile = path.join(root, 'fake-proxy.hit');
-    const okFile = path.join(root, 'fake-proxy.ok');
-    fs.writeFileSync(script, [
-      'import sys, os, json, http.server',
-      'args = sys.argv[1:]',
-      'port = int(args[args.index("--port") + 1])',
-      'open(os.environ["FAKE_PROXY_PID_FILE"], "w").write(str(os.getpid()))',
-      'ok_file = os.environ.get("FAKE_PROXY_OK_FILE", "")',
-      'body = json.dumps({"ok": True, "version": 2, "routes": ["/apirouter/v1/responses", "/llmproxy/v1/responses", "/apirouter/v1/messages", "/llmproxy/v1/messages"], "upstreams": {"apirouter": True, "llmproxy": True}}).encode()',
-      'class H(http.server.BaseHTTPRequestHandler):',
-      '    def do_GET(self):',
-      '        with open(os.environ["FAKE_PROXY_HIT_FILE"], "a") as f:',
-      '            f.write(self.path + "\\n")',
-      '        ok_file = os.environ.get("FAKE_PROXY_OK_FILE", "")',
-      '        if ok_file and os.path.exists(ok_file):',
-      '            self.send_response(200)',
-      '            self.send_header("Content-Type", "application/json")',
-      '            self.send_header("Content-Length", str(len(body)))',
-      '            self.end_headers()',
-      '            self.wfile.write(body)',
-      '        else:',
-      '            self.send_response(503)',
-      '            self.end_headers()',
-      '    def log_message(self, *a):',
-      '        pass',
-      'http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()',
-    ].join('\n'));
-    return { script, pidFile, hitFile, okFile };
-  };
-
-  const readProxyHits = (hitFile) => (
-    fs.existsSync(hitFile)
-      ? fs.readFileSync(hitFile, 'utf8').trim().split('\n').filter(Boolean).length
-      : 0
-  );
-
-  const stopFakeProxy = (pidFile) => {
-    try {
-      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
-      if (pid) process.kill(pid, 'SIGKILL');
-    } catch {}
-  };
 
   const writeSession = (sess, home, sessionId, fields) => {
     // fields.gateway 只用来填真实的会话字段 codexGateway；不能把 gateway 这个
@@ -9986,26 +9177,11 @@ async function testReviewRound9Checks() {
     const logs = path.join(root, 'logs');
     const home = path.join(root, 'home');
     for (const d of [cfg, sess, logs, home]) mkdirp(d);
-    const proxy = writeFakeProxy(root);
     const port = await getFreePort();
     return {
-      root, cfg, sess, logs, home, proxy, port, logPath: path.join(logs, 'process.log'),
+      root, cfg, sess, logs, home, port, logPath: path.join(logs, 'process.log'),
     };
   };
-
-  const proxyEnv = async (proxy) => ({
-    CC_WEB_CODEX_PROXY_DISABLED: '0',
-    CC_WEB_CODEX_PROXY_PATH: proxy.script,
-    CC_WEB_PYTHON_PATH: '/usr/bin/python3',
-    CC_WEB_CODEX_PROXY_PORT: String(await getFreePort()),
-    FAKE_PROXY_PID_FILE: proxy.pidFile,
-    FAKE_PROXY_HIT_FILE: proxy.hitFile,
-    FAKE_PROXY_OK_FILE: proxy.okFile,
-    APIROUTER_BASE_URL: 'http://127.0.0.1:1/apirouter/v1',
-    APIROUTER_API_KEY: 'sk-api-unit',
-    LLMPROXY_BASE_URL: 'http://127.0.0.1:1/llmproxy/v1',
-    LLMPROXY_API_KEY: 'sk-llm-unit',
-  });
 
   // 1. R9-6：上传中的图片同样占 4 张上限。2 张已就绪 + 1 张上传中时取回 2 张
   //    必须报错并保留队列项；上传完成后也不会出现界面 5 张、服务端只发 4 张。
@@ -10190,7 +9366,6 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments };`,
       });
     } finally {
       await modelServer.close();
-      stopFakeProxy(env.proxy.pidFile);
       fs.rmSync(env.root, { recursive: true, force: true });
     }
   }
@@ -10280,18 +9455,16 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments };`,
       });
     } finally {
       await modelServer.close();
-      stopFakeProxy(env.proxy.pidFile);
       fs.rmSync(env.root, { recursive: true, force: true });
     }
   }
 
-  // 6. R9-7：Claude 等旧代理期间通过 /model 切到新模型并切网关，本轮仍须按
+  // 6. R9-7：Claude 等模型目录校验期间通过 /model 切到新模型并切网关，本轮仍须按
   //    提交时的网关和模型启动；磁盘保留新选择，供下一轮使用。
   {
     const env = await startProxyServer();
+    const modelServer = await startSlowModelServer(1500);
     const sessionId = 'round9-claude-route-snapshot';
-    // 第二轮要 --resume 同一个原生 transcript，预置文件避免命中“transcript 缺失”
-    // 的恢复弹窗路径。
     const nativeId = 'r9-route-claude-native';
     const nativeDir = path.join(env.home, '.claude', 'projects',
       path.resolve(env.home).replace(/^\//, '').replace(/\//g, '-'));
@@ -10300,11 +9473,9 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments };`,
       type: 'user', sessionId: nativeId, cwd: env.home, message: { role: 'user', content: 'seed' },
     })}\n`);
     writeSession(env.sess, env.home, sessionId, {
-      agent: 'claude', gateway: 'proxy-apirouter', claudeSessionId: nativeId,
+      agent: 'claude', gateway: 'direct-apirouter', claudeSessionId: nativeId,
     });
     const settingsDump = path.join(env.root, 'claude-settings-dump.jsonl');
-    const proxyVars = await proxyEnv(env.proxy);
-    proxyVars.MOCK_CLAUDE_SETTINGS_DUMP = settingsDump;
     const pass = 'Round9ClaudeRoute!123';
     try {
       await withServer({
@@ -10317,15 +9488,19 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments };`,
         CLAUDE_PATH: MOCK_CLAUDE,
         CODEX_PATH: MOCK_CODEX,
         AGY_PATH: MOCK_AGY,
-        ...proxyVars,
+        MOCK_CLAUDE_SETTINGS_DUMP: settingsDump,
+        APIROUTER_BASE_URL: `http://127.0.0.1:${modelServer.port}/apirouter/v1`,
+        APIROUTER_API_KEY: 'sk-api-unit',
+        LLMPROXY_BASE_URL: `http://127.0.0.1:${modelServer.port}/llmproxy/v1`,
+        LLMPROXY_API_KEY: 'sk-llm-unit',
       }, async () => {
         const tab = await connectWs(env.port, pass);
         await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_list');
         tab.ws.send(JSON.stringify({ type: 'load_session', sessionId }));
         await nextMessage(tab.messages, tab.ws, (m) => m.type === 'session_info' && m.sessionId === sessionId);
         tab.ws.send(JSON.stringify({ type: 'message', text: 'claude route snapshot', sessionId, agent: 'claude', mode: 'yolo' }));
-        await waitForCondition(() => readProxyHits(env.proxy.hitFile) >= 1,
-          'The Claude turn must reach the old proxy readiness check', 15000);
+        await waitForCondition(() => modelServer.requests.length >= 1,
+          'The Claude turn must reach the slow model catalog check', 15000);
 
         tab.ws.send(JSON.stringify({ type: 'message', text: '/model claude-model-two', sessionId, agent: 'claude' }));
         await nextMessage(tab.messages, tab.ws,
@@ -10334,7 +9509,6 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments };`,
         await nextMessage(tab.messages, tab.ws,
           (m) => m.type === 'session_gateway' && m.sessionId === sessionId, 15000);
 
-        fs.writeFileSync(env.proxy.okFile, '1');
         await nextMessage(tab.messages, tab.ws,
           (m) => m.type === 'done' && m.sessionId === sessionId, 30000);
 
@@ -10346,7 +9520,7 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments };`,
         assert(!args.includes('claude-model-two'),
           `A model switched while waiting must not leak into the current turn (args: ${args})`);
         assert(args.includes('--settings'),
-          `A proxy-routed Claude turn must keep the proxy settings file (args: ${args})`);
+          `A direct-routed Claude turn must keep its settings file (args: ${args})`);
 
         const saved = readSavedSession(env.sess, sessionId);
         assert(saved.model === 'claude-model-two',
@@ -10354,15 +9528,13 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments };`,
         assert(saved.codexGateway === 'direct-llmproxy',
           `The new gateway choice must stay persisted on disk (got ${saved.codexGateway})`);
 
-        // S10-2：不只比较 --settings 是否存在，代理和直连都带这个参数。核对
-        // 首轮实际写入的 settings URL 指向代理，再发第二轮核对直连 URL。
         const dumpLines = fs.readFileSync(settingsDump, 'utf8').trim().split('\n').filter(Boolean)
           .map((line) => JSON.parse(line));
         assert(dumpLines.length === 1,
           `The first round must dump exactly one settings snapshot (got ${dumpLines.length})`);
         const firstUrl = String(dumpLines[0].settings?.env?.ANTHROPIC_BASE_URL || '');
-        assert(firstUrl.includes(`:${proxyVars.CC_WEB_CODEX_PROXY_PORT}/apirouter`),
-          `The first round must use the proxy apirouter URL (got ${firstUrl})`);
+        assert(firstUrl.includes(`/apirouter`),
+          `The first round must use the direct apirouter URL (got ${firstUrl})`);
 
         tab.ws.send(JSON.stringify({ type: 'message', text: 'claude route snapshot second', sessionId, agent: 'claude', mode: 'yolo' }));
         await nextMessage(tab.messages, tab.ws,
@@ -10380,16 +9552,14 @@ return { reclaimQueuedMessage, getAttachments: () => pendingAttachments };`,
         assert(dumpLines2.length === 2,
           `The second round must dump a second settings snapshot (got ${dumpLines2.length})`);
         const secondUrl = String(dumpLines2[1].settings?.env?.ANTHROPIC_BASE_URL || '');
-        assert(secondUrl.includes('127.0.0.1:1/llmproxy'),
+        assert(secondUrl.includes(`/llmproxy`),
           `The second round must use the direct llmproxy URL (got ${secondUrl})`);
-        assert(!secondUrl.includes(`:${proxyVars.CC_WEB_CODEX_PROXY_PORT}`),
-          `The second round must not keep using the old proxy URL (got ${secondUrl})`);
         assert(spawns[0].model === 'claude-model-one',
           `The first round must log the pinned old model (got ${spawns[0].model})`);
         tab.ws.close();
       });
     } finally {
-      stopFakeProxy(env.proxy.pidFile);
+      await modelServer.close();
       fs.rmSync(env.root, { recursive: true, force: true });
     }
   }

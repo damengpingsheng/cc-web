@@ -46,7 +46,6 @@ const { createSessionBodySearch } = require('./lib/session-body-search');
 const { createUsageCollector } = require('./lib/llmproxy-usage');
 const { createApirouterUsageCollector } = require('./lib/apirouter-usage');
 const { createGatewayEnvResolver } = require('./lib/gateway-env');
-const { createCodexProxyManager } = require('./lib/codex-proxy-manager');
 const {
   normalizeGateway,
   normalizeGatewayForAgent,
@@ -77,10 +76,7 @@ const CLAUDE_PATH = process.env.CLAUDE_PATH || 'claude';
 const CODEX_PATH = process.env.CODEX_PATH || 'codex';
 const AGY_PATH = process.env.AGY_PATH || (fs.existsSync('/opt/antigravity/bin/agy') ? '/opt/antigravity/bin/agy' : 'agy');
 const AGY_ADMIN_SETTINGS_PATH = process.env.CC_WEB_AGY_ADMIN_SETTINGS_PATH || '/etc/antigravity/admin_settings.json';
-const CODEX_PROXY_PORT = Number.parseInt(process.env.CODEX_PROXY_PORT || process.env.CC_WEB_CODEX_PROXY_PORT || '8787', 10);
 const USER_HOME = process.env.HOME || process.env.USERPROFILE || '';
-const CODEX_PROXY_PATH = process.env.CC_WEB_CODEX_PROXY_PATH
-  || path.join(USER_HOME, 'Tools', 'codex-api-proxy', 'codex_api_proxy.py');
 const CONFIG_DIR = process.env.CC_WEB_CONFIG_DIR || path.join(__dirname, 'config');
 const SESSIONS_DIR = process.env.CC_WEB_SESSIONS_DIR || path.join(__dirname, 'sessions');
 const PUBLIC_DIR = process.env.CC_WEB_PUBLIC_DIR || path.join(__dirname, 'public');
@@ -1815,18 +1811,6 @@ function applyCustomTemplateToSettings(tpl) {
 }
 
 const gatewayEnv = createGatewayEnvResolver({ env: process.env });
-const codexProxyManager = createCodexProxyManager({
-  port: CODEX_PROXY_PORT,
-  proxyPath: CODEX_PROXY_PATH,
-  logsDir: LOGS_DIR,
-  disabled: process.env.CC_WEB_CODEX_PROXY_DISABLED === '1',
-  resolveUpstreams: () => ({
-    apirouter: gatewayEnv.resolveGateway('apirouter').baseUrl,
-    llmproxy: gatewayEnv.resolveGateway('llmproxy').baseUrl,
-  }),
-  log: (level, event, data) => plog(level, event, data),
-});
-let activeCodexProxyBaseUrl = '';
 
 function loadLlmproxyUsageConfig() {
   try {
@@ -1866,10 +1850,6 @@ function resolveAnthropicGateway(gateway) {
 
 function resolveAgyDefaultGateway() {
   return gatewayEnv.resolveAgyDefaultGateway();
-}
-
-function codexProxyBaseUrl() {
-  return activeCodexProxyBaseUrl || `http://127.0.0.1:${CODEX_PROXY_PORT}`;
 }
 
 async function refreshLlmproxyUsage(force = false) {
@@ -2023,7 +2003,7 @@ function isClaudePickerModel(model) {
 }
 
 function claudeRouteSwitchHint(upstream) {
-  return `请把本会话网关切换为“代理走 ${upstream}”或“直连 ${upstream}”。`;
+  return `请把本会话网关切换为“${upstream}”。`;
 }
 
 // Claude Code sends session.model unchanged.  Reject only when the selected
@@ -8061,42 +8041,7 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
       ? `Create and persist a durable goal for this thread: ${nonNativeGoalMatch[1].trim()}\n\nWork autonomously toward this goal now. Keep the goal updated with meaningful progress, and only mark it complete when the stated condition is satisfied.`
       : 'Clear the durable goal for this thread. Confirm that it has been removed.')
     : textValue;
-  // 网关/模型已在第一次 await 前固定（roundGateway/roundModel），这里只按
-  // 本轮的网关决定是否需要托管代理；持久化仍保留磁盘上的新选择。
-  const route = gatewayParts(sessionAgent === 'agy'
-    ? normalizeGatewayForAgent('agy', roundGateway)
-    : roundGateway);
-  // Claude 切到 custom 模板时，CLI 用模板自带的 base URL，不经过 Codex 托管
-  // 代理；此时等代理就绪只会让本来可用的会话因代理未起而失败。
-  const claudeUsesCustomTemplate = sessionAgent === 'claude'
-    && loadModelConfig().mode === 'custom';
-  if (sessionAgent !== 'agy' && !claudeUsesCustomTemplate && route.transport === 'proxy') {
-    try {
-      activeCodexProxyBaseUrl = await codexProxyManager.ensureReady();
-      if (!activeCodexProxyBaseUrl) {
-        throw new Error('代理托管已禁用');
-      }
-    } catch (error) {
-      // 代理就绪检查同样会 await：用户在这期间点了停止时，本轮已经取消，
-      // 不能再用“代理未就绪”把页面切成任务出错。
-      if (pendingCancelled()) return finishPendingCancelled(session);
-      plog('ERROR', 'codex_proxy_unavailable', {
-        sessionId: session.id.slice(0, 8),
-        gateway: roundGateway,
-        error: error.message,
-      });
-      // 等代理期间用户可能已经重连/切回：终态要发给当前挂载该会话的页面，
-      // 只发发起请求的旧 ws 会让新页面一直停在生成态。消息尚未落盘，带
-      // resetHistory 让页面按磁盘重载，撤掉临时用户气泡。
-      return sendToSessionViews(session.id, {
-        type: 'error',
-        message: `codex_api_proxy 未就绪，代理请求未发送：${error.message}`,
-        sessionId: session.id,
-        requestId: requestId || undefined,
-        resetHistory: true,
-      }, isCurrentViewTarget() ? ws : null);
-    }
-  }
+  // 网关/模型已在第一次 await 前固定（roundGateway/roundModel），持久化仍保留磁盘上的新选择。
   // 等待网关校验期间用户可能已经点了停止；真正拉起 CLI 之前再确认一次。
   if (pendingCancelled()) return finishPendingCancelled(session);
 
@@ -8506,7 +8451,6 @@ const {
   resolveCodexGatewayEnv,
   resolveAnthropicGateway,
   resolveAgyDefaultGateway,
-  codexProxyBaseUrl,
   gatewayParts,
   CLAUDE_PATH,
   CODEX_PATH,
@@ -9460,7 +9404,6 @@ function shutdown(reason, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   plog('INFO', 'server_shutdown_start', { reason, activeProcesses: activeProcesses.size });
-  codexProxyManager.stop();
 
   try {
     for (const client of wss.clients) {
