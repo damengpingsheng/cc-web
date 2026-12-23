@@ -11814,7 +11814,7 @@
 
   // --- Recent CWD memory (localStorage) ---
   const RECENT_CWD_KEY = 'cc-web-recent-cwds';
-  const RECENT_CWD_MAX = 5;
+  const RECENT_CWD_MAX = 16;
 
   function getRecentCwds() {
     try {
@@ -11844,7 +11844,7 @@
     let list = getPinnedCwds(agent);
     if (list.includes(cwd)) return;
     list.unshift(cwd);
-    if (list.length > 5) list = list.slice(0, 5);
+    if (list.length > 16) list = list.slice(0, 16);
     try { localStorage.setItem('cc-web-pinned-cwds-' + agent, JSON.stringify(list)); } catch {}
   }
 
@@ -12005,7 +12005,7 @@
     function renderLocalView() {
       const currentPinned = getPinnedCwds(targetAgent);
       const currentRecent = getRecentCwds().filter(p => !currentPinned.includes(p));
-      const filledDirs = [...currentPinned, ...currentRecent].slice(0, 4);
+      const filledDirs = [...currentPinned, ...currentRecent].slice(0, 8);
       const maxIndex = filledDirs.length;
       if (selectedLocalIndex > maxIndex) selectedLocalIndex = maxIndex;
 
