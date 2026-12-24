@@ -3276,6 +3276,13 @@
     if (Number.isFinite(Number(ctx.usageTokens)) && Number(ctx.usageTokens) > 0) {
       lines.push(`API 上报：${Number(ctx.usageTokens).toLocaleString('en-US')} tokens`);
     }
+    if (ctx.agent === 'agy' && ctx.autoCompactOverride) {
+      const rawWin = Number(ctx.modelWindowTokens);
+      const rawWinText = Number.isFinite(rawWin) && rawWin > 0
+        ? `，模型原始窗口 ${formatContextTokenCount(rawWin)}`
+        : '';
+      lines.push(`自动压缩上限：AGY_CLI_AUTO_COMPACT_OVERRIDE=${ctx.autoCompactOverride}${rawWinText}`);
+    }
     if (Number.isFinite(Number(ctx.estimatedSegmentTokens)) && Number(ctx.estimatedSegmentTokens) > 0) {
       const kb = Number(ctx.segmentBytes) > 0 ? ` (${(Number(ctx.segmentBytes) / 1024).toFixed(1)} KB)` : '';
       lines.push(`未压缩段估算：${Number(ctx.estimatedSegmentTokens).toLocaleString('en-US')} tokens${kb}`);
@@ -3284,8 +3291,15 @@
     else if (ctx.source === 'claude_transcript') lines.push('来源：Claude transcript（取 API 上报与落盘未压缩段估算较大值）');
     else if (ctx.source === 'codex_live') lines.push('来源：Codex 运行中 rollout token_count / model_context_window');
     else if (ctx.source === 'codex_rollout') lines.push('来源：Codex rollout last_token_usage.input_tokens / model_context_window');
-    else if (ctx.source === 'agy_live') lines.push('来源：AGY 运行中单步 step_update.usage（input + cache_read + output）');
-    else if (ctx.source === 'agy_acp') lines.push('来源：AGY ACP usage_update（与 /context 一致）');
+    else if (ctx.source === 'agy_live') {
+      lines.push(ctx.autoCompactOverride
+        ? '来源：AGY 运行中单步 step_update.usage（按生效环境变量上限计算）'
+        : '来源：AGY 运行中单步 step_update.usage（input + cache_read + output）');
+    } else if (ctx.source === 'agy_acp') {
+      lines.push(ctx.autoCompactOverride
+        ? '来源：AGY ACP usage_update（按生效环境变量上限计算）'
+        : '来源：AGY ACP usage_update（与 /context 一致）');
+    }
     return lines.join('\n');
   }
 

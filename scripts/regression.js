@@ -1670,6 +1670,8 @@ async function testContextUsage() {
     inspectClaudeTranscriptContext,
     inspectCodexRolloutContext,
     isOneMillionContext,
+    parseAgyAutoCompactOverride,
+    resolveAgyEffectiveWindowTokens,
     resolveClaudeWindowTokens,
     shouldPreemptiveCompact,
     sumUsageTokens,
@@ -1678,6 +1680,8 @@ async function testContextUsage() {
     createAgyAcpClient,
     getAgyConversationDbStamp,
     locateAgyConversationDb,
+    readProcessEnvVar,
+    resolveAgyProcessAutoCompactOverride,
   } = require('../lib/agy-acp');
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-usage-'));
 
@@ -1870,6 +1874,30 @@ async function testContextUsage() {
   assert(noWinPayload.percent === null && noWinPayload.usedTokens === 5250,
     'buildContextUsagePayload without window must keep usedTokens and null percent');
 
+  // AGY_CLI_AUTO_COMPACT_OVERRIDE parsing & effective window resolution
+  assert(parseAgyAutoCompactOverride('512000', 1048576) === 512000, 'raw token override');
+  assert(parseAgyAutoCompactOverride('800K', 1048576) === 800000, 'K suffix override');
+  assert(parseAgyAutoCompactOverride('0.5M', 1048576) === 500000, 'M suffix override');
+  assert(parseAgyAutoCompactOverride('50%', 1048576) === 524288, 'percentage override');
+  assert(parseAgyAutoCompactOverride('50%', null) === null, 'percentage override requires model window');
+  assert(parseAgyAutoCompactOverride('900K', 512000) === 512000, 'override must clamp to model window');
+  assert(parseAgyAutoCompactOverride('0', 1048576) === null && parseAgyAutoCompactOverride('120%', 1048576) === null,
+    'invalid overrides must return null');
+  const effWithOverride = resolveAgyEffectiveWindowTokens({ modelWindowTokens: 1048576, autoCompactOverride: '512000' });
+  assert(effWithOverride.windowTokens === 512000 && effWithOverride.modelWindowTokens === 1048576 && effWithOverride.isOverridden,
+    `effective window with override mismatch: ${JSON.stringify(effWithOverride)}`);
+  const effNoOverride = resolveAgyEffectiveWindowTokens({ modelWindowTokens: 1048576, autoCompactOverride: null });
+  assert(effNoOverride.windowTokens === 1048576 && !effNoOverride.isOverridden,
+    `effective window without override mismatch: ${JSON.stringify(effNoOverride)}`);
+  const selfMissingEnv = readProcessEnvVar(process.pid, 'CC_WEB_DEFINITELY_UNSET_ENV_VAR_XYZ');
+  if (process.platform === 'linux') {
+    assert(selfMissingEnv && selfMissingEnv.found === false && selfMissingEnv.value === null,
+      `readProcessEnvVar on Linux must report found:false for unset var (got ${JSON.stringify(selfMissingEnv)})`);
+  }
+  assert(readProcessEnvVar(999999999, 'PATH') === null, 'readProcessEnvVar must return null for non-existent pid');
+  assert(resolveAgyProcessAutoCompactOverride(999999999, { AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' }) === '400K',
+    'resolveAgyProcessAutoCompactOverride must fall back to fallbackEnv when /proc is unreadable');
+
   // AGY conversation db locator, WAL stamp change detection, and ACP client
   const agyConvDir = path.join(tempDir, 'agy-convs');
   mkdirp(agyConvDir);
@@ -1886,7 +1914,13 @@ async function testContextUsage() {
   const acpProbeLog = path.join(tempDir, 'acp-unit.log');
   const acpClient = createAgyAcpClient({
     agyPath: MOCK_AGY,
-    getEnv: () => ({ ...process.env, MOCK_AGY_ACP_USED: '141609', MOCK_AGY_ACP_SIZE: '1048576', MOCK_AGY_ACP_LOG: acpProbeLog }),
+    getEnv: () => ({
+      ...process.env,
+      AGY_CLI_AUTO_COMPACT_OVERRIDE: '',
+      MOCK_AGY_ACP_USED: '141609',
+      MOCK_AGY_ACP_SIZE: '1048576',
+      MOCK_AGY_ACP_LOG: acpProbeLog,
+    }),
     setModelRetryDelaysMs: [0],
     drainTimeoutMs: 50,
     idleTimeoutMs: 5000,
@@ -1896,12 +1930,43 @@ async function testContextUsage() {
       acpClient.probeContextUsage({ conversationId: convId, model: 'gemini-4-hydrogen-medium', cwd: tempDir }),
       acpClient.probeContextUsage({ conversationId: convId, model: 'gemini-4-hydrogen-medium', cwd: tempDir }),
     ]);
-    assert(p1?.usedTokens === 141609 && p1?.windowTokens === 1048576, `ACP probe mismatch: ${JSON.stringify(p1)}`);
+    assert(p1?.usedTokens === 141609 && p1?.windowTokens === 1048576 && p1?.autoCompactOverride === null,
+      `ACP probe mismatch: ${JSON.stringify(p1)}`);
     assert(p2?.usedTokens === 141609, 'deduped concurrent ACP probe must resolve to same result');
     const probeCalls = fs.readFileSync(acpProbeLog, 'utf8').trim().split('\n').filter(Boolean);
     assert(probeCalls.length === 1, `concurrent identical ACP probes must dedupe to 1 RPC (got ${probeCalls.length})`);
   } finally {
     acpClient.close();
+  }
+
+  // Launcher wrapper dynamically exporting AGY_CLI_AUTO_COMPACT_OVERRIDE before exec
+  const wrapperAgyPath = path.join(tempDir, 'agy-wrapper.sh');
+  fs.writeFileSync(wrapperAgyPath, [
+    '#!/bin/sh',
+    'AGY_CLI_AUTO_COMPACT_OVERRIDE=512000',
+    'export AGY_CLI_AUTO_COMPACT_OVERRIDE',
+    `exec "${process.execPath}" "${MOCK_AGY}" "$@"`,
+    '',
+  ].join('\n'));
+  fs.chmodSync(wrapperAgyPath, 0o755);
+  const wrapperAcpClient = createAgyAcpClient({
+    agyPath: wrapperAgyPath,
+    getEnv: () => ({
+      ...process.env,
+      AGY_CLI_AUTO_COMPACT_OVERRIDE: '',
+      MOCK_AGY_ACP_USED: '141609',
+      MOCK_AGY_ACP_SIZE: '1048576',
+    }),
+    setModelRetryDelaysMs: [0],
+    drainTimeoutMs: 50,
+    idleTimeoutMs: 5000,
+  });
+  try {
+    const wp = await wrapperAcpClient.probeContextUsage({ conversationId: convId, model: 'gemini-4-hydrogen-medium', cwd: tempDir });
+    assert(wp?.usedTokens === 141609 && wp?.windowTokens === 1048576 && wp?.autoCompactOverride === '512000',
+      `ACP wrapper must read effective AGY_CLI_AUTO_COMPACT_OVERRIDE from child /proc environ (got ${JSON.stringify(wp)})`);
+  } finally {
+    wrapperAcpClient.close();
   }
   const missingAcpClient = createAgyAcpClient({ agyPath: '/nonexistent/agy-missing-bin', failureCooldownMs: 5000 });
   try {
@@ -5674,6 +5739,7 @@ async function testAntigravityIntegration() {
     CLAUDE_PATH: MOCK_CLAUDE,
     CODEX_PATH: MOCK_CODEX,
     AGY_PATH: MOCK_AGY,
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: '',
     MOCK_AGY_ACP_LOG: acpLogPath,
     MOCK_AGY_ACP_STATE_FILE: acpStatePath,
     CC_WEB_AGY_ADMIN_SETTINGS_PATH: adminSettingsPath,
@@ -5892,6 +5958,84 @@ async function testAntigravityIntegration() {
     assert(clearedInfo.contextUsage?.usedTokens === null && clearedInfo.contextUsage?.percent === null,
       `/clear must clear AGY contextUsage (got ${JSON.stringify(clearedInfo.contextUsage)})`);
 
+    ws.close();
+  });
+
+  // Launcher-injected AGY_CLI_AUTO_COMPACT_OVERRIDE must dynamically become effective context ceiling
+  // (including upgrading sessions cached before override detection was added).
+  const ovPort = await getFreePort();
+  const ovPolicyFile = path.join(tempRoot, 'agy-auto-compact-policy.txt');
+  fs.writeFileSync(ovPolicyFile, '512000\n');
+  const ovWrapperPath = path.join(tempRoot, 'agy-policy-wrapper.sh');
+  fs.writeFileSync(ovWrapperPath, [
+    '#!/bin/sh',
+    `if [ -r "${ovPolicyFile}" ]; then`,
+    `  AGY_CLI_AUTO_COMPACT_OVERRIDE="$(tr -d '\\r\\n' < "${ovPolicyFile}")"`,
+    '  export AGY_CLI_AUTO_COMPACT_OVERRIDE',
+    'fi',
+    `exec "${process.execPath}" "${MOCK_AGY}" "$@"`,
+    '',
+  ].join('\n'));
+  fs.chmodSync(ovWrapperPath, 0o755);
+
+  const legacySessId = crypto.randomUUID();
+  const legacyConvId = 'legacy-conv-override-1111';
+  const legacyConvDir = path.join(homeDir, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirp(legacyConvDir);
+  const legacyDbPath = path.join(legacyConvDir, `${legacyConvId}.db`);
+  fs.writeFileSync(legacyDbPath, 'sqlite-legacy');
+  const legacyStamp = require('../lib/agy-acp').getAgyConversationDbStamp(legacyConvId, legacyConvDir);
+  fs.writeFileSync(path.join(sessionsDir, `${legacySessId}.json`), JSON.stringify({
+    id: legacySessId,
+    title: 'Legacy AGY Cache Upgrade',
+    agent: 'agy',
+    model: 'gemini-4-carbon-high',
+    cwd: workDir,
+    agyConversationId: legacyConvId,
+    agyContextUsage: {
+      usedTokens: 100485,
+      windowTokens: 1048576,
+      model: 'gemini-4-carbon-high',
+      sessionModel: 'gemini-4-carbon-high',
+      dbStamp: legacyStamp,
+      source: 'agy_acp',
+      updatedAt: new Date().toISOString(),
+    },
+    created: new Date().toISOString(),
+    updated: new Date().toISOString(),
+    messages: [],
+  }));
+  fs.writeFileSync(acpStatePath, JSON.stringify({ used: 100485, size: 1048576 }));
+
+  await withServer({
+    PORT: String(ovPort),
+    CC_WEB_PASSWORD: password,
+    CC_WEB_CONFIG_DIR: configDir,
+    CC_WEB_SESSIONS_DIR: sessionsDir,
+    CC_WEB_LOGS_DIR: logsDir,
+    HOME: homeDir,
+    CLAUDE_PATH: MOCK_CLAUDE,
+    CODEX_PATH: MOCK_CODEX,
+    AGY_PATH: ovWrapperPath,
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: '',
+    MOCK_AGY_ACP_STATE_FILE: acpStatePath,
+    CC_WEB_AGY_ADMIN_SETTINGS_PATH: adminSettingsPath,
+    LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
+    LLMPROXY_API_KEY: 'sk-mock-llmproxy',
+    APIROUTER_BASE_URL: 'https://apirouter.mock.local/v1',
+    APIROUTER_API_KEY: 'sk-mock-apirouter',
+  }, async () => {
+    const { ws, messages } = await connectWs(ovPort, password);
+    ws.send(JSON.stringify({ type: 'load_session', sessionId: legacySessId }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === legacySessId);
+    const upgraded = await nextMessage(messages, ws, (msg) => msg.type === 'context_usage'
+      && msg.sessionId === legacySessId
+      && msg.contextUsage?.windowTokens === 512000);
+    assert(upgraded.contextUsage.usedTokens === 100485
+      && upgraded.contextUsage.modelWindowTokens === 1048576
+      && upgraded.contextUsage.autoCompactOverride === '512000'
+      && upgraded.contextUsage.percent === 19.6,
+      `launcher AGY_CLI_AUTO_COMPACT_OVERRIDE must drive effective percent (got ${JSON.stringify(upgraded.contextUsage)})`);
     ws.close();
   });
 

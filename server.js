@@ -34,6 +34,7 @@ const { createAgentRuntime } = require('./lib/agent-runtime');
 const {
   createAgyAcpClient,
   getAgyConversationDbStamp,
+  readProcessEnvVar,
 } = require('./lib/agy-acp');
 const {
   BYTES_PER_TOKEN_CONSERVATIVE,
@@ -43,6 +44,7 @@ const {
   inspectClaudeTranscriptContext,
   inspectCodexRolloutContext,
   isOneMillionContext,
+  resolveAgyEffectiveWindowTokens,
   resolveClaudeWindowTokens,
   shouldPreemptiveCompact,
 } = require('./lib/context-usage');
@@ -4485,7 +4487,9 @@ function createContextGuard(session, startedAtMs, initialSnap = null, isRecovery
     codexRolloutPath,
     codexRolloutOffset,
     codexWindowTokens: null,
-    agyWindowTokens: isAgySession(session) ? resolveKnownAgyWindowTokens(session) : null,
+    agyModelWindowTokens: isAgySession(session) ? resolveKnownAgyModelWindowTokens(session) : null,
+    agyAutoCompactOverride: isAgySession(session) ? resolveKnownAgyAutoCompactOverride(session) : null,
+    agyAutoCompactOverrideChecked: false,
     liveUsageTokens: 0,
     baseSegmentBytes: isRecoveryAttach ? 0 : (snap?.segmentBytes || 0),
     deltaSegmentBytes: 0,
@@ -4505,6 +4509,7 @@ function createContextGuard(session, startedAtMs, initialSnap = null, isRecovery
 const agyModelWindowCache = new Map();
 const agyAcpProbeFailureAt = new Map();
 const AGY_ACP_SESSION_BACKOFF_MS = 30_000;
+let lastObservedAgyAutoCompactOverride = { checked: false, value: null };
 let agyAcpClient = null;
 
 function getAgyAcpClient() {
@@ -4518,6 +4523,10 @@ function getAgyAcpClient() {
   return agyAcpClient;
 }
 
+function hasCustomAgyGateway(session) {
+  return Boolean(String(session?.gateway || session?.codexGateway || '').trim());
+}
+
 function cacheAgyModelWindow(model, windowTokens) {
   const key = String(model || '').trim();
   const win = Number(windowTokens);
@@ -4525,12 +4534,17 @@ function cacheAgyModelWindow(model, windowTokens) {
   agyModelWindowCache.set(key, Math.round(win));
 }
 
-function resolveKnownAgyWindowTokens(session) {
+function resolveKnownAgyModelWindowTokens(session) {
   const cached = session?.agyContextUsage && typeof session.agyContextUsage === 'object'
     ? session.agyContextUsage
     : null;
-  if (cached?.windowTokens > 0 && cached?.model) {
-    cacheAgyModelWindow(cached.model, cached.windowTokens);
+  const cachedModelWin = Number(cached?.modelWindowTokens) > 0
+    ? Math.round(Number(cached.modelWindowTokens))
+    : (cached?.windowTokens > 0 && !cached?.autoCompactOverride && cached?.autoCompactOverrideChecked === true
+      ? Math.round(Number(cached.windowTokens))
+      : null);
+  if (cachedModelWin && cached?.model) {
+    cacheAgyModelWindow(cached.model, cachedModelWin);
   }
   const targetModel = String(session?.model || '').trim() || resolveDefaultAgyModel() || '';
   if (targetModel && agyModelWindowCache.has(targetModel)) {
@@ -4544,13 +4558,49 @@ function resolveKnownAgyWindowTokens(session) {
       }
     }
   }
-  if (cached?.windowTokens > 0) {
+  if (cachedModelWin) {
+    const cachedModel = String(cached.model || '').trim();
+    if (!targetModel || !cachedModel || cachedModel === targetModel) {
+      return cachedModelWin;
+    }
+  }
+  if (cached?.windowTokens > 0 && cached?.autoCompactOverrideChecked !== true) {
     const cachedModel = String(cached.model || '').trim();
     if (!targetModel || !cachedModel || cachedModel === targetModel) {
       return Math.round(Number(cached.windowTokens));
     }
   }
   return null;
+}
+
+function resolveKnownAgyAutoCompactOverride(session) {
+  const cached = session?.agyContextUsage && typeof session.agyContextUsage === 'object'
+    ? session.agyContextUsage
+    : null;
+  if (cached?.autoCompactOverrideChecked === true) {
+    if (!hasCustomAgyGateway(session) && lastObservedAgyAutoCompactOverride.checked) {
+      return lastObservedAgyAutoCompactOverride.value;
+    }
+    return String(cached.autoCompactOverride || '').trim() || null;
+  }
+  if (!hasCustomAgyGateway(session) && lastObservedAgyAutoCompactOverride.checked) {
+    return lastObservedAgyAutoCompactOverride.value;
+  }
+  return null;
+}
+
+function refreshAgyGuardEnvOverride(entry, session = null) {
+  const guard = entry?.contextGuard;
+  if (!guard || guard.agyAutoCompactOverrideChecked || !(entry?.pid > 0)) return;
+  const procRes = readProcessEnvVar(entry.pid, 'AGY_CLI_AUTO_COMPACT_OVERRIDE');
+  // 进程可能已在 FileTailer 追上之前退出（或非 Linux 无 /proc）；仅在确实读到 /proc/<pid>/environ 时采信
+  if (procRes === null) return;
+  const effective = String(procRes.value || '').trim() || null;
+  guard.agyAutoCompactOverride = effective;
+  guard.agyAutoCompactOverrideChecked = true;
+  if (!hasCustomAgyGateway(session)) {
+    lastObservedAgyAutoCompactOverride = { checked: true, value: effective };
+  }
 }
 
 function broadcastContextUsageToSessionViewers(sessionId, contextUsage) {
@@ -4581,15 +4631,23 @@ function maybeRefreshAgyContextUsage(session, { force = false } = {}) {
       ? String(cached.sessionModel || '')
       : String(cached.model || ''))
     : '';
+  const overrideMatchesObserved = hasCustomAgyGateway(session)
+    || !lastObservedAgyAutoCompactOverride.checked
+    || (String(cached?.autoCompactOverride || '').trim() || null) === lastObservedAgyAutoCompactOverride.value;
   if (
     !force
     && cached
+    && cached.autoCompactOverrideChecked === true
+    && overrideMatchesObserved
     && Number(cached.usedTokens) > 0
     && Number(cached.windowTokens) > 0
     && cached.dbStamp === dbStamp
     && cachedSessionModel === targetModel
   ) {
-    cacheAgyModelWindow(cached.model || targetModel, cached.windowTokens);
+    const rawModelWin = Number(cached.modelWindowTokens) > 0
+      ? Number(cached.modelWindowTokens)
+      : (!cached.autoCompactOverride ? Number(cached.windowTokens) : 0);
+    if (rawModelWin > 0) cacheAgyModelWindow(cached.model || targetModel, rawModelWin);
     return;
   }
 
@@ -4608,13 +4666,19 @@ function maybeRefreshAgyContextUsage(session, { force = false } = {}) {
         return;
       }
       agyAcpProbeFailureAt.delete(sessionId);
-      cacheAgyModelWindow(targetModel, res.windowTokens);
-      cacheAgyModelWindow(res.model, res.windowTokens);
+      const rawModelWin = Math.round(Number(res.windowTokens));
+      cacheAgyModelWindow(targetModel, rawModelWin);
+      cacheAgyModelWindow(res.model, rawModelWin);
+      const acpOverride = String(res.autoCompactOverride || '').trim() || null;
+      lastObservedAgyAutoCompactOverride = { checked: true, value: acpOverride };
 
       const activeEntry = activeProcesses.get(sessionId);
       if (activeEntry) {
         if (activeEntry.contextGuard) {
-          activeEntry.contextGuard.agyWindowTokens = res.windowTokens;
+          activeEntry.contextGuard.agyModelWindowTokens = rawModelWin;
+          if (!activeEntry.contextGuard.agyAutoCompactOverrideChecked && !hasCustomAgyGateway(session)) {
+            activeEntry.contextGuard.agyAutoCompactOverride = acpOverride;
+          }
         }
         broadcastSessionContextUsage(sessionId, activeEntry, { force: true });
         return;
@@ -4624,9 +4688,23 @@ function maybeRefreshAgyContextUsage(session, { force = false } = {}) {
       if (!latest || String(latest.agyConversationId || '').trim() !== convId) return;
       const freshStamp = getAgyConversationDbStamp(convId) || dbStamp;
       const latestModel = String(latest.model || '').trim();
+      const preserveCustomLiveOverride = hasCustomAgyGateway(latest)
+        && latest.agyContextUsage?.autoCompactOverrideChecked === true
+        && latest.agyContextUsage?.source === 'agy_live';
+      const effectiveOverride = preserveCustomLiveOverride
+        ? (String(latest.agyContextUsage.autoCompactOverride || '').trim() || null)
+        : acpOverride;
+      const resolved = resolveAgyEffectiveWindowTokens({
+        modelWindowTokens: rawModelWin,
+        autoCompactOverride: effectiveOverride,
+      });
       latest.agyContextUsage = {
         usedTokens: res.usedTokens,
-        windowTokens: res.windowTokens,
+        windowTokens: resolved.windowTokens,
+        modelWindowTokens: resolved.modelWindowTokens,
+        autoCompactOverride: effectiveOverride,
+        autoCompactOverrideTokens: resolved.autoCompactOverrideTokens,
+        autoCompactOverrideChecked: true,
         model: res.model || latestModel,
         sessionModel: latestModel,
         dbStamp: freshStamp,
@@ -4716,12 +4794,22 @@ function getSessionContextUsage(session, entry = null) {
     const cached = session.agyContextUsage && typeof session.agyContextUsage === 'object'
       ? session.agyContextUsage
       : null;
-    const knownWindow = guard?.agyWindowTokens || resolveKnownAgyWindowTokens(session);
+    const modelWindowTokens = guard?.agyModelWindowTokens || resolveKnownAgyModelWindowTokens(session);
+    const autoCompactOverride = guard?.agyAutoCompactOverrideChecked
+      ? guard.agyAutoCompactOverride
+      : (guard?.agyAutoCompactOverride ?? resolveKnownAgyAutoCompactOverride(session));
+    const resolved = resolveAgyEffectiveWindowTokens({
+      modelWindowTokens,
+      autoCompactOverride,
+    });
     if (guard && guard.liveUsageTokens > 0) {
       return buildContextUsagePayload({
         agent,
         usedTokens: guard.liveUsageTokens,
-        windowTokens: knownWindow,
+        windowTokens: resolved.windowTokens,
+        modelWindowTokens: resolved.modelWindowTokens,
+        autoCompactOverride: resolved.isOverridden ? autoCompactOverride : null,
+        autoCompactOverrideTokens: resolved.autoCompactOverrideTokens,
         usageTokens: guard.liveUsageTokens,
         source: 'agy_live',
         updatedAt: nowIso,
@@ -4731,7 +4819,10 @@ function getSessionContextUsage(session, entry = null) {
       return buildContextUsagePayload({
         agent,
         usedTokens: cached.usedTokens,
-        windowTokens: knownWindow,
+        windowTokens: resolved.windowTokens,
+        modelWindowTokens: resolved.modelWindowTokens,
+        autoCompactOverride: resolved.isOverridden ? autoCompactOverride : null,
+        autoCompactOverrideTokens: resolved.autoCompactOverrideTokens,
         usageTokens: cached.usedTokens,
         source: cached.source || 'agy_acp',
         updatedAt: cached.updatedAt || nowIso,
@@ -4740,7 +4831,10 @@ function getSessionContextUsage(session, entry = null) {
     return buildContextUsagePayload({
       agent,
       usedTokens: null,
-      windowTokens: knownWindow,
+      windowTokens: resolved.windowTokens,
+      modelWindowTokens: resolved.modelWindowTokens,
+      autoCompactOverride: resolved.isOverridden ? autoCompactOverride : null,
+      autoCompactOverrideTokens: resolved.autoCompactOverrideTokens,
       source: 'unavailable',
       updatedAt: nowIso,
     });
@@ -4757,7 +4851,7 @@ function broadcastSessionContextUsage(sessionId, entry, { force = false } = {}) 
   const session = loadSession(sessionId);
   if (!session) return;
   const contextUsage = getSessionContextUsage(session, entry);
-  const key = `${contextUsage.usedTokens ?? ''}|${contextUsage.windowTokens ?? ''}|${contextUsage.percent ?? ''}`;
+  const key = `${contextUsage.usedTokens ?? ''}|${contextUsage.windowTokens ?? ''}|${contextUsage.percent ?? ''}|${contextUsage.autoCompactOverride ?? ''}`;
   if (!force && guard && key === guard.lastContextBroadcastKey) return;
   if (guard) {
     guard.lastContextBroadcastAtMs = now;
@@ -4823,6 +4917,8 @@ function getClaudeMidRunLimits(oneMillion, autoCompactWindow) {
 function evaluateMidRunContextGuard(sessionId, entry, source = 'event') {
   if (entry?.agent === 'agy') {
     if (!entry.recoveryReplay && !entry.guardReplay && activeProcesses.get(sessionId) === entry) {
+      const agySession = !entry.contextGuard?.agyAutoCompactOverrideChecked ? loadSession(sessionId) : null;
+      refreshAgyGuardEnvOverride(entry, agySession);
       broadcastSessionContextUsage(sessionId, entry);
     }
     return;
@@ -5133,12 +5229,23 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   }
 
   if (session && entry.agent === 'agy' && entry.contextGuard?.liveUsageTokens > 0) {
-    const knownWin = entry.contextGuard.agyWindowTokens || resolveKnownAgyWindowTokens(session) || null;
+    const rawModelWin = entry.contextGuard.agyModelWindowTokens || resolveKnownAgyModelWindowTokens(session) || null;
+    const autoCompactOverride = entry.contextGuard.agyAutoCompactOverrideChecked
+      ? entry.contextGuard.agyAutoCompactOverride
+      : (entry.contextGuard.agyAutoCompactOverride ?? resolveKnownAgyAutoCompactOverride(session));
+    const resolved = resolveAgyEffectiveWindowTokens({
+      modelWindowTokens: rawModelWin,
+      autoCompactOverride,
+    });
     const dbStamp = session.agyConversationId ? getAgyConversationDbStamp(session.agyConversationId) : null;
     const currentModel = String(session.model || '').trim();
     session.agyContextUsage = {
       usedTokens: entry.contextGuard.liveUsageTokens,
-      windowTokens: knownWin,
+      windowTokens: resolved.windowTokens,
+      modelWindowTokens: resolved.modelWindowTokens,
+      autoCompactOverride: autoCompactOverride || null,
+      autoCompactOverrideTokens: resolved.autoCompactOverrideTokens,
+      autoCompactOverrideChecked: !!entry.contextGuard.agyAutoCompactOverrideChecked,
       model: currentModel,
       sessionModel: currentModel,
       dbStamp,
@@ -5325,8 +5432,10 @@ function handleProcessComplete(sessionId, exitCode, signal) {
 
   if (session && entry.agent === 'agy' && session.agyConversationId) {
     const missingWindow = !(session.agyContextUsage?.windowTokens > 0);
+    const missingModelWindow = !(session.agyContextUsage?.modelWindowTokens > 0);
+    const missingOverrideCheck = session.agyContextUsage?.autoCompactOverrideChecked !== true;
     const missingLive = !(entry.contextGuard?.liveUsageTokens > 0);
-    if (missingWindow || missingLive) {
+    if (missingWindow || missingModelWindow || missingOverrideCheck || missingLive) {
       maybeRefreshAgyContextUsage(session, { force: true });
     }
   }
