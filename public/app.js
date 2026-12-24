@@ -199,6 +199,7 @@
   const SEARCH_INPUT_DEBOUNCE = 120;
   // 服务端推送的网关可用模型 / effort 列表，null 表示尚未拿到
   let modelCatalog = null;
+  let modelCatalogRequestSeq = 0;
   let agyModelsQueried = false;
   // 优先恢复本标签页自己的选择：sessionStorage 按标签页隔离、刷新不丢、关页才清空，
   // 刷新后不被其他标签页的切换带偏；新开标签页没有本页记录时回退到 localStorage 的全局最后一次选择。
@@ -2882,6 +2883,19 @@
     updateGatewayBadge();
   }
 
+  // 模型候选随当前会话网关变化，重新向服务端要一份按网关过滤后的列表；
+  // seq 用来丢弃切换网关时先发后到的旧回执。
+  function requestModelCatalog() {
+    if (!isWsConnected()) return;
+    modelCatalogRequestSeq += 1;
+    send({
+      type: 'list_models',
+      agent: currentAgent,
+      sessionId: currentSessionId || '',
+      seq: modelCatalogRequestSeq,
+    });
+  }
+
   function setCurrentAgent(agent) {
     currentAgent = normalizeAgent(agent);
     localStorage.setItem('cc-web-agent', currentAgent);
@@ -2891,7 +2905,7 @@
     modeSelect.value = currentMode;
     updateAgentScopedUI();
     if (currentAgent === 'agy' && !agyModelsQueried && isWsConnected()) {
-      send({ type: 'list_models', agent: 'agy' });
+      requestModelCatalog();
     }
   }
 
@@ -3004,8 +3018,13 @@
     setContextUsageDisplay(snapshot.contextUsage);
     currentCwd = snapshot.cwd || null;
     updateCwdBadge();
+    const previousGateway = currentCodexGateway;
     currentCodexGateway = snapshot.codexGateway || '';
     updateGatewayBadge();
+    if (previousSessionId !== currentSessionId || previousAgent !== currentAgent
+        || previousGateway !== currentCodexGateway) {
+      requestModelCatalog();
+    }
     if (snapshot.mode && MODE_LABELS[snapshot.mode]) {
       currentMode = snapshot.mode;
       modeSelect.value = currentMode;
@@ -5158,7 +5177,7 @@
           app.hidden = false;
           send({ type: 'get_codex_config' });
           agyModelsQueried = false;
-          send({ type: 'list_models', agent: currentAgent });
+          requestModelCatalog();
           // Check if must change password
           if (msg.mustChangePassword) {
             showForceChangePassword();
@@ -5415,6 +5434,7 @@
         if (msg.sessionId === currentSessionId) {
           currentCodexGateway = msg.codexGateway || '';
           updateGatewayBadge();
+          requestModelCatalog();
         }
         break;
 
@@ -5730,6 +5750,7 @@
       }
 
       case 'model_options': {
+        if (typeof msg.seq === 'number' && msg.seq !== modelCatalogRequestSeq) break;
         const keepAgy = !msg.agyModelsQueried && agyModelsQueried && modelCatalog;
         modelCatalog = keepAgy
           ? {
@@ -6006,19 +6027,30 @@
         if (typeof _onNotifyTestResult === 'function') _onNotifyTestResult(msg);
         break;
 
-      case 'model_config':
+      case 'model_config': {
+        const prevMode = currentClaudeMode;
         currentClaudeMode = msg.config?.mode === 'custom' ? 'custom' : 'local';
         updateGatewayBadge();
         if (sessionOverviewOpen) renderSessionOverview();
         if (typeof _onModelConfig === 'function') _onModelConfig(msg.config);
+        // custom 模式不走内置网关，是否过滤网关模型的结论会变
+        if (prevMode !== currentClaudeMode) requestModelCatalog();
         break;
+      }
 
-      case 'codex_config':
+      case 'codex_config': {
+        const prevConfig = codexConfigCache || {};
         codexConfigCache = msg.config || null;
         updateGatewayBadge();
         if (sessionOverviewOpen) renderSessionOverview();
         if (typeof _onCodexConfig === 'function') _onCodexConfig(msg.config);
+        const nextConfig = codexConfigCache || {};
+        if ((prevConfig.gateway || '') !== (nextConfig.gateway || '')
+            || (prevConfig.mode || '') !== (nextConfig.mode || '')) {
+          requestModelCatalog();
+        }
         break;
+      }
 
       case 'llmproxy_usage':
         renderLlmproxyUsage(msg);
@@ -9835,7 +9867,12 @@
 	      return;
 	    }
 	    // 先选模型，再选 effort，一次点完两项
-	    showOptionPicker('选择模型', getClaudeModelOptions(), currentModel, (value) => {
+	    const claudeOptions = getClaudeModelOptions();
+	    if (claudeOptions.length === 0) {
+	      appendSystemMessage('当前网关没有可用的 /model 候选模型，请切换网关或检查网关模型列表。');
+	      return;
+	    }
+	    showOptionPicker('选择模型', claudeOptions, currentModel, (value) => {
 	      showOptionPicker('选择思考强度 (effort)', getEffortOptions(), currentEffort || 'default', (eff) => {
 	        send({ type: 'message', text: `/model ${value} ${eff}`, sessionId: currentSessionId, mode: currentMode, agent: currentAgent });
 	      });
@@ -9893,7 +9930,6 @@
     if (!modelCatalog) return MODEL_OPTIONS;
     const ids = Array.isArray(modelCatalog.models) ? modelCatalog.models : [];
     const aliases = Array.isArray(modelCatalog.aliases) ? modelCatalog.aliases : [];
-    if (ids.length === 0 && aliases.length === 0) return MODEL_OPTIONS;
     // 服务端给了槽位真实模型名时按它显示，与终端 /model 一致；否则沿用内置的 Opus/Sonnet/Haiku
     const aliasModels = modelCatalog.aliasModels || {};
     const opts = aliases.map((a) => {

@@ -1078,6 +1078,12 @@ const gatewayModelsCache = {
   llmproxy: { models: null, ts: 0 },
   mm_magpie: { models: null, ts: 0 },
 };
+// 多个标签页同时首次查询同一网关时只发一次 /v1/models
+const gatewayModelsInFlight = {
+  apirouter: null,
+  llmproxy: null,
+  mm_magpie: null,
+};
 
 // 非对话模型（向量/重排/OCR）不能用于 -p 会话，从候选列表里剔除
 const NON_CHAT_MODEL_RE = /(embedding|reranker|rerank|ocr)/i;
@@ -1363,11 +1369,16 @@ function readCodexModelCatalog() {
 // Codex 的 /model 候选，与终端 codex 同源：优先用 catalog。
 // catalog 没配时回落到 ~/.codex/config.toml 的当前模型 + 网关里 Codex 能用的 gpt 系列，
 // 两者都不可用时至少还剩 config.toml 那一个，选择器不会空着。
-async function loadCodexModelOptions() {
+// gatewayModels 传入当前网关的模型列表（null 表示查询失败或不过滤）时，
+// catalog 只保留该网关支持的项。
+async function loadCodexModelOptions(gatewayModels) {
   const catalog = readCodexModelCatalog();
-  if (catalog.length > 0) return catalog;
+  if (catalog.length > 0) {
+    if (!gatewayModels) return catalog;
+    return catalog.filter((item) => gatewayModelMatches(item.value, gatewayModels));
+  }
   const localModel = String(readCodexLocalConfigSnapshot().config.model || '').trim();
-  const gateway = await fetchGatewayModels('llmproxy');
+  const gateway = gatewayModels === undefined ? await fetchGatewayModels('llmproxy') : gatewayModels;
   // Codex CLI 走 OpenAI Responses 协议，网关里只有 gpt 系列能直接用
   const usable = (gateway || []).filter((id) => /^gpt-/i.test(id));
   return normalizeCodexModelList([localModel, ...usable]).map((id) => ({
@@ -1949,48 +1960,57 @@ async function fetchGatewayModels(upstream, { force = false } = {}) {
   if (!force && cache.models && now - cache.ts < GATEWAY_MODELS_TTL_MS) {
     return cache.models;
   }
+  if (gatewayModelsInFlight[target]) return gatewayModelsInFlight[target];
   const { baseUrl, apiKey: token } = gatewayEnv.resolveGateway(target);
   const base = baseUrl.replace(/\/v1$/i, '').replace(/\/+$/, '');
   if (!base || !token) return null;
-  try {
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 8000);
-    let res;
+  const request = (async () => {
     try {
-      res = await fetch(`${base}/v1/models`, {
-        headers: { Authorization: `Bearer ${token}`, 'x-api-key': token, 'anthropic-version': '2023-06-01' },
-        signal: ac.signal,
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 8000);
+      let res;
+      try {
+        res = await fetch(`${base}/v1/models`, {
+          headers: { Authorization: `Bearer ${token}`, 'x-api-key': token, 'anthropic-version': '2023-06-01' },
+          signal: ac.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = await res.json();
+      let ids = (Array.isArray(body?.data) ? body.data : [])
+        .map((m) => String(m?.id || '').trim())
+        .filter((id) => id && !NON_CHAT_MODEL_RE.test(id));
+      if (ids.length === 0) throw new Error('empty model list');
+      if (target === 'mm_magpie') {
+        // MM lists Codex entries as provider/model while Codex CLI and the
+        // local model catalog address the same model by its bare slug.
+        ids = Array.from(new Set(ids.flatMap((id) => {
+          const match = id.match(/^[^/]+\/(.+)$/);
+          return match ? [id, match[1]] : [id];
+        })));
+      }
+      // Claude 系列排前面：cc-web 的 claude agent 走 Anthropic 协议，原生模型最稳
+      ids.sort((a, b) => {
+        const ca = a.startsWith('claude-') ? 0 : 1;
+        const cb = b.startsWith('claude-') ? 0 : 1;
+        return ca !== cb ? ca - cb : a.localeCompare(b);
       });
-    } finally {
-      clearTimeout(timer);
+      gatewayModelsCache[target] = { models: ids, ts: now };
+      plog('INFO', 'gateway_models_fetched', { upstream: target, count: ids.length });
+      return ids;
+    } catch (e) {
+      // 不缓存失败结果，下次调用可重试
+      plog('WARN', 'gateway_models_failed', { upstream: target, error: e.message });
+      return null;
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const body = await res.json();
-    let ids = (Array.isArray(body?.data) ? body.data : [])
-      .map((m) => String(m?.id || '').trim())
-      .filter((id) => id && !NON_CHAT_MODEL_RE.test(id));
-    if (ids.length === 0) throw new Error('empty model list');
-    if (target === 'mm_magpie') {
-      // MM lists Codex entries as provider/model while Codex CLI and the
-      // local model catalog address the same model by its bare slug.
-      ids = Array.from(new Set(ids.flatMap((id) => {
-        const match = id.match(/^[^/]+\/(.+)$/);
-        return match ? [id, match[1]] : [id];
-      })));
-    }
-    // Claude 系列排前面：cc-web 的 claude agent 走 Anthropic 协议，原生模型最稳
-    ids.sort((a, b) => {
-      const ca = a.startsWith('claude-') ? 0 : 1;
-      const cb = b.startsWith('claude-') ? 0 : 1;
-      return ca !== cb ? ca - cb : a.localeCompare(b);
-    });
-    gatewayModelsCache[target] = { models: ids, ts: now };
-    plog('INFO', 'gateway_models_fetched', { upstream: target, count: ids.length });
-    return ids;
-  } catch (e) {
-    // 不缓存失败结果，下次调用可重试
-    plog('WARN', 'gateway_models_failed', { upstream: target, error: e.message });
-    return null;
+  })();
+  gatewayModelsInFlight[target] = request;
+  try {
+    return await request;
+  } finally {
+    gatewayModelsInFlight[target] = null;
   }
 }
 
@@ -6626,32 +6646,58 @@ function handleSaveCodexConfig(ws, newConfig) {
   });
 }
 
+// 模型选择器要按当前会话实际走的网关过滤：带 sessionId 时按该会话的会话级网关、
+// 缺省回落全局配置；没带就按全局配置。custom 模板/Profile 不走内置网关，返回 null。
+function resolveModelCatalogRoute(agent, msg = {}) {
+  const session = msg?.sessionId ? loadSession(msg.sessionId) : null;
+  const targetAgent = normalizeAgent(agent || (session ? getSessionAgent(session) : 'claude'));
+  if (targetAgent === 'agy') return { agent: targetAgent, upstream: '' };
+  if (targetAgent === 'claude' && loadModelConfig().mode === 'custom') {
+    return { agent: targetAgent, upstream: '' };
+  }
+  if (targetAgent === 'codex' && loadCodexConfig().mode === 'custom') {
+    return { agent: targetAgent, upstream: '' };
+  }
+  const gateway = String(msg?.gateway || '').trim()
+    || (session ? (session.gateway || session.codexGateway) : '')
+    || loadCodexConfig().gateway;
+  return { agent: targetAgent, upstream: gatewayParts(gateway).upstream };
+}
+
 // 把可选模型推给前端，供 /model 选择器动态渲染。
-// 优先对齐终端 claude CLI：三个别名槽位按真实模型名显示，登记项里与槽位重复的不再列一遍；
-// 没登记时回落到网关全量，网关也不可用时回落到 MODEL_MAP 的别名，保证选择器始终有内容。
+// 全集仍是终端 /model 的同源列表（settings.json 登记项 + 三个别名槽位；Codex 是 catalog），
+// 再用当前会话网关的 /v1/models 筛选，只显示该网关支持的模型。网关查询失败（null）时不过滤。
 // codexModels 是 Codex agent 专用的候选，与 claude 的列表互不影响。
 async function handleListModels(ws, msg = {}) {
   // ~/.claude/settings.json can change while the process is running. Refresh
   // slots on every request so /model never shows the startup snapshot.
   applyModelConfig();
   const requestedAgent = msg?.agent ? normalizeAgent(msg.agent) : '';
+  const route = resolveModelCatalogRoute(requestedAgent, msg);
   const shouldQueryAgy = !requestedAgent || requestedAgent === 'agy';
   const picker = loadClaudePickerModels();
-  const [gateway, codexModels, agyModels] = await Promise.all([
-    picker.length > 0 ? Promise.resolve(null) : fetchGatewayModels('llmproxy'),
-    loadCodexModelOptions(),
+  const [gateway, agyModels] = await Promise.all([
+    route.upstream ? fetchGatewayModels(route.upstream) : Promise.resolve(null),
     shouldQueryAgy ? loadAgyModelOptions() : Promise.resolve(getCachedAgyCatalogModels()),
   ]);
+  const codexModels = await loadCodexModelOptions(gateway);
   const agyDefaultModel = agyModels[0]?.value || '';
   // 槽位对应的真实模型名（保留 [1m] 等完整变体后缀，避免去重失效与显示不一致）
-  const aliasModels = {};
-  for (const [k, v] of Object.entries(MODEL_MAP)) aliasModels[k] = String(v);
-  const slotted = new Set(Object.values(aliasModels));
+  const allAliasModels = {};
+  for (const [k, v] of Object.entries(MODEL_MAP)) allAliasModels[k] = String(v);
+  const slotted = new Set(Object.values(allAliasModels));
+  const supports = (model) => !gateway || gatewayModelMatches(model, gateway);
+  // 网关不支持的槽位和登记项都不再显示，选择器里只留当前网关实际可用的；
+  // aliasModels 仍给全量映射，徽标显示当前模型真实名时不受候选过滤影响。
+  const visibleAliases = Object.keys(allAliasModels).filter((k) => supports(allAliasModels[k]));
   const models = picker.length > 0
-    ? picker.filter((o) => !slotted.has(o.value))
-    : (gateway || Object.values(MODEL_MAP));
+    ? picker.filter((o) => !slotted.has(o.value) && supports(o.value))
+    : [];
   wsSend(ws, {
     type: 'model_options',
+    seq: msg?.seq,
+    gateway: route.upstream || '',
+    filtered: Boolean(gateway),
     models,
     codexModels,
     agyModels,
@@ -6659,8 +6705,8 @@ async function handleListModels(ws, msg = {}) {
     agyDefaultModel,
     agyEfforts: AGY_EFFORT_LEVELS,
     agyModelsQueried: shouldQueryAgy,
-    aliases: Object.keys(MODEL_MAP),
-    aliasModels,
+    aliases: visibleAliases,
+    aliasModels: allAliasModels,
     efforts: CLAUDE_EFFORT_LEVELS,
     source: picker.length > 0 ? 'settings' : (gateway ? 'gateway' : 'fallback'),
   });
