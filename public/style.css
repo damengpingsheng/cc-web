@@ -3098,6 +3098,9 @@ mark.search-hit.current {
   font-variant-numeric: tabular-nums;
 }
 .turn-stats-separator { color: var(--border-color); }
+.turn-context-item.is-empty { opacity: 0.72; }
+.turn-context-item.is-warn strong { color: #c97a16; }
+.turn-context-item.is-danger strong { color: var(--danger); }
 #msg-input {
   flex: 1;
   background: transparent;

@@ -29,6 +29,56 @@ function readStdin() {
     return;
   }
 
+  if (args[0] === 'acp') {
+    const readline = require('readline');
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    let activeModel = 'gemini-4-hydrogen-medium';
+    const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
+    const readAcpUsage = () => {
+      let used = Number(process.env.MOCK_AGY_ACP_USED || 5250);
+      let size = Number(process.env.MOCK_AGY_ACP_SIZE || 1048576);
+      if (process.env.MOCK_AGY_ACP_STATE_FILE) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(process.env.MOCK_AGY_ACP_STATE_FILE, 'utf8'));
+          if (Number.isFinite(Number(parsed.used))) used = Number(parsed.used);
+          if (Number.isFinite(Number(parsed.size))) size = Number(parsed.size);
+        } catch {}
+      }
+      return { used, size };
+    };
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let req;
+      try { req = JSON.parse(trimmed); } catch { return; }
+      if (req.method === 'initialize') {
+        send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } });
+      } else if (req.method === 'session/resume') {
+        if (process.env.MOCK_AGY_ACP_LOG) {
+          try { fs.appendFileSync(process.env.MOCK_AGY_ACP_LOG, `${req.params?.sessionId || ''}\n`); } catch {}
+        }
+        send({ jsonrpc: '2.0', id: req.id, result: { models: { currentModelId: activeModel } } });
+      } else if (req.method === 'session/set_model') {
+        if (req.params?.modelId) activeModel = req.params.modelId;
+        const { used, size } = readAcpUsage();
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: req.params?.sessionId,
+            update: { sessionUpdate: 'usage_update', used, size },
+          },
+        });
+        send({ jsonrpc: '2.0', id: req.id, result: {} });
+      } else if (req.method === 'session/close') {
+        send({ jsonrpc: '2.0', id: req.id, result: {} });
+      } else if (req.id !== undefined) {
+        send({ jsonrpc: '2.0', id: req.id, result: {} });
+      }
+    });
+    return;
+  }
+
   if (!args.includes('--input-format') || args[args.indexOf('--input-format') + 1] !== 'stream-json') {
     process.stderr.write('Error: missing --input-format stream-json\n');
     process.exit(1);

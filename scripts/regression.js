@@ -1662,14 +1662,23 @@ async function testAuthStoreTokenMigration() {
 //   - shouldPreemptiveCompact：[1m] / 普通窗口 × 高低水位组合
 async function testContextUsage() {
   const {
+    buildContextUsagePayload,
     canSyncClaudeSnapshot,
     estimateClaudeContextUsage,
     estimateMessageBytes,
+    extractAgyStepContextTokens,
     inspectClaudeTranscriptContext,
+    inspectCodexRolloutContext,
     isOneMillionContext,
+    resolveClaudeWindowTokens,
     shouldPreemptiveCompact,
     sumUsageTokens,
   } = require('../lib/context-usage');
+  const {
+    createAgyAcpClient,
+    getAgyConversationDbStamp,
+    locateAgyConversationDb,
+  } = require('../lib/agy-acp');
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-usage-'));
 
   const usageLine = (usage, extra = {}) => JSON.stringify({
@@ -1791,6 +1800,116 @@ async function testContextUsage() {
   assert(!canSyncClaudeSnapshot({ afterOffset: null }, { lastCompactLineOffset: 101 }), 'unknown baseline must not unlock sync');
   assert(!canSyncClaudeSnapshot({ uuid: 'new' }, { lastCompactUuid: 'old', lastCompactLineOffset: 101 }), 'different UUID cannot unlock sync');
   assert(canSyncClaudeSnapshot({ uuid: 'new' }, { lastCompactUuid: 'new' }), 'matching UUID must unlock sync');
+
+  // Codex rollout context inspection (including stopping at compacted boundary)
+  const codexRolloutPath = path.join(tempDir, 'codex-rollout.jsonl');
+  fs.writeFileSync(codexRolloutPath, [
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: { input_tokens: 180000, cached_input_tokens: 120000, output_tokens: 500 },
+          model_context_window: 258400,
+        },
+      },
+    }),
+    JSON.stringify({ type: 'compacted', payload: { message: 'summary' } }),
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: { input_tokens: 24500, cached_input_tokens: 12000, output_tokens: 300 },
+          model_context_window: 258400,
+        },
+      },
+    }),
+    '',
+  ].join('\n'));
+  const codexSnap = inspectCodexRolloutContext(codexRolloutPath);
+  assert(codexSnap?.usageTokens === 24500 && codexSnap?.windowTokens === 258400,
+    `inspectCodexRolloutContext must read post-compact last_token_usage and model_context_window (got ${JSON.stringify(codexSnap)})`);
+
+  const codexJustCompactedPath = path.join(tempDir, 'codex-just-compacted.jsonl');
+  fs.writeFileSync(codexJustCompactedPath, [
+    JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: { last_token_usage: { input_tokens: 190000 }, model_context_window: 258400 },
+      },
+    }),
+    JSON.stringify({ type: 'compacted', payload: { message: 'summary' } }),
+    '',
+  ].join('\n'));
+  assert(inspectCodexRolloutContext(codexJustCompactedPath) === null,
+    'inspectCodexRolloutContext must stop at compacted boundary instead of leaking pre-compact tokens');
+  assert(inspectCodexRolloutContext(path.join(tempDir, 'missing-codex.jsonl')) === null,
+    'inspectCodexRolloutContext must return null for missing rollout');
+
+  // AGY step_update context token extraction & unified payload
+  assert(extractAgyStepContextTokens({
+    step_type: 'agent_response',
+    usage: { input_tokens: 3303, cache_read_tokens: 121479, output_tokens: 3548 },
+  }) === 128330, 'extractAgyStepContextTokens must sum input + cache_read + output for agent_response');
+  assert(extractAgyStepContextTokens({
+    step_type: 'agent_response',
+    usage: { input_tokens: 0, cache_read_tokens: 0, output_tokens: 0 },
+  }) === null, 'extractAgyStepContextTokens must skip all-zero placeholder steps');
+  assert(extractAgyStepContextTokens({
+    step_type: 'checkpoint',
+    usage: { input_tokens: 5000, cache_read_tokens: 1000, output_tokens: 100 },
+  }) === null, 'extractAgyStepContextTokens must ignore non-agent_response steps');
+  assert(resolveClaudeWindowTokens('claude-opus-4-6[1m]', '', null) === 1_000_000, '1M window resolution');
+  assert(resolveClaudeWindowTokens('claude-opus-4-6[1m]', '1', null) === 200_000, 'disable1m window resolution');
+  const payload = buildContextUsagePayload({ agent: 'agy', usedTokens: 141609, windowTokens: 1048576, source: 'agy_acp' });
+  assert(payload.percent === 13.5 && payload.usedTokens === 141609 && payload.windowTokens === 1048576,
+    `buildContextUsagePayload percent mismatch: ${JSON.stringify(payload)}`);
+  const noWinPayload = buildContextUsagePayload({ agent: 'agy', usedTokens: 5250, windowTokens: null, source: 'agy_live' });
+  assert(noWinPayload.percent === null && noWinPayload.usedTokens === 5250,
+    'buildContextUsagePayload without window must keep usedTokens and null percent');
+
+  // AGY conversation db locator, WAL stamp change detection, and ACP client
+  const agyConvDir = path.join(tempDir, 'agy-convs');
+  mkdirp(agyConvDir);
+  const convId = '11111111-2222-3333-4444-555555555555';
+  const dbPath = path.join(agyConvDir, `${convId}.db`);
+  fs.writeFileSync(dbPath, 'sqlite-mock');
+  assert(locateAgyConversationDb(convId, agyConvDir) === dbPath, 'locateAgyConversationDb must find valid db');
+  assert(locateAgyConversationDb('../escape', agyConvDir) === null, 'locateAgyConversationDb must reject path traversal');
+  const stamp1 = getAgyConversationDbStamp(convId, agyConvDir);
+  fs.writeFileSync(`${dbPath}-wal`, 'wal-delta');
+  const stamp2 = getAgyConversationDbStamp(convId, agyConvDir);
+  assert(stamp1 && stamp2 && stamp1 !== stamp2, 'getAgyConversationDbStamp must change when WAL updates');
+
+  const acpProbeLog = path.join(tempDir, 'acp-unit.log');
+  const acpClient = createAgyAcpClient({
+    agyPath: MOCK_AGY,
+    getEnv: () => ({ ...process.env, MOCK_AGY_ACP_USED: '141609', MOCK_AGY_ACP_SIZE: '1048576', MOCK_AGY_ACP_LOG: acpProbeLog }),
+    setModelRetryDelaysMs: [0],
+    drainTimeoutMs: 50,
+    idleTimeoutMs: 5000,
+  });
+  try {
+    const [p1, p2] = await Promise.all([
+      acpClient.probeContextUsage({ conversationId: convId, model: 'gemini-4-hydrogen-medium', cwd: tempDir }),
+      acpClient.probeContextUsage({ conversationId: convId, model: 'gemini-4-hydrogen-medium', cwd: tempDir }),
+    ]);
+    assert(p1?.usedTokens === 141609 && p1?.windowTokens === 1048576, `ACP probe mismatch: ${JSON.stringify(p1)}`);
+    assert(p2?.usedTokens === 141609, 'deduped concurrent ACP probe must resolve to same result');
+    const probeCalls = fs.readFileSync(acpProbeLog, 'utf8').trim().split('\n').filter(Boolean);
+    assert(probeCalls.length === 1, `concurrent identical ACP probes must dedupe to 1 RPC (got ${probeCalls.length})`);
+  } finally {
+    acpClient.close();
+  }
+  const missingAcpClient = createAgyAcpClient({ agyPath: '/nonexistent/agy-missing-bin', failureCooldownMs: 5000 });
+  try {
+    const missingRes = await missingAcpClient.probeContextUsage({ conversationId: convId, model: 'gemini-4-hydrogen-medium', cwd: tempDir });
+    assert(missingRes === null, 'missing agy binary ACP probe must silently return null');
+  } finally {
+    missingAcpClient.close();
+  }
 
   fs.rmSync(tempDir, { recursive: true, force: true });
   console.log('Context usage estimation checks passed.');
@@ -5542,6 +5661,8 @@ async function testAntigravityIntegration() {
 
   const password = 'AgyTestPassword!123';
   const port = await getFreePort();
+  const acpLogPath = path.join(tempRoot, 'agy-acp.log');
+  const acpStatePath = path.join(tempRoot, 'agy-acp-state.json');
 
   await withServer({
     PORT: String(port),
@@ -5553,6 +5674,8 @@ async function testAntigravityIntegration() {
     CLAUDE_PATH: MOCK_CLAUDE,
     CODEX_PATH: MOCK_CODEX,
     AGY_PATH: MOCK_AGY,
+    MOCK_AGY_ACP_LOG: acpLogPath,
+    MOCK_AGY_ACP_STATE_FILE: acpStatePath,
     CC_WEB_AGY_ADMIN_SETTINGS_PATH: adminSettingsPath,
     LLMPROXY_BASE_URL: 'https://llmproxy.mock.local/v1',
     LLMPROXY_API_KEY: 'sk-mock-llmproxy',
@@ -5611,6 +5734,8 @@ async function testAntigravityIntegration() {
 
     const afterTurn1 = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sessionId}.json`), 'utf8'));
     assert(afterTurn1.agyConversationId && afterTurn1.agyConversationId.startsWith('agy-'), 'agyConversationId must be persisted');
+    assert(afterTurn1.agyContextUsage && afterTurn1.agyContextUsage.usedTokens === 5250 && afterTurn1.agyContextUsage.source === 'agy_live',
+      `Turn 1 must persist live agyContextUsage from step_update.usage (got ${JSON.stringify(afterTurn1.agyContextUsage)})`);
     assert(afterTurn1.lastTurnStats && afterTurn1.lastTurnStats.cacheHitRate === 0.8, 'Normal agy reply mentioning "context window" must still persist lastTurnStats');
     assert(Array.isArray(afterTurn1.agyCountedRunIds) && afterTurn1.agyCountedRunIds.length === 1, 'agyCountedRunIds must record counted runId');
     assert(afterTurn1.totalUsage.inputTokens === 5000 && afterTurn1.totalUsage.cachedInputTokens === 4000 && afterTurn1.totalUsage.outputTokens === 250,
@@ -5717,6 +5842,55 @@ async function testAntigravityIntegration() {
     assert(!/(?:请检查|请确认).*API Key/.test(disabledErr.message || ''),
       `agy disabled upstream account must not ask the user to fix the API key (got ${disabledErr.message})`);
     await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
+
+    // AGY ACP context usage probe on load_session + dbStamp cache + WAL invalidation + /clear reset
+    const agyConvDir = path.join(homeDir, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirp(agyConvDir);
+    const agyDbPath = path.join(agyConvDir, `${afterTurn1.agyConversationId}.db`);
+    fs.writeFileSync(agyDbPath, 'sqlite-turn1');
+    fs.writeFileSync(acpStatePath, JSON.stringify({ used: 100485, size: 1048576 }));
+    messages.length = 0;
+
+    ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+    const acpCtx1 = await nextMessage(messages, ws, (msg) => msg.type === 'context_usage'
+      && msg.sessionId === sessionId
+      && msg.contextUsage?.source === 'agy_acp');
+    assert(acpCtx1.contextUsage.usedTokens === 100485
+      && acpCtx1.contextUsage.windowTokens === 1048576
+      && acpCtx1.contextUsage.percent === 9.6,
+      `unexpected AGY ACP context_usage: ${JSON.stringify(acpCtx1.contextUsage)}`);
+
+    // Reload with unchanged db must reuse cached agyContextUsage without spawning another ACP probe
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+    const cachedLoad = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+    assert(cachedLoad.contextUsage?.percent === 9.6 && cachedLoad.contextUsage?.source === 'agy_acp',
+      `cached AGY load_session must return cached contextUsage (got ${JSON.stringify(cachedLoad.contextUsage)})`);
+    await sleep(250);
+    const acpCallsAfterCacheHit = fs.readFileSync(acpLogPath, 'utf8').trim().split('\n').filter(Boolean);
+    assert(acpCallsAfterCacheHit.length === 1,
+      `unchanged AGY db must not re-probe ACP (got ${acpCallsAfterCacheHit.length} probes)`);
+
+    // WAL change invalidates dbStamp cache and triggers async ACP refresh
+    fs.writeFileSync(`${agyDbPath}-wal`, 'wal-updated-content');
+    fs.writeFileSync(acpStatePath, JSON.stringify({ used: 150000, size: 1048576 }));
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'load_session', sessionId }));
+    await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+    const acpCtx2 = await nextMessage(messages, ws, (msg) => msg.type === 'context_usage'
+      && msg.sessionId === sessionId
+      && msg.contextUsage?.usedTokens === 150000);
+    assert(acpCtx2.contextUsage.percent === 14.3, `unexpected WAL-refreshed AGY percent: ${JSON.stringify(acpCtx2.contextUsage)}`);
+    const acpCallsAfterWal = fs.readFileSync(acpLogPath, 'utf8').trim().split('\n').filter(Boolean);
+    assert(acpCallsAfterWal.length === 2, `WAL change must trigger second ACP probe (got ${acpCallsAfterWal.length})`);
+
+    // /clear must reset AGY contextUsage
+    messages.length = 0;
+    ws.send(JSON.stringify({ type: 'message', text: '/clear', sessionId, mode: 'yolo', agent: 'agy' }));
+    const clearedInfo = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.sessionId === sessionId);
+    assert(clearedInfo.contextUsage?.usedTokens === null && clearedInfo.contextUsage?.percent === null,
+      `/clear must clear AGY contextUsage (got ${JSON.stringify(clearedInfo.contextUsage)})`);
 
     ws.close();
   });

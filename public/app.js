@@ -414,6 +414,8 @@
   const turnStatsEl = $('#turn-stats');
   const turnCacheHitEl = $('#turn-cache-hit');
   const turnOutputSpeedEl = $('#turn-output-speed');
+  const turnContextItemEl = $('#turn-context-item');
+  const turnContextUsageEl = $('#turn-context-usage');
   const messageQueueEl = $('#message-queue');
   const attachmentTray = $('#attachment-tray');
   const imageUploadInput = $('#image-upload-input');
@@ -1204,6 +1206,7 @@
       cwd: snapshot.cwd || '',
       updated: snapshot.updated || '',
       lastTurnStats: snapshot.lastTurnStats || null,
+      contextUsage: snapshot.contextUsage || null,
     }).length;
     return base + (snapshot.messages || []).reduce((sum, message) => sum + estimateSessionMessageWeight(message), 0);
   }
@@ -1223,6 +1226,7 @@
       totalCost: typeof payload.totalCost === 'number' ? payload.totalCost : 0,
       totalUsage: payload.totalUsage ? deepClone(payload.totalUsage) : null,
       lastTurnStats: payload.lastTurnStats ? deepClone(payload.lastTurnStats) : null,
+      contextUsage: payload.contextUsage ? deepClone(payload.contextUsage) : null,
       updated: payload.updated || null,
       isRunning: !!payload.isRunning,
       // 运行中会话的实时全量输出（仅服务端 session_info 携带；断线补齐守卫消费，见 case 'session_info'）
@@ -2938,6 +2942,7 @@
     scheduleNavRebuild();
     setStatsDisplay(null);
     setTurnStatsDisplay(null);
+    setContextUsageDisplay(null);
     renderPendingAttachments();
     renderMessageQueue();
     syncComposerAction();
@@ -2996,6 +3001,7 @@
     setCurrentSessionRunningState(snapshot.isRunning);
     setStatsDisplay(snapshot);
     setTurnStatsDisplay(snapshot.lastTurnStats);
+    setContextUsageDisplay(snapshot.contextUsage);
     currentCwd = snapshot.cwd || null;
     updateCwdBadge();
     currentCodexGateway = snapshot.codexGateway || '';
@@ -3244,6 +3250,70 @@
     turnOutputSpeedEl.textContent = Number.isFinite(speed) ? formatTurnRate(speed) : '--';
     turnStatsEl.title = describeTurnStats(stats);
     turnStatsEl.setAttribute('aria-label', `本轮缓存命中 ${turnCacheHitEl.textContent}，输出 ${turnOutputSpeedEl.textContent} tokens每秒`);
+  }
+
+  function formatContextTokenCount(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return '--';
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, '')}k`;
+    return String(Math.round(n));
+  }
+
+  function describeContextUsage(ctx) {
+    if (!ctx) return '';
+    if (ctx.percent === null || ctx.percent === undefined || !Number.isFinite(Number(ctx.percent))) {
+      if (Number.isFinite(Number(ctx.usedTokens)) && Number(ctx.usedTokens) > 0) {
+        return `上下文占用 ${formatContextTokenCount(ctx.usedTokens)}（窗口上限待获取）`;
+      }
+      if (ctx.agent === 'agy') return '上下文占比暂不可用（完成对话或打开历史会话后自动获取）';
+      return '上下文占比暂不可用';
+    }
+    const pct = Number(ctx.percent);
+    const lines = [
+      `上下文占用 ${formatContextTokenCount(ctx.usedTokens)} / ${formatContextTokenCount(ctx.windowTokens)} (${pct.toFixed(1)}%)`,
+    ];
+    if (Number.isFinite(Number(ctx.usageTokens)) && Number(ctx.usageTokens) > 0) {
+      lines.push(`API 上报：${Number(ctx.usageTokens).toLocaleString('en-US')} tokens`);
+    }
+    if (Number.isFinite(Number(ctx.estimatedSegmentTokens)) && Number(ctx.estimatedSegmentTokens) > 0) {
+      const kb = Number(ctx.segmentBytes) > 0 ? ` (${(Number(ctx.segmentBytes) / 1024).toFixed(1)} KB)` : '';
+      lines.push(`未压缩段估算：${Number(ctx.estimatedSegmentTokens).toLocaleString('en-US')} tokens${kb}`);
+    }
+    if (ctx.source === 'claude_live') lines.push('来源：Claude 运行中实时估算（取 API 上报与落盘未压缩段估算较大值）');
+    else if (ctx.source === 'claude_transcript') lines.push('来源：Claude transcript（取 API 上报与落盘未压缩段估算较大值）');
+    else if (ctx.source === 'codex_live') lines.push('来源：Codex 运行中 rollout token_count / model_context_window');
+    else if (ctx.source === 'codex_rollout') lines.push('来源：Codex rollout last_token_usage.input_tokens / model_context_window');
+    else if (ctx.source === 'agy_live') lines.push('来源：AGY 运行中单步 step_update.usage（input + cache_read + output）');
+    else if (ctx.source === 'agy_acp') lines.push('来源：AGY ACP usage_update（与 /context 一致）');
+    return lines.join('\n');
+  }
+
+  function setContextUsageDisplay(ctx) {
+    if (!turnContextItemEl || !turnContextUsageEl) return;
+    turnContextItemEl.classList.remove('is-warn', 'is-danger');
+    if (!ctx || ctx.percent === null || ctx.percent === undefined || !Number.isFinite(Number(ctx.percent))) {
+      const used = Number(ctx?.usedTokens);
+      if (Number.isFinite(used) && used > 0) {
+        turnContextItemEl.classList.remove('is-empty');
+        turnContextUsageEl.textContent = formatContextTokenCount(used);
+        turnContextItemEl.title = describeContextUsage(ctx);
+        turnContextItemEl.setAttribute('aria-label', `上下文占用 ${turnContextUsageEl.textContent}`);
+        return;
+      }
+      turnContextItemEl.classList.add('is-empty');
+      turnContextUsageEl.textContent = '--';
+      turnContextItemEl.title = describeContextUsage(ctx);
+      turnContextItemEl.setAttribute('aria-label', '上下文占比暂不可用');
+      return;
+    }
+    const pct = Number(ctx.percent);
+    turnContextItemEl.classList.remove('is-empty');
+    if (pct >= 85) turnContextItemEl.classList.add('is-danger');
+    else if (pct >= 70) turnContextItemEl.classList.add('is-warn');
+    turnContextUsageEl.textContent = `${pct >= 100 ? Math.round(pct) : formatTurnRate(pct, 1)}%`;
+    turnContextItemEl.title = describeContextUsage(ctx);
+    turnContextItemEl.setAttribute('aria-label', `上下文占比 ${turnContextUsageEl.textContent}`);
   }
 
   function formatUsageUsd(value) {
@@ -5469,6 +5539,15 @@
           });
         }
         if (msg.sessionId === currentSessionId) setTurnStatsDisplay(msg.stats);
+        break;
+
+      case 'context_usage':
+        if (msg.sessionId) {
+          updateCachedSession(msg.sessionId, (snapshot) => {
+            snapshot.contextUsage = msg.contextUsage ? deepClone(msg.contextUsage) : null;
+          });
+        }
+        if (msg.sessionId === currentSessionId) setContextUsageDisplay(msg.contextUsage);
         break;
 
       case 'done': {

@@ -32,11 +32,18 @@ const { spawn, spawnSync, execFile } = require('child_process');
 const { WebSocketServer } = require('ws');
 const { createAgentRuntime } = require('./lib/agent-runtime');
 const {
+  createAgyAcpClient,
+  getAgyConversationDbStamp,
+} = require('./lib/agy-acp');
+const {
   BYTES_PER_TOKEN_CONSERVATIVE,
+  buildContextUsagePayload,
   canSyncClaudeSnapshot,
   estimateClaudeContextUsage,
   inspectClaudeTranscriptContext,
+  inspectCodexRolloutContext,
   isOneMillionContext,
+  resolveClaudeWindowTokens,
   shouldPreemptiveCompact,
 } = require('./lib/context-usage');
 const { createAuthStore } = require('./lib/auth');
@@ -2273,6 +2280,7 @@ function normalizeSession(session) {
   if (!Object.prototype.hasOwnProperty.call(session, 'codexThreadId')) session.codexThreadId = null;
   if (!Object.prototype.hasOwnProperty.call(session, 'agyConversationId')) session.agyConversationId = null;
   if (!Array.isArray(session.agyCountedRunIds)) session.agyCountedRunIds = [];
+  if (!Object.prototype.hasOwnProperty.call(session, 'agyContextUsage')) session.agyContextUsage = null;
   if (!Object.prototype.hasOwnProperty.call(session, 'codexHomeDir')) session.codexHomeDir = '';
   if (!Object.prototype.hasOwnProperty.call(session, 'codexRuntimeKey')) session.codexRuntimeKey = '';
   if (!Object.prototype.hasOwnProperty.call(session, 'codexProvider')) session.codexProvider = '';
@@ -4108,6 +4116,7 @@ function sendImportedSessionChange(client, sessionId, synced, change) {
 
   if (change.fromIndex === change.previousTotal && change.messages.length > 0) {
     wsSend(client, { type: 'imported_messages_appended', ...payload });
+    wsSend(client, { type: 'context_usage', sessionId, contextUsage: getSessionContextUsage(synced, null) });
     return;
   }
 
@@ -4117,6 +4126,7 @@ function sendImportedSessionChange(client, sessionId, synced, change) {
     fromIndex: change.fromIndex,
     previousTotal: change.previousTotal,
   });
+  wsSend(client, { type: 'context_usage', sessionId, contextUsage: getSessionContextUsage(synced, null) });
 }
 
 // 一轮跑完后把气泡重排回原生历史里的真实顺序。
@@ -4474,6 +4484,8 @@ function createContextGuard(session, startedAtMs, initialSnap = null, isRecovery
     lastDiskBoundaryOffset: snap?.lastCompactLineOffset ?? null,
     codexRolloutPath,
     codexRolloutOffset,
+    codexWindowTokens: null,
+    agyWindowTokens: isAgySession(session) ? resolveKnownAgyWindowTokens(session) : null,
     liveUsageTokens: 0,
     baseSegmentBytes: isRecoveryAttach ? 0 : (snap?.segmentBytes || 0),
     deltaSegmentBytes: 0,
@@ -4482,10 +4494,276 @@ function createContextGuard(session, startedAtMs, initialSnap = null, isRecovery
     inFlightToolIds: new Set(),
     lastCheckAtMs: startedAtMs || now,
     lastDiskSyncAtMs: now,
+    lastContextBroadcastAtMs: 0,
+    lastContextBroadcastKey: '',
     pendingTrigger: null,
     graceTimer: null,
     abortedForCompact: false,
   };
+}
+
+const agyModelWindowCache = new Map();
+const agyAcpProbeFailureAt = new Map();
+const AGY_ACP_SESSION_BACKOFF_MS = 30_000;
+let agyAcpClient = null;
+
+function getAgyAcpClient() {
+  if (!agyAcpClient) {
+    agyAcpClient = createAgyAcpClient({
+      agyPath: AGY_PATH,
+      getEnv: () => sanitizeAgentChildEnv(process.env),
+      onLog: plog,
+    });
+  }
+  return agyAcpClient;
+}
+
+function cacheAgyModelWindow(model, windowTokens) {
+  const key = String(model || '').trim();
+  const win = Number(windowTokens);
+  if (!key || !Number.isFinite(win) || win <= 0) return;
+  agyModelWindowCache.set(key, Math.round(win));
+}
+
+function resolveKnownAgyWindowTokens(session) {
+  const cached = session?.agyContextUsage && typeof session.agyContextUsage === 'object'
+    ? session.agyContextUsage
+    : null;
+  if (cached?.windowTokens > 0 && cached?.model) {
+    cacheAgyModelWindow(cached.model, cached.windowTokens);
+  }
+  const targetModel = String(session?.model || '').trim() || resolveDefaultAgyModel() || '';
+  if (targetModel && agyModelWindowCache.has(targetModel)) {
+    return agyModelWindowCache.get(targetModel);
+  }
+  if (targetModel) {
+    const targetBase = splitAgyModelSpec(targetModel).base;
+    if (targetBase) {
+      for (const [knownModel, win] of agyModelWindowCache) {
+        if (splitAgyModelSpec(knownModel).base === targetBase) return win;
+      }
+    }
+  }
+  if (cached?.windowTokens > 0) {
+    const cachedModel = String(cached.model || '').trim();
+    if (!targetModel || !cachedModel || cachedModel === targetModel) {
+      return Math.round(Number(cached.windowTokens));
+    }
+  }
+  return null;
+}
+
+function broadcastContextUsageToSessionViewers(sessionId, contextUsage) {
+  if (!sessionId || !contextUsage) return;
+  for (const [client, viewedId] of wsSessionMap) {
+    if (viewedId === sessionId && client.readyState === 1) {
+      wsSend(client, { type: 'context_usage', sessionId, contextUsage });
+    }
+  }
+}
+
+function maybeRefreshAgyContextUsage(session, { force = false } = {}) {
+  if (!session || getSessionAgent(session) !== 'agy') return;
+  const sessionId = session.id;
+  const convId = String(session.agyConversationId || '').trim();
+  if (!sessionId || !convId) return;
+  if (activeProcesses.has(sessionId)) return;
+
+  const dbStamp = getAgyConversationDbStamp(convId);
+  if (!dbStamp) return;
+
+  const targetModel = String(session.model || '').trim();
+  const cached = session.agyContextUsage && typeof session.agyContextUsage === 'object'
+    ? session.agyContextUsage
+    : null;
+  const cachedSessionModel = cached
+    ? (Object.prototype.hasOwnProperty.call(cached, 'sessionModel')
+      ? String(cached.sessionModel || '')
+      : String(cached.model || ''))
+    : '';
+  if (
+    !force
+    && cached
+    && Number(cached.usedTokens) > 0
+    && Number(cached.windowTokens) > 0
+    && cached.dbStamp === dbStamp
+    && cachedSessionModel === targetModel
+  ) {
+    cacheAgyModelWindow(cached.model || targetModel, cached.windowTokens);
+    return;
+  }
+
+  const lastFailAt = agyAcpProbeFailureAt.get(sessionId) || 0;
+  if (!force && lastFailAt && Date.now() - lastFailAt < AGY_ACP_SESSION_BACKOFF_MS) return;
+
+  getAgyAcpClient()
+    .probeContextUsage({
+      conversationId: convId,
+      model: targetModel,
+      cwd: session.cwd || '',
+    })
+    .then((res) => {
+      if (!res || !(res.windowTokens > 0)) {
+        agyAcpProbeFailureAt.set(sessionId, Date.now());
+        return;
+      }
+      agyAcpProbeFailureAt.delete(sessionId);
+      cacheAgyModelWindow(targetModel, res.windowTokens);
+      cacheAgyModelWindow(res.model, res.windowTokens);
+
+      const activeEntry = activeProcesses.get(sessionId);
+      if (activeEntry) {
+        if (activeEntry.contextGuard) {
+          activeEntry.contextGuard.agyWindowTokens = res.windowTokens;
+        }
+        broadcastSessionContextUsage(sessionId, activeEntry, { force: true });
+        return;
+      }
+
+      const latest = loadSession(sessionId);
+      if (!latest || String(latest.agyConversationId || '').trim() !== convId) return;
+      const freshStamp = getAgyConversationDbStamp(convId) || dbStamp;
+      const latestModel = String(latest.model || '').trim();
+      latest.agyContextUsage = {
+        usedTokens: res.usedTokens,
+        windowTokens: res.windowTokens,
+        model: res.model || latestModel,
+        sessionModel: latestModel,
+        dbStamp: freshStamp,
+        source: 'agy_acp',
+        updatedAt: new Date().toISOString(),
+      };
+      saveSession(latest);
+      broadcastContextUsageToSessionViewers(sessionId, getSessionContextUsage(latest, null));
+    })
+    .catch(() => {
+      agyAcpProbeFailureAt.set(sessionId, Date.now());
+    });
+}
+
+function getSessionContextUsage(session, entry = null) {
+  if (!session || typeof session !== 'object') {
+    return buildContextUsagePayload({ agent: '', source: 'unavailable' });
+  }
+  const agent = getSessionAgent(session);
+  const nowIso = new Date().toISOString();
+  if (agent === 'claude') {
+    const ctx = resolveClaudeContextSettings(session);
+    const windowTokens = resolveClaudeWindowTokens(ctx.model, ctx.disable1m, ctx.autoCompactWindow);
+    const guard = entry?.contextGuard;
+    if (guard) {
+      const liveTokens = guard.liveUsageTokens || guard.diskSyncedUsageTokens || 0;
+      const totalBytes = Math.max(
+        (guard.baseSegmentBytes || 0) + (guard.deltaSegmentBytes || 0),
+        guard.diskSyncedSegmentBytes || 0,
+      );
+      const estTokens = totalBytes > 0 ? Math.ceil(totalBytes / BYTES_PER_TOKEN_CONSERVATIVE) : 0;
+      const usedTokens = (liveTokens > 0 || estTokens > 0) ? Math.max(liveTokens, estTokens) : null;
+      return buildContextUsagePayload({
+        agent,
+        usedTokens,
+        windowTokens,
+        usageTokens: liveTokens > 0 ? liveTokens : null,
+        estimatedSegmentTokens: estTokens > 0 ? estTokens : null,
+        segmentBytes: totalBytes > 0 ? totalBytes : null,
+        source: usedTokens !== null ? 'claude_live' : 'claude_transcript',
+        updatedAt: nowIso,
+      });
+    }
+    const jsonlPath = session.claudeSessionId ? locateClaudeSessionJsonl(session.claudeSessionId) : null;
+    const snap = jsonlPath ? inspectClaudeTranscriptContext(jsonlPath) : null;
+    return buildContextUsagePayload({
+      agent,
+      usedTokens: snap?.effectiveTokens ?? null,
+      windowTokens,
+      usageTokens: snap?.usageTokens ?? snap?.postCompactTokens ?? null,
+      estimatedSegmentTokens: snap?.estimatedSegmentTokens ?? null,
+      segmentBytes: snap?.segmentBytes ?? null,
+      source: snap ? 'claude_transcript' : 'unavailable',
+      updatedAt: nowIso,
+    });
+  }
+  if (agent === 'codex') {
+    const guard = entry?.contextGuard;
+    if (guard && guard.liveUsageTokens > 0 && guard.codexWindowTokens > 0) {
+      return buildContextUsagePayload({
+        agent,
+        usedTokens: guard.liveUsageTokens,
+        windowTokens: guard.codexWindowTokens,
+        usageTokens: guard.liveUsageTokens,
+        source: 'codex_live',
+        updatedAt: nowIso,
+      });
+    }
+    const rolloutPath = guard?.codexRolloutPath || (session.codexThreadId ? locateCodexThreadJsonl(session) : null);
+    const snap = rolloutPath ? inspectCodexRolloutContext(rolloutPath) : null;
+    if (guard && snap?.windowTokens && !guard.codexWindowTokens) {
+      guard.codexWindowTokens = snap.windowTokens;
+    }
+    const usedTokens = (guard?.liveUsageTokens > 0 ? guard.liveUsageTokens : null) ?? snap?.usageTokens ?? null;
+    const windowTokens = guard?.codexWindowTokens ?? snap?.windowTokens ?? null;
+    return buildContextUsagePayload({
+      agent,
+      usedTokens,
+      windowTokens,
+      usageTokens: usedTokens,
+      source: snap || usedTokens !== null ? (guard ? 'codex_live' : 'codex_rollout') : 'unavailable',
+      updatedAt: nowIso,
+    });
+  }
+  if (agent === 'agy') {
+    const guard = entry?.contextGuard;
+    const cached = session.agyContextUsage && typeof session.agyContextUsage === 'object'
+      ? session.agyContextUsage
+      : null;
+    const knownWindow = guard?.agyWindowTokens || resolveKnownAgyWindowTokens(session);
+    if (guard && guard.liveUsageTokens > 0) {
+      return buildContextUsagePayload({
+        agent,
+        usedTokens: guard.liveUsageTokens,
+        windowTokens: knownWindow,
+        usageTokens: guard.liveUsageTokens,
+        source: 'agy_live',
+        updatedAt: nowIso,
+      });
+    }
+    if (cached && Number(cached.usedTokens) > 0) {
+      return buildContextUsagePayload({
+        agent,
+        usedTokens: cached.usedTokens,
+        windowTokens: knownWindow,
+        usageTokens: cached.usedTokens,
+        source: cached.source || 'agy_acp',
+        updatedAt: cached.updatedAt || nowIso,
+      });
+    }
+    return buildContextUsagePayload({
+      agent,
+      usedTokens: null,
+      windowTokens: knownWindow,
+      source: 'unavailable',
+      updatedAt: nowIso,
+    });
+  }
+  return buildContextUsagePayload({ agent, source: 'unavailable', updatedAt: nowIso });
+}
+
+function broadcastSessionContextUsage(sessionId, entry, { force = false } = {}) {
+  const owningWs = entry?.ws && entry.ws.readyState === 1 ? entry.ws : null;
+  if (!owningWs) return;
+  const guard = entry.contextGuard;
+  const now = Date.now();
+  if (!force && guard && now - (guard.lastContextBroadcastAtMs || 0) < 2000) return;
+  const session = loadSession(sessionId);
+  if (!session) return;
+  const contextUsage = getSessionContextUsage(session, entry);
+  const key = `${contextUsage.usedTokens ?? ''}|${contextUsage.windowTokens ?? ''}|${contextUsage.percent ?? ''}`;
+  if (!force && guard && key === guard.lastContextBroadcastKey) return;
+  if (guard) {
+    guard.lastContextBroadcastAtMs = now;
+    guard.lastContextBroadcastKey = key;
+  }
+  wsSend(owningWs, { type: 'context_usage', sessionId, contextUsage });
 }
 
 function sendGracefulSignalLadder(sessionId, entry) {
@@ -4543,6 +4821,12 @@ function getClaudeMidRunLimits(oneMillion, autoCompactWindow) {
 }
 
 function evaluateMidRunContextGuard(sessionId, entry, source = 'event') {
+  if (entry?.agent === 'agy') {
+    if (!entry.recoveryReplay && !entry.guardReplay && activeProcesses.get(sessionId) === entry) {
+      broadcastSessionContextUsage(sessionId, entry);
+    }
+    return;
+  }
   if (!MIDRUN_GUARD_ENABLED) return;
   const guard = entry?.contextGuard;
   if (!guard || entry.recoveryReplay || entry.guardReplay || entry.abortedByUser || guard.abortedForCompact) return;
@@ -4578,8 +4862,10 @@ function evaluateMidRunContextGuard(sessionId, entry, source = 'event') {
   if (!exceededLive && !exceededPersisted && !exceededEmergency) {
     clearMidRunGraceTimer(guard);
     guard.pendingTrigger = null;
+    broadcastSessionContextUsage(sessionId, entry);
     return;
   }
+  broadcastSessionContextUsage(sessionId, entry);
 
   if (guard.inFlightToolIds.size === 0 || exceededEmergency || source === 'grace_timeout') {
     triggerMidRunCompactAbort(sessionId, entry, {
@@ -4649,6 +4935,10 @@ function syncCodexRolloutGuardIncremental(sessionId, entry) {
         const inputTokens = Number(rec.payload?.info?.last_token_usage?.input_tokens);
         if (Number.isFinite(inputTokens) && inputTokens > 0) {
           guard.liveUsageTokens = inputTokens;
+        }
+        const winTokens = Number(rec.payload?.info?.model_context_window);
+        if (Number.isFinite(winTokens) && winTokens > 0) {
+          guard.codexWindowTokens = winTokens;
         }
       } else if (rec?.type === 'token_usage_record' && rec.payload?.usage) {
         const inputTokens = Number(rec.payload.usage.input_tokens);
@@ -4842,6 +5132,23 @@ function handleProcessComplete(sessionId, exitCode, signal) {
     saveSession(session);
   }
 
+  if (session && entry.agent === 'agy' && entry.contextGuard?.liveUsageTokens > 0) {
+    const knownWin = entry.contextGuard.agyWindowTokens || resolveKnownAgyWindowTokens(session) || null;
+    const dbStamp = session.agyConversationId ? getAgyConversationDbStamp(session.agyConversationId) : null;
+    const currentModel = String(session.model || '').trim();
+    session.agyContextUsage = {
+      usedTokens: entry.contextGuard.liveUsageTokens,
+      windowTokens: knownWin,
+      model: currentModel,
+      sessionModel: currentModel,
+      dbStamp,
+      source: 'agy_live',
+      updatedAt: new Date().toISOString(),
+    };
+    session.updated = new Date().toISOString();
+    saveSession(session);
+  }
+
   if (pendingSlash?.kind === 'compact' && session) {
     if (entry.lastCost) {
       session.totalCost = Math.max(0, (session.totalCost || 0) - entry.lastCost);
@@ -5006,6 +5313,7 @@ function handleProcessComplete(sessionId, exitCode, signal) {
       const owningWs = entry.ws && entry.ws.readyState === 1 ? entry.ws : null;
       if (owningWs) {
         wsSend(owningWs, { type: 'turn_stats', sessionId, stats: refreshedStats });
+        wsSend(owningWs, { type: 'context_usage', sessionId, contextUsage: getSessionContextUsage(latestSession, null) });
       }
     }, 700);
     refreshTimer.unref?.();
@@ -5014,6 +5322,14 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   activeProcesses.delete(sessionId);
   cleanRunDir(sessionId);
   pendingSlashCommands.delete(sessionId);
+
+  if (session && entry.agent === 'agy' && session.agyConversationId) {
+    const missingWindow = !(session.agyContextUsage?.windowTokens > 0);
+    const missingLive = !(entry.contextGuard?.liveUsageTokens > 0);
+    if (missingWindow || missingLive) {
+      maybeRefreshAgyContextUsage(session, { force: true });
+    }
+  }
 
   // Notify client
   if (wsConnected) {
@@ -5097,6 +5413,9 @@ function handleProcessComplete(sessionId, exitCode, signal) {
 
     if (finalTurnStats) {
       wsSend(entry.ws, { type: 'turn_stats', sessionId, stats: finalTurnStats });
+    }
+    if (session) {
+      wsSend(entry.ws, { type: 'context_usage', sessionId, contextUsage: getSessionContextUsage(session, null) });
     }
     wsSend(entry.ws, { type: 'done', sessionId, costUsd: entry.lastCost || null, willContinue });
     sendSessionList(entry.ws);
@@ -6415,6 +6734,7 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
         clearRuntimeSessionId(session);
         session.claudeApiDurationBaselineMs = null;
         session.lastTurnStats = null;
+        session.agyContextUsage = null;
         session.updated = new Date().toISOString();
         saveSession(session);
         wsSend(ws, {
@@ -6432,6 +6752,7 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
           totalCost: session.totalCost || 0,
           totalUsage: session.totalUsage || null,
           lastTurnStats: session.lastTurnStats || null,
+          contextUsage: getSessionContextUsage(session, null),
           taskMode: session.taskMode || 'local',
           sshHostId: session.sshHostId || '',
           remoteCwd: session.remoteCwd || '',
@@ -6572,6 +6893,12 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
             session.effort = nextEffort;
             session.updated = new Date().toISOString();
             saveSession(session);
+            wsSend(ws, {
+              type: 'context_usage',
+              sessionId: session.id,
+              contextUsage: getSessionContextUsage(session, activeProcesses.get(session.id) || null),
+            });
+            maybeRefreshAgyContextUsage(session);
           }
           const effLabel = nextEffort || '默认';
           wsSend(ws, { type: 'model_changed', model: nextModel, effort: nextEffort, sessionId: session?.id || '', agent });
@@ -6648,6 +6975,11 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
           else if (effortInput) latestSession.effort = effortInput;
           latestSession.updated = new Date().toISOString();
           saveSession(latestSession);
+          wsSend(ws, {
+            type: 'context_usage',
+            sessionId: latestSession.id,
+            contextUsage: getSessionContextUsage(latestSession, activeProcesses.get(latestSession.id) || null),
+          });
         }
         const label = aliased ? modelKey : model;
         // 保存后以 latestSession.effort 为准，'default' 已被归一化成空串
@@ -6715,6 +7047,12 @@ async function handleSlashCommand(ws, text, sessionId, fallbackAgent) {
           session.effort = chosen;
           session.updated = new Date().toISOString();
           saveSession(session);
+          wsSend(ws, {
+            type: 'context_usage',
+            sessionId: session.id,
+            contextUsage: getSessionContextUsage(session, activeProcesses.get(session.id) || null),
+          });
+          maybeRefreshAgyContextUsage(session);
         }
         wsSend(ws, { type: 'model_changed', model: nextModel, effort: chosen, sessionId: session?.id || '', agent });
         wsSend(ws, {
@@ -7097,6 +7435,7 @@ async function handleNewSession(ws, msg) {
       totalCost: 0,
       totalUsage: session.totalUsage,
       lastTurnStats: session.lastTurnStats || null,
+      contextUsage: getSessionContextUsage(session, null),
       updated: session.updated,
       hasUnread: false,
       historyPending: false,
@@ -7227,6 +7566,7 @@ function handleLoadSession(ws, sessionId) {
     totalCost: session.totalCost || 0,
     totalUsage: session.totalUsage || null,
     lastTurnStats: session.lastTurnStats || null,
+    contextUsage: getSessionContextUsage(session, activeProcesses.get(sessionId) || null),
     historyTotal: session.messages.length + (pendingUserMessage ? 1 : 0),
     historyBuffered: snapshotMessages.length,
     historyPending: olderChunks.length > 0,
@@ -7254,6 +7594,8 @@ function handleLoadSession(ws, sessionId) {
       });
     });
   }
+
+  maybeRefreshAgyContextUsage(session);
 
   // Resume streaming if process is still active (or pending spawn)
   if (activeProcesses.has(sessionId)) {
@@ -8015,6 +8357,7 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
         totalCost: session.totalCost || 0,
         totalUsage: session.totalUsage || null,
         lastTurnStats: session.lastTurnStats || null,
+        contextUsage: getSessionContextUsage(session, null),
         updated: session.updated,
         hasUnread: false,
         historyPending: false,
@@ -9232,6 +9575,7 @@ function handleImportNativeSession(ws, msg) {
     totalCost: session.totalCost || 0,
     totalUsage: session.totalUsage || null,
     lastTurnStats: session.lastTurnStats || null,
+    contextUsage: getSessionContextUsage(session, null),
     updated: session.updated,
     hasUnread: false,
     historyPending: false,
@@ -9343,6 +9687,7 @@ function handleImportCodexSession(ws, msg) {
     totalCost: session.totalCost || 0,
     totalUsage: session.totalUsage || null,
     lastTurnStats: session.lastTurnStats || null,
+    contextUsage: getSessionContextUsage(session, null),
     updated: session.updated,
     hasUnread: false,
     historyPending: false,
@@ -9409,6 +9754,10 @@ function shutdown(reason, exitCode = 0) {
     for (const client of wss.clients) {
       try { client.close(1001, 'server shutting down'); } catch {}
     }
+  } catch {}
+
+  try {
+    if (agyAcpClient) agyAcpClient.close();
   } catch {}
 
   try {
