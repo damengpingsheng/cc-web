@@ -173,6 +173,10 @@
   let renderPendingResize = false;  // 拖会话列宽度期间被跳过的流式渲染，松手时补一次
   let scrollBottomRaf = 0;          // scrollToBottom 的 rAF 去重句柄
   let activeToolCalls = new Map();
+  // Claude 回合内交互请求（AskUserQuestion / 权限确认）：requestId → 服务端下发的请求
+  const pendingInteractions = new Map();
+  const submittingInteractions = new Set();
+  let renderedInteractionId = '';
   let streamingSegments = [];
   const TOOL_FOLD_AT = 2;
   let pendingBackgroundTasks = [];  // 本轮出现过的 run_in_background 调用（收尾时补状态条）
@@ -2951,6 +2955,7 @@
     updateCwdBadge();
     updateGatewayBadge();
     updateModelBadge();
+    renderInteractiveHost();
     virtForget();
     messagesDiv.innerHTML = buildWelcomeMarkup(currentAgent);
     scheduleNavRebuild();
@@ -3005,6 +3010,15 @@
     currentSessionId = snapshot.sessionId;
     syncSessionHistory(currentSessionId);
     loadedHistorySessionId = snapshot.sessionId;
+    if (snapshot.isRunning === false) {
+      for (const [requestId, item] of pendingInteractions) {
+        if (item.sessionId === snapshot.sessionId) {
+          pendingInteractions.delete(requestId);
+          submittingInteractions.delete(requestId);
+        }
+      }
+    }
+    renderInteractiveHost();
     setLastSessionForAgent(snapshot.agent, currentSessionId);
     setCurrentSessionTitle(snapshot.title);
     setCurrentAgent(snapshot.agent);
@@ -5549,6 +5563,43 @@
         attachBackgroundTaskId(msg.toolUseId, msg.result);
         break;
 
+      case 'interactive_request': {
+        if (!msg.requestId || !msg.sessionId) break;
+        pendingInteractions.set(msg.requestId, {
+          requestId: msg.requestId,
+          sessionId: msg.sessionId,
+          kind: msg.kind === 'ask_user_question' ? 'ask_user_question' : 'permission',
+          toolName: msg.toolName || '',
+          toolUseId: msg.toolUseId || '',
+          input: msg.input,
+          description: msg.description || '',
+        });
+        renderInteractiveHost();
+        break;
+      }
+
+      case 'interactive_resolved': {
+        if (!msg.requestId) break;
+        submittingInteractions.delete(msg.requestId);
+        const existed = pendingInteractions.delete(msg.requestId);
+        if (existed && msg.ok === false && msg.reason !== 'stale' && msg.reason !== 'aborted') {
+          showToast('交互请求处理失败，请重试');
+        }
+        renderInteractiveHost();
+        break;
+      }
+
+      case 'interactive_clear': {
+        if (msg.sessionId) {
+          clearPendingInteractionsForSession(msg.sessionId);
+        } else {
+          pendingInteractions.clear();
+          submittingInteractions.clear();
+          renderInteractiveHost();
+        }
+        break;
+      }
+
       case 'cost':
         costDisplay.textContent = `$${msg.costUsd.toFixed(4)}`;
         if (currentSessionId) {
@@ -5771,6 +5822,14 @@
 
       case 'resume_generating':
         // Server has an active process for this session — resume streaming
+        // 服务端会在 resume_generating 之后重发仍挂起的交互请求；先清掉本页可能残留的旧弹窗。
+        for (const [requestId, item] of pendingInteractions) {
+          if (item.sessionId === msg.sessionId) {
+            pendingInteractions.delete(requestId);
+            submittingInteractions.delete(requestId);
+          }
+        }
+        renderInteractiveHost();
         setCurrentSessionRunningState(true);
         if (!isGenerating) {
           startGenerating();
@@ -6302,6 +6361,9 @@
     sendBtn.hidden = false;
     abortBtn.hidden = true;
     setCurrentSessionRunningState(false);
+    if (typeof clearPendingInteractionsForSession === 'function') {
+      clearPendingInteractionsForSession(targetSessionId);
+    }
     msgInput.focus();
 
     const sealed = sealStreamingBubble({ appendBackgroundNote: true });
@@ -7960,6 +8022,249 @@
     e.preventDefault();
     openMsgSearch();
   });
+
+  // --- Claude 回合内交互请求 ---
+  function pendingInteractionsForSession(sessionId) {
+    const list = [];
+    if (!sessionId) return list;
+    for (const item of pendingInteractions.values()) {
+      if (item.sessionId === sessionId) list.push(item);
+    }
+    return list;
+  }
+
+  function clearPendingInteractionsForSession(sessionId) {
+    if (!sessionId) return;
+    for (const [requestId, item] of pendingInteractions) {
+      if (item.sessionId === sessionId) {
+        pendingInteractions.delete(requestId);
+        submittingInteractions.delete(requestId);
+      }
+    }
+    renderInteractiveHost();
+  }
+
+  function renderInteractiveHost() {
+    const host = document.getElementById('interactive-host');
+    if (!host) return;
+    const list = pendingInteractionsForSession(currentSessionId);
+    const current = list[0] || null;
+    if (!current) {
+      host.hidden = true;
+      host.innerHTML = '';
+      renderedInteractionId = '';
+      return;
+    }
+    if (renderedInteractionId === current.requestId && !host.hidden) return;
+    renderedInteractionId = current.requestId;
+    host.hidden = false;
+    host.innerHTML = '';
+    host.appendChild(buildInteractionOverlay(current, list.length));
+  }
+
+  function buildInteractionOverlay(item, queueCount) {
+    const overlay = document.createElement('div');
+    overlay.className = 'interactive-overlay';
+    const panel = document.createElement('div');
+    panel.className = 'interactive-panel';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+
+    const header = document.createElement('div');
+    header.className = 'interactive-header';
+    const title = document.createElement('div');
+    title.className = 'interactive-title';
+    title.textContent = item.kind === 'ask_user_question'
+      ? 'Claude 需要你的选择'
+      : `Claude 请求批准：${item.toolName || '工具'}`;
+    header.appendChild(title);
+    if (queueCount > 1) {
+      const note = document.createElement('div');
+      note.className = 'interactive-queue-note';
+      note.textContent = `还有 ${queueCount - 1} 个待处理请求`;
+      header.appendChild(note);
+    }
+
+    const body = document.createElement('div');
+    body.className = 'interactive-body';
+    const footer = document.createElement('div');
+    footer.className = 'interactive-footer';
+    panel.append(header, body, footer);
+    overlay.appendChild(panel);
+
+    const buttons = [];
+    const makeButton = (label, cls, handler) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `interactive-btn ${cls}`;
+      btn.textContent = label;
+      btn.addEventListener('click', handler);
+      buttons.push(btn);
+      return btn;
+    };
+    const submit = (payload) => {
+      if (submittingInteractions.has(item.requestId)) return;
+      if (!isWsConnected()) {
+        showToast('连接已断开，请等待重连后再提交');
+        return;
+      }
+      submittingInteractions.add(item.requestId);
+      buttons.forEach((btn) => { btn.disabled = true; });
+      send({
+        type: 'interactive_response',
+        sessionId: item.sessionId,
+        requestId: item.requestId,
+        ...payload,
+      });
+    };
+
+    if (item.kind === 'ask_user_question') {
+      const wrap = document.createElement('div');
+      wrap.className = 'ask-user-question';
+      const questions = Array.isArray(item.input?.questions) ? item.input.questions : [];
+      const states = [];
+      const collectAnswers = () => {
+        const answers = {};
+        for (const st of states) {
+          const key = st.question?.question;
+          if (typeof key !== 'string' || !key) continue;
+          const custom = st.custom.trim();
+          const value = custom || Array.from(st.selected).join(', ');
+          if (!value) return null;
+          answers[key] = value;
+        }
+        return Object.keys(answers).length > 0 ? answers : null;
+      };
+      let submitBtn = null;
+      const refreshSubmit = () => {
+        if (submitBtn) submitBtn.disabled = !collectAnswers() || submittingInteractions.has(item.requestId);
+      };
+      questions.forEach((q, idx) => {
+        const card = document.createElement('div');
+        card.className = 'ask-question-card';
+        const qHeader = document.createElement('div');
+        qHeader.className = 'ask-question-header';
+        qHeader.textContent = `${idx + 1}. ${q?.header || '问题'}`;
+        card.appendChild(qHeader);
+        const qText = document.createElement('div');
+        qText.className = 'ask-question-text';
+        qText.textContent = q?.question || '';
+        card.appendChild(qText);
+
+        const options = Array.isArray(q?.options) ? q.options : [];
+        const state = { question: q, selected: new Set(), custom: '', buttons: [] };
+        states.push(state);
+        if (options.length > 0) {
+          const opts = document.createElement('div');
+          opts.className = 'ask-question-options';
+          options.forEach((opt, optIdx) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'ask-option-item';
+            btn.setAttribute('aria-pressed', 'false');
+            const label = document.createElement('div');
+            label.className = 'ask-option-label';
+            label.textContent = `${optIdx + 1}. ${opt?.label || ''}`;
+            btn.appendChild(label);
+            if (opt?.description) {
+              const desc = document.createElement('div');
+              desc.className = 'ask-option-desc';
+              desc.textContent = opt.description;
+              btn.appendChild(desc);
+            }
+            btn.addEventListener('click', () => {
+              const value = String(opt?.label || '').trim();
+              if (!value) return;
+              if (q?.multiSelect) {
+                if (state.selected.has(value)) state.selected.delete(value);
+                else state.selected.add(value);
+              } else {
+                state.selected.clear();
+                state.selected.add(value);
+              }
+              state.buttons.forEach((optionBtn, i) => {
+                const chosen = state.selected.has(String(options[i]?.label || '').trim());
+                optionBtn.classList.toggle('ask-option-selected', chosen);
+                optionBtn.setAttribute('aria-pressed', chosen ? 'true' : 'false');
+              });
+              refreshSubmit();
+            });
+            state.buttons.push(btn);
+            opts.appendChild(btn);
+          });
+          card.appendChild(opts);
+          if (q?.multiSelect) {
+            const hint = document.createElement('div');
+            hint.className = 'interactive-hint';
+            hint.textContent = '可多选';
+            card.appendChild(hint);
+          }
+        }
+        const customInput = document.createElement('input');
+        customInput.type = 'text';
+        customInput.className = 'interactive-text-input';
+        customInput.placeholder = '其他回答（可选，填写后优先使用）';
+        customInput.addEventListener('input', () => {
+          state.custom = customInput.value;
+          refreshSubmit();
+        });
+        card.appendChild(customInput);
+        wrap.appendChild(card);
+      });
+      if (questions.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'interactive-hint';
+        empty.textContent = '没有可回答的问题。';
+        body.appendChild(empty);
+      } else {
+        body.appendChild(wrap);
+      }
+      footer.appendChild(makeButton('跳过', 'interactive-btn-secondary', () => {
+        submit({ behavior: 'deny', message: '用户跳过回答' });
+      }));
+      submitBtn = makeButton('提交回答', 'interactive-btn-primary', () => {
+        const answers = collectAnswers();
+        if (!answers) return;
+        submit({ behavior: 'allow', answers });
+      });
+      submitBtn.disabled = true;
+      footer.appendChild(submitBtn);
+    } else {
+      const toolLine = document.createElement('div');
+      toolLine.className = 'interactive-permission-tool';
+      toolLine.appendChild(document.createTextNode('工具：'));
+      const strong = document.createElement('strong');
+      strong.textContent = item.toolName || '工具';
+      toolLine.appendChild(strong);
+      body.appendChild(toolLine);
+      if (item.description) {
+        const desc = document.createElement('div');
+        desc.className = 'interactive-hint';
+        desc.textContent = item.description;
+        body.appendChild(desc);
+      }
+      const pre = document.createElement('pre');
+      pre.className = 'interactive-permission-input';
+      const input = item.input;
+      if (typeof input === 'string') {
+        pre.textContent = input;
+      } else if (input && typeof input === 'object' && typeof input.command === 'string') {
+        pre.textContent = input.command;
+      } else if (input && typeof input === 'object') {
+        try { pre.textContent = JSON.stringify(input, null, 2); } catch { pre.textContent = String(input); }
+      } else {
+        pre.textContent = String(input ?? '');
+      }
+      body.appendChild(pre);
+      footer.appendChild(makeButton('拒绝', 'interactive-btn-secondary', () => {
+        submit({ behavior: 'deny', message: '用户拒绝了该操作' });
+      }));
+      footer.appendChild(makeButton('允许', 'interactive-btn-primary', () => {
+        submit({ behavior: 'allow' });
+      }));
+    }
+    return overlay;
+  }
 
   function normalizeAskUserInput(input) {
     if (input === null || input === undefined) return null;

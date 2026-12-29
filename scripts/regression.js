@@ -3260,6 +3260,7 @@ async function main() {
   await testMidRunContextGuard();
   await testEmptyStreamBubbleCleanup();
   await testPendingSpawnCancellation();
+  await testClaudeInteractiveRequests();
 
   // Static + HTTP-header checks for XSS hardening (Goal 2)
   await testXssHardening();
@@ -3669,21 +3670,16 @@ async function testWsHeartbeatAndActiveOutput() {
   const slowClaudePath = path.join(tempRoot, 'slow-claude.js');
   fs.writeFileSync(slowClaudePath, `#!/usr/bin/env node
 const crypto = require('crypto');
-let data = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => { data += chunk; });
-process.stdin.on('end', () => {
-  const args = process.argv.slice(2);
-  const resumeIndex = args.indexOf('--resume');
-  const sessionId = resumeIndex >= 0 && args[resumeIndex + 1] ? args[resumeIndex + 1] : crypto.randomUUID();
-  const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
-  const assistant = (text) => write({ type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text }] } });
-  write({ type: 'system', session_id: sessionId });
-  assistant('SLOW_CHUNK_1');
-  setTimeout(() => assistant('SLOW_CHUNK_2'), 1500);
-  setTimeout(() => assistant('SLOW_CHUNK_3'), 3000);
-  setTimeout(() => write({ type: 'result', session_id: sessionId, total_cost_usd: 0 }), 4500);
-});
+const args = process.argv.slice(2);
+const resumeIndex = args.indexOf('--resume');
+const sessionId = resumeIndex >= 0 && args[resumeIndex + 1] ? args[resumeIndex + 1] : crypto.randomUUID();
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+const assistant = (text) => write({ type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text }] } });
+write({ type: 'system', session_id: sessionId });
+assistant('SLOW_CHUNK_1');
+setTimeout(() => assistant('SLOW_CHUNK_2'), 1500);
+setTimeout(() => assistant('SLOW_CHUNK_3'), 3000);
+setTimeout(() => write({ type: 'result', session_id: sessionId, total_cost_usd: 0 }), 4500);
 `);
   fs.chmodSync(slowClaudePath, 0o755);
 
@@ -5487,7 +5483,7 @@ async function testClaudeMissingTranscriptRecovery() {
     const replayUserCount = afterChoice.messages.filter((m) => m.role === 'user' && m.content === 'recover me').length;
     assert(replayUserCount === 1, `Replay must append the user message exactly once (got ${replayUserCount})`);
     assert(afterChoice.messages[1].content === 'recover me', 'Replay must preserve the original user text');
-    assert(afterChoice.messages.some((m) => m.role === 'assistant' && /Claude mock handled: recover me/.test(m.content || '')), 'Replay must include the assistant reply');
+    assert(afterChoice.messages.some((m) => m.role === 'assistant' && /Claude mock handled.*recover me/.test(m.content || '')), 'Replay must include the assistant reply');
     const spawns = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
       .split('\n').filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return null; } })
       .filter((item) => item?.event === 'process_spawn' && item.sessionId === sessionId.slice(0, 8));
@@ -6309,13 +6305,10 @@ async function testAntigravityReviewFixes() {
 const crypto = require('crypto');
 let sid = crypto.randomUUID();
 const write = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
-process.stdin.resume();
-process.stdin.on('end', () => {
-  write({ type: 'system', session_id: sid });
-  setTimeout(() => write({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text: 'STREAM_PART_1' }] } }), 40);
-  setTimeout(() => write({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text: 'STREAM_PART_2' }] } }), 700);
-  setTimeout(() => write({ type: 'result', session_id: sid, total_cost_usd: 0 }), 900);
-});
+write({ type: 'system', session_id: sid });
+setTimeout(() => write({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text: 'STREAM_PART_1' }] } }), 40);
+setTimeout(() => write({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text: 'STREAM_PART_2' }] } }), 700);
+setTimeout(() => write({ type: 'result', session_id: sid, total_cost_usd: 0 }), 900);
 `);
     fs.chmodSync(p, 0o755);
     return p;
@@ -10976,18 +10969,13 @@ return {};`,
     const slowClaudePath = path.join(env.root, 'slow-claude.js');
     fs.writeFileSync(slowClaudePath, `#!/usr/bin/env node
 const crypto = require('crypto');
-let data = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => { data += chunk; });
-process.stdin.on('end', () => {
-  const args = process.argv.slice(2);
-  const resumeIndex = args.indexOf('--resume');
-  const sessionId = resumeIndex >= 0 && args[resumeIndex + 1] ? args[resumeIndex + 1] : crypto.randomUUID();
-  const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
-  write({ type: 'system', session_id: sessionId });
-  write({ type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text: 'RECOVERY_REPLAY_STARTED' }] } });
-  setTimeout(() => write({ type: 'result', session_id: sessionId, total_cost_usd: 0 }), 4000);
-});
+const args = process.argv.slice(2);
+const resumeIndex = args.indexOf('--resume');
+const sessionId = resumeIndex >= 0 && args[resumeIndex + 1] ? args[resumeIndex + 1] : crypto.randomUUID();
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+write({ type: 'system', session_id: sessionId });
+write({ type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text: 'RECOVERY_REPLAY_STARTED' }] } });
+setTimeout(() => write({ type: 'result', session_id: sessionId, total_cost_usd: 0 }), 4000);
 `);
     fs.chmodSync(slowClaudePath, 0o755);
     const sessionId = 'r12-recovery-settle';
@@ -11967,6 +11955,141 @@ async function testPendingSpawnCancellation() {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
   console.log('Pending spawn cancellation checks passed.');
+}
+
+async function testClaudeInteractiveRequests() {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-claude-interactive-'));
+  const configDir = path.join(tempRoot, 'config');
+  const sessionsDir = path.join(tempRoot, 'sessions');
+  const logsDir = path.join(tempRoot, 'logs');
+  const homeDir = path.join(tempRoot, 'home');
+  for (const dir of [configDir, sessionsDir, logsDir, homeDir]) mkdirp(dir);
+  const sessionId = 'claude-interactive';
+  fs.writeFileSync(path.join(sessionsDir, `${sessionId}.json`), JSON.stringify({
+    id: sessionId,
+    agent: 'claude',
+    cwd: tempRoot,
+    permissionMode: 'default',
+    messages: [],
+  }));
+  const port = await getFreePort();
+  const password = 'ClaudeInteractive!234';
+  try {
+    await withServer({
+      PORT: String(port),
+      CC_WEB_PASSWORD: password,
+      CC_WEB_CONFIG_DIR: configDir,
+      CC_WEB_SESSIONS_DIR: sessionsDir,
+      CC_WEB_LOGS_DIR: logsDir,
+      HOME: homeDir,
+      CLAUDE_PATH: MOCK_CLAUDE,
+      CODEX_PATH: MOCK_CODEX,
+    }, async () => {
+      const { ws, messages } = await connectWs(port, password);
+      const send = (type, fields = {}) => ws.send(JSON.stringify({ type, ...fields }));
+      try {
+        // 1) AskUserQuestion：请求转发、重新挂载后重发、应答回写与继续同轮
+        send('message', { sessionId, text: 'trigger claude ask user question' });
+        const askReq = await nextMessage(messages, ws, (msg) => (
+          msg.type === 'interactive_request' && msg.sessionId === sessionId && msg.kind === 'ask_user_question'
+        ));
+        assert(askReq.requestId === 'ctl_mock_ask_1' && askReq.toolName === 'AskUserQuestion',
+          `Unexpected ask interaction payload: ${JSON.stringify(askReq)}`);
+        assert(askReq.input?.questions?.[0]?.question === '选哪个选项？',
+          'AskUserQuestion input questions must pass through to the frontend');
+
+        send('load_session', { sessionId });
+        await nextMessage(messages, ws, (msg) => msg.type === 'resume_generating' && msg.sessionId === sessionId);
+        const replayedAsk = await nextMessage(messages, ws, (msg) => (
+          msg.type === 'interactive_request' && msg.requestId === askReq.requestId
+        ));
+        assert(replayedAsk.kind === 'ask_user_question', 'Pending interaction must be replayed after reload');
+
+        send('interactive_response', {
+          sessionId,
+          requestId: askReq.requestId,
+          behavior: 'allow',
+          answers: { '选哪个选项？': 'A' },
+        });
+        const askResolved = await nextMessage(messages, ws, (msg) => (
+          msg.type === 'interactive_resolved' && msg.requestId === askReq.requestId
+        ));
+        assert(askResolved.ok === true, 'AskUserQuestion response must resolve successfully');
+        const askAnswer = await nextMessage(messages, ws, (msg) => (
+          msg.type === 'text_delta' && /ASK_ANSWER:/.test(msg.text || '')
+        ));
+        assert(/"选哪个选项？":"A"/.test(askAnswer.text), `Unexpected ask answer continuation: ${askAnswer.text}`);
+        await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
+
+        // mock 不写原生 transcript；补一份，后续 resume 轮次才不会触发 transcript 缺失恢复。
+        const storedAfterAsk = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${sessionId}.json`), 'utf8'));
+        assert(storedAfterAsk.claudeSessionId, 'Claude interactive turn must persist the CLI session id');
+        const nativeDir = path.join(
+          homeDir, '.claude', 'projects',
+          path.resolve(tempRoot).replace(/^\//, '-').replace(/\//g, '-'),
+        );
+        mkdirp(nativeDir);
+        fs.writeFileSync(path.join(nativeDir, `${storedAfterAsk.claudeSessionId}.jsonl`), `${JSON.stringify({
+          type: 'user',
+          sessionId: storedAfterAsk.claudeSessionId,
+          cwd: tempRoot,
+          message: { role: 'user', content: 'trigger claude ask user question' },
+        })}\n`);
+
+        const spawnLog = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
+          .split('\n').filter(Boolean).map((line) => {
+            try { return JSON.parse(line); } catch { return null; }
+          })
+          .find((entry) => entry?.event === 'process_spawn' && entry.sessionId === sessionId.slice(0, 8));
+        assert(spawnLog?.args.includes('--input-format stream-json'),
+          'Claude spawn must use stream-json input for interactive control');
+        assert(spawnLog?.args.includes('--permission-prompt-tool stdio'),
+          'Claude spawn must enable permission-prompt-tool stdio');
+
+        // 2) 权限确认：允许后同轮继续
+        send('message', { sessionId, text: 'trigger claude permission confirm' });
+        const permAllowReq = await nextMessage(messages, ws, (msg) => (
+          msg.type === 'interactive_request' && msg.sessionId === sessionId && msg.kind === 'permission'
+        ));
+        assert(permAllowReq.toolName === 'Bash' && permAllowReq.input?.command === 'rm -rf important.txt',
+          `Unexpected permission payload: ${JSON.stringify(permAllowReq)}`);
+        send('interactive_response', { sessionId, requestId: permAllowReq.requestId, behavior: 'allow' });
+        await nextMessage(messages, ws, (msg) => (
+          msg.type === 'interactive_resolved' && msg.requestId === permAllowReq.requestId && msg.ok === true
+        ));
+        const allowedText = await nextMessage(messages, ws, (msg) => (
+          msg.type === 'text_delta' && /PERMISSION_RESULT:/.test(msg.text || '')
+        ));
+        assert(/PERMISSION_RESULT:allow/.test(allowedText.text), `Allow path must continue the turn: ${allowedText.text}`);
+        await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
+
+        // 3) 权限确认：拒绝后同轮继续并带回拒绝结果
+        send('message', { sessionId, text: 'trigger claude permission confirm' });
+        const permDenyReq = await nextMessage(messages, ws, (msg) => (
+          msg.type === 'interactive_request' && msg.sessionId === sessionId && msg.kind === 'permission'
+        ));
+        send('interactive_response', {
+          sessionId,
+          requestId: permDenyReq.requestId,
+          behavior: 'deny',
+          message: '不要删除',
+        });
+        await nextMessage(messages, ws, (msg) => (
+          msg.type === 'interactive_resolved' && msg.requestId === permDenyReq.requestId && msg.ok === true
+        ));
+        const deniedText = await nextMessage(messages, ws, (msg) => (
+          msg.type === 'text_delta' && /PERMISSION_RESULT:/.test(msg.text || '')
+        ));
+        assert(/PERMISSION_RESULT:deny/.test(deniedText.text), `Deny path must continue the turn: ${deniedText.text}`);
+        await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
+      } finally {
+        ws.close();
+      }
+    });
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+  console.log('Claude interactive request checks passed.');
 }
 
 main().catch((err) => {

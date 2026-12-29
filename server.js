@@ -5091,6 +5091,8 @@ function handleProcessComplete(sessionId, exitCode, signal) {
   const entry = activeProcesses.get(sessionId);
   if (!entry) return;
   clearMidRunGraceTimer(entry.contextGuard);
+  clearPendingInteractions(sessionId, entry, 'finished');
+  if (typeof entry.closeClaudeStdin === 'function') entry.closeClaudeStdin();
 
   const completeTime = new Date().toISOString();
   const wsConnected = !!entry.ws && entry.ws.readyState === 1;
@@ -6256,6 +6258,9 @@ wss.on('connection', (ws, req) => {
         break;
       case 'abort':
         handleAbort(ws);
+        break;
+      case 'interactive_response':
+        handleInteractiveResponse(ws, msg);
         break;
       case 'new_session':
         runAsyncWsHandler(ws, 'new_session', handleNewSession(ws, msg));
@@ -7769,6 +7774,11 @@ function handleLoadSession(ws, sessionId) {
       toolCalls: entry.toolCalls || [],
       segments: entry.segments || [],
     });
+    if (entry.pendingInteractions?.size) {
+      for (const pending of entry.pendingInteractions.values()) {
+        wsSend(ws, buildInteractiveRequestPayload(sessionId, pending));
+      }
+    }
   } else if (hasPendingRunForSession(sessionId)) {
     wsSend(ws, {
       type: 'resume_generating',
@@ -8053,6 +8063,144 @@ function sendToSessionViews(sessionId, payload, fallbackWs = null) {
   for (const target of targets) wsSend(target, payload);
 }
 
+function writeClaudeStdinLine(entry, payload) {
+  const stdin = entry?.claudeStdin;
+  if (!stdin || stdin.destroyed || stdin.writableEnded) return false;
+  try {
+    stdin.write(`${JSON.stringify(payload)}\n`);
+    return true;
+  } catch (err) {
+    plog('WARN', 'claude_stdin_write_fail', {
+      error: err?.message || String(err),
+    });
+    return false;
+  }
+}
+
+function buildInteractiveRequestPayload(sessionId, pending) {
+  return {
+    type: 'interactive_request',
+    sessionId,
+    requestId: pending.requestId,
+    kind: pending.kind,
+    toolName: pending.toolName,
+    toolUseId: pending.toolUseId || '',
+    input: pending.displayInput,
+    description: pending.description || '',
+  };
+}
+
+// Claude CLI 在 --permission-prompt-tool stdio 下把 AskUserQuestion 与权限确认发成
+// control_request；这里登记挂起请求并推给所有挂载该会话的页面，等前端回答后写回 stdin。
+function handleClaudeControlRequest(sessionId, entry, event) {
+  const request = event?.request;
+  const requestId = event?.request_id;
+  if (typeof requestId !== 'string' || !requestId || !request || typeof request !== 'object') return;
+  if (!entry || entry.recoveryReplay || entry.guardReplay || !entry.claudeStdin) return;
+  const subtype = request.subtype;
+  if (subtype !== 'can_use_tool') {
+    writeClaudeStdinLine(entry, {
+      type: 'control_response',
+      response: { subtype: 'error', request_id: requestId, error: `cc-web 不支持的控制请求: ${String(subtype || '')}` },
+    });
+    plog('WARN', 'claude_control_unsupported', {
+      sessionId: sessionId.slice(0, 8),
+      requestId,
+      subtype: String(subtype || ''),
+    });
+    return;
+  }
+  const toolName = String(request.tool_name || '');
+  const input = request.input && typeof request.input === 'object' ? request.input : {};
+  const kind = toolName === 'AskUserQuestion' ? 'ask_user_question' : 'permission';
+  const pending = {
+    requestId,
+    sessionId,
+    kind,
+    toolName,
+    toolUseId: typeof request.tool_use_id === 'string' ? request.tool_use_id : '',
+    input,
+    displayInput: kind === 'ask_user_question' ? input : truncateObj(input, 2000),
+    description: typeof request.description === 'string' ? request.description : '',
+  };
+  if (!entry.pendingInteractions) entry.pendingInteractions = new Map();
+  entry.pendingInteractions.set(requestId, pending);
+  plog('INFO', 'claude_interactive_request', {
+    sessionId: sessionId.slice(0, 8),
+    requestId,
+    kind,
+    toolName,
+  });
+  sendToSessionViews(
+    sessionId,
+    buildInteractiveRequestPayload(sessionId, pending),
+    entry.ws && entry.ws.readyState === 1 ? entry.ws : null,
+  );
+}
+
+function clearPendingInteractions(sessionId, entry, reason = 'cleared') {
+  const pending = entry?.pendingInteractions;
+  if (!pending || pending.size === 0) return;
+  pending.clear();
+  sendToSessionViews(sessionId, { type: 'interactive_clear', sessionId, reason }, null);
+}
+
+function handleInteractiveResponse(ws, msg) {
+  const requestId = typeof msg?.requestId === 'string' ? msg.requestId : '';
+  const sessionId = String(msg?.sessionId || wsSessionMap.get(ws) || '');
+  if (!requestId || !sessionId) {
+    return wsSend(ws, { type: 'error', message: '交互应答缺少会话或请求标识' });
+  }
+  const entry = activeProcesses.get(sessionId);
+  const pending = entry?.pendingInteractions?.get(requestId);
+  if (!entry || !pending) {
+    return wsSend(ws, { type: 'interactive_resolved', sessionId, requestId, ok: false, reason: 'stale' });
+  }
+  let response;
+  if (pending.kind === 'ask_user_question' && msg.behavior !== 'deny') {
+    const rawAnswers = msg.answers && typeof msg.answers === 'object' ? msg.answers : {};
+    const questions = Array.isArray(pending.input?.questions) ? pending.input.questions : [];
+    const answers = {};
+    for (const q of questions) {
+      const key = q?.question;
+      if (typeof key !== 'string' || !key) continue;
+      const value = rawAnswers[key];
+      if (typeof value === 'string' && value.trim()) answers[key] = value.trim().slice(0, 4000);
+    }
+    if (Object.keys(answers).length === 0) {
+      response = { behavior: 'deny', message: '用户未提供有效回答' };
+    } else {
+      response = {
+        behavior: 'allow',
+        updatedInput: { ...pending.input, questions, answers },
+      };
+    }
+  } else if (msg.behavior === 'allow') {
+    response = { behavior: 'allow', updatedInput: pending.input };
+  } else {
+    response = {
+      behavior: 'deny',
+      message: String(msg.message || '用户拒绝了该操作').slice(0, 500),
+    };
+  }
+  entry.pendingInteractions.delete(requestId);
+  const written = writeClaudeStdinLine(entry, {
+    type: 'control_response',
+    response: { subtype: 'success', request_id: requestId, response },
+  });
+  if (!written) {
+    return sendToSessionViews(sessionId, { type: 'interactive_resolved', sessionId, requestId, ok: false, reason: 'write_failed' });
+  }
+  plog('INFO', 'claude_interactive_response', {
+    sessionId: sessionId.slice(0, 8),
+    requestId,
+    kind: pending.kind,
+    toolName: pending.toolName,
+    behavior: response.behavior,
+  });
+  sendToSessionViews(sessionId, { type: 'interactive_resolved', sessionId, requestId, ok: true });
+}
+
 function handleAbort(ws) {
   const sessionId = wsSessionMap.get(ws);
   const entry = sessionId ? activeProcesses.get(sessionId) : null;
@@ -8060,6 +8208,7 @@ function handleAbort(ws) {
     plog('INFO', 'user_abort', { sessionId: sessionId.slice(0, 8), pid: entry.pid });
     entry.abortedByUser = true;
     clearMidRunGraceTimer(entry.contextGuard);
+    clearPendingInteractions(sessionId, entry, 'aborted');
     sendGracefulSignalLadder(sessionId, entry);
     // handleProcessComplete will be triggered by the PID monitor
     return;
@@ -8662,7 +8811,7 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
   const outputPath = path.join(dir, 'output.jsonl');
   const errorPath = path.join(dir, 'error.log');
 
-  const useClaudeStreamJson = isClaudeSession(session) && resolvedAttachments.length > 0;
+  const useClaudeStreamJson = spawnSpec.stdinFormat === 'claude-stream-json';
   const useAgyStreamJson = spawnSpec.stdinFormat === 'agy-stream-json';
   const usePipeStdin = useClaudeStreamJson || useAgyStreamJson;
 
@@ -8747,7 +8896,9 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
         });
         try {
           proc.stdin.write(fs.readFileSync(inputPath));
-          proc.stdin.end();
+          // Claude 的 stream-json 通道在整轮期间保持打开：中途的 control_response
+          // 要从这里写回，收到 result 后由 entry.closeClaudeStdin() 关闭。
+          if (!useClaudeStreamJson) proc.stdin.end();
         } catch (stdinErr) {
           plog('WARN', 'process_stdin_write_exception', {
             sessionId: currentSessionId.slice(0, 8),
@@ -8861,6 +9012,8 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
     attachments: resolvedAttachments,
     toolCalls: [],
     segments: [],
+    claudeStdin: useClaudeStreamJson ? proc.stdin : null,
+    pendingInteractions: new Map(),
     lastCost: null,
     lastUsage: null,
     startedAtMs: processStartedAtMs,
@@ -8890,6 +9043,11 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
     // 守护必须按实际启动的模型初始化：等待期间磁盘上的会话可能已切到新模型，
     // 用新模型算 1M/普通阈值会把运行中压缩的 820K/170K 判反。
     contextGuard: createContextGuard(spawnSession, processStartedAtMs, initialClaudeSnap, false),
+  };
+  entry.closeClaudeStdin = () => {
+    const stdin = entry.claudeStdin;
+    if (!stdin || stdin.destroyed || stdin.writableEnded) return;
+    try { stdin.end(); } catch {}
   };
   activeProcesses.set(currentSessionId, entry);
   if (ws && ws.readyState === 1) {
@@ -8969,6 +9127,7 @@ const {
   onContextCheck: evaluateMidRunContextGuard,
   locateClaudeSessionJsonl,
   resolveClaudeContextSettings,
+  onClaudeControlRequest: handleClaudeControlRequest,
 });
 
 // === Check Update ===

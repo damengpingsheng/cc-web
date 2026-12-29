@@ -8,6 +8,27 @@
 
 ---
 
+## 分叉 v1.5.61
+
+### 新增
+
+Claude 会话支持回合内交互：CLI 通过 `control_request` 发起的 AskUserQuestion 与工具权限确认会显示为页面弹窗。AskUserQuestion 支持单选、多选、自定义回答与跳过；权限确认显示工具名、说明与输入，可允许或拒绝。待处理请求同步给同一会话的所有页面，重连或切回会话时重发；中止或本轮结束时自动收起。Claude 现在始终以 `--input-format stream-json` 启动，stdin 在整轮期间保持打开，收到 `result` 后关闭。
+
+### 验证
+
+- 新增回归 `testClaudeInteractiveRequests`：覆盖 AskUserQuestion 请求下发、重连重发、回答回写与结果、权限允许/拒绝，以及 spawn 参数包含 `--input-format stream-json` 和 `--permission-prompt-tool stdio`。
+- 真实 Claude CLI 2.1.354 验证控制协议：AskUserQuestion 与权限确认的 allow/deny 均能正确继续或终止同一轮，yolo 模式下 AskUserQuestion 仍发控制请求，stream-json 输入下 `/compact` 正常。
+- `node --check` 覆盖 `server.js`、`lib/agent-runtime.js`、`public/app.js`、`scripts/mock-claude.js`、`scripts/regression.js`；新增用例及后续单跑回归通过。
+- 全量 `npm run regression` 仍有既有失败（`testMidRunRecoveryAttach`、`testAntigravityReviewFixes`、`testReviewRound5Checks` 等），已在 HEAD 基线副本上复现为同样失败，与本次改动无关；`testMidRunContextGuard` 未单独做基线对比。
+- 前端交互对话框尚未做浏览器实测。
+
+### 生效前提
+
+- 本次包含 `server.js`、`lib/agent-runtime.js` 与前端静态文件改动，需要重启 cc-web 服务进程并刷新页面。
+- 前端静态资源 `?v=` 已打到 `1.5.1-my.94`。
+
+---
+
 ## 分叉 v1.5.60
 
 ### 修复

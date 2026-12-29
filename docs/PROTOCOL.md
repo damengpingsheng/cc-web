@@ -6,7 +6,7 @@
 
 ### 客户端 → 服务端
 
-`server.js` 客户端消息入口：`auth` 单独分支 + switch 共 42 个 case = **43 个 type**（按符号名 `ws.on('message')` 与 switch 定位最稳）。
+`server.js` 客户端消息入口：`auth` 单独分支 + switch 共 43 个 case = **44 个 type**（按符号名 `ws.on('message')` 与 switch 定位最稳）。
 
 | 类型 | 用途 |
 |---|---|
@@ -14,6 +14,7 @@
 | `message` | 用户消息（含文本/图片/斜杠命令）。可选 `requestId`（前端生成的请求 id）：新会话首条消息用它绑定欢迎页队列与 `/goal` 的归属；已有会话的普通发送、队列派发和历史重发也会带它，服务端忙时原样回传，前端据此只撤销这次没启动的请求 |
 | `claude_recovery_choice { recoveryToken, sessionId, action }` | Claude transcript 缺失后的恢复选择。`action=restore_snapshot` 校验并恢复本地快照；`action=new_context` 清除失效 `claudeSessionId`。两者都会重放同一条原消息；`action=cancel` 放弃本次恢复，不启动 CLI、不写历史，并通知其他页面关闭同一弹窗 |
 | `abort` | 中断当前生成。已拉起的进程由服务端 kill 整个进程组；请求还在等待模型目录/网关校验、尚未拉起 CLI 时，取消这次待启动请求，由服务端在下一个检查点回 `done`（`willContinue: false`），并同步给当前挂载该会话的全部页面。停止只作用于页面当前挂载的会话：同一连接上属于其他会话（或欢迎页尚未确定会话）的待启动 token 不会被取消。详见 [RUNTIME.md](./RUNTIME.md) |
+| `interactive_response { sessionId, requestId, behavior, answers?, message? }` | 回答 Claude 回合内交互请求。`behavior: 'allow'` 时权限类请求放行；AskUserQuestion 用 `answers`（`{ 问题文本: 答案 }`）填充并用 `updatedInput.answers` 写回，没有有效答案则按拒绝处理。`behavior: 'deny'`（可带 `message`）表示拒绝或跳过。服务端写回 CLI stdin 后广播 `interactive_resolved`；请求已失效时只回 `interactive_resolved { ok: false, reason: 'stale' }` |
 | `new_session` | 新建会话（local/remote）。可选 `requestId`：服务端在对应 `session_info` 中原样回传，前端据此只让发起请求的那次创建接收队列/Goal |
 | `load_session` | 加载会话 |
 | `delete_session` | 删除会话 |
@@ -46,7 +47,7 @@
 
 ### 服务端 → 客户端
 
-`public/app.js` 中 `handleServerMessage` 函数，共 **42 个 case**：
+`public/app.js` 中 `handleServerMessage` 函数，共 **48 个 case**：
 
 | 类型 | 用途 |
 |---|---|
@@ -69,6 +70,9 @@
 | `session_gateway` | 会话级网关回执 `{ sessionId, codexGateway }`，前端同步徽标和本地快照；Antigravity 的 CLI / 默认配置回执为 `codexGateway: ''` |
 | `text_delta` | 文本流增量（**经 DOMPurify sanitize 后注入 DOM**，详见 [ARCHITECTURE.md](./ARCHITECTURE.md)） |
 | `tool_start` / `tool_end` | 工具调用起止 |
+| `interactive_request` | Claude 回合内交互请求。含 `sessionId`、`requestId`、`kind`（`ask_user_question` / `permission`）、`toolName`、`toolUseId`、`input`、`description`。`ask_user_question` 的 `input.questions` 是问题与选项列表；权限类请求的 `input` 已截断到 2000 字符。同一会话可能有多个待处理请求；挂在同一会话的所有页面都会收到，加载或重连会话时服务端会重发未处理请求 |
+| `interactive_resolved` | 交互请求处理结果。含 `sessionId`、`requestId`、`ok`；`ok=false` 时 `reason` 为 `stale`（已被处理或请求已结束）或 `write_failed`（写 CLI stdin 失败） |
+| `interactive_clear` | 清空会话待处理交互。含 `sessionId`、`reason`（`aborted` / `finished`）；用户中断或进程结束时广播，前端收起对话框 |
 | `cost` / `usage` | 成本/用量更新 |
 | `turn_stats` | 最近一轮的缓存命中率与输出速度。含 `sessionId`、`stats`：`usage`（本轮 `inputTokens` / `cachedInputTokens` / `cacheCreationInputTokens` / `outputTokens`）、`cacheHitRate`、`outputTokensPerSecond`、`durationMs`、`durationSource`、`durationIncludesToolWait`、`usageSource`。Claude 的 `duration_api_ms` 是会话累计 API 耗时，本轮速度用相邻两次累计值之差；拿不到基线（旧会话、`/clear`、换上下文）时回退到本轮进程墙钟。Antigravity 的 `result.duration_seconds` 和 `result.usage` 同样是会话累计值，不使用；本轮速度按进程墙钟，本轮用量由 `step_update.usage` 按步累加（`usageSource=agy_step_usage`）。Codex 优先取 rollout 的 `token_usage_record.payload.turn_token_usage`，速度取 `turn.started` 至 `turn.completed`。上游未提供缓存字段时 `cacheHitRate=null`，UI 显示 `--` |
 | `done` | 一轮进程结束。正常轮次的 `done` 发给**当前挂载该会话的连接**（运行期间可能已重连或换标签页，不一定是发起请求的那条连接）；视图已 `detach_view` 或连接已断开时不发。待启动请求在拉起 CLI 前被 `abort` 时也会回 `done`（`willContinue: false`），这类 `done` 发给**当前挂载该会话的全部连接**（多标签页都会收到）；若会话由这条消息新建、`session_info` 尚未发出，则回退到发起请求的页面并令 `sessionId` 为 `''`，同时带 `agent` 供前端匹配对应 Agent 的欢迎页。终态字段分两类：普通结束的 `done` 不带 `cancelled`；待启动轮次在拉起 CLI 前被 `abort` 时带 `cancelled: true`，表示本轮未启动、未写入历史，前端应撤掉临时用户气泡并暂停该会话队列。`requestId` 只在能归属到具体轮次或创建请求时回传：待启动取消的 `done` 带该轮请求 ID；普通完成 `done` **不带** `requestId`；启动前失败走 `error`，已知请求 ID 时回传。`session_info` 仅对发起创建请求的那次回传 `requestId`；`session_info.turnRequestId` 则告诉刚重连或切页的观察者当前应跟踪哪一轮，仅在会话有待启动或运行中轮次时出现。前端按「回传 ID 与 `turnRequestId` 一致」判断终态归属，据此忽略已过期的终态（例如取消 A 后已经开始 B），不结束新请求的生成态，也不触发队列派发。启动前的真实失败（模型校验、代理未就绪、spawn 参数错误、CLI 不存在）走 `error`（含 `sessionId`、已知时带 `requestId`、`resetHistory: true`），不用 `done` 表达；CLI 不存在时服务端会撤回 spawn 前落盘的用户消息，重载后历史与未启动结果一致。`willContinue: true` 表示服务端还会自动重试或续跑（含 Codex 空最终回答的一次恢复），前端不应在该事件后立即发送排队消息 |
@@ -115,7 +119,17 @@ server: cost / usage / turn_stats
 server: done | background_done
 ```
 
-事件归一化在 `lib/agent-runtime.js`（`processClaudeEvent` / `processCodexEvent`），统一为上表 6 类。
+事件归一化在 `lib/agent-runtime.js`（`processClaudeEvent` / `processCodexEvent`），统一为上表 6 类；Claude 的 `control_request` 另经 `onClaudeControlRequest` 回调交给 `server.js` 转成 `interactive_request`。
+
+### 回合内交互（仅 Claude）
+
+```
+server: interactive_request { sessionId, requestId, kind, toolName, input, ... }
+client: interactive_response { sessionId, requestId, behavior, answers? / message? }
+server: interactive_resolved { sessionId, requestId, ok }
+```
+
+Claude CLI 侧对应 stdout `control_request` / stdin `control_response` 双向协议；`server.js` 的 `handleClaudeControlRequest` 与 `handleInteractiveResponse` 负责转发。Codex 与 AGY print 模式没有该通道。
 
 ### `system_message` 压缩提示示例
 

@@ -28,7 +28,7 @@ Browser (public/)
 ```
 
 - HTTP 仅 4 个端点（附件上传、附件删除、只读文件预览、静态文件含 SPA fallback）
-- WebSocket 承载 95% 业务逻辑，客户端→服务端 42 个 type（含 auth），服务端→客户端 40 个 type（详见 [PROTOCOL.md](./PROTOCOL.md)）
+- WebSocket 承载 95% 业务逻辑，客户端→服务端 44 个 type（含 auth），服务端→客户端 48 个 type（详见 [PROTOCOL.md](./PROTOCOL.md)）
 - Claude/Codex detached 子进程，输出写入 `sessions/<id>-run/output.jsonl`，由 `FileTailer` 流式推送前端
 - 不引入框架是刻意设计：行为主要在 `server.js`，加 `lib/` 适配层与原生 JS 前端 `public/app.js`
 
@@ -118,8 +118,19 @@ UI 统一支持两个 Agent，底层不对称。所有差异在 `lib/agent-runti
 
 | Agent | 机制 |
 |---|---|
-| Claude | 有附件时切换 `--input-format stream-json`，附件元数据通过 stdin 注入 |
+| Claude | 始终使用 `--input-format stream-json`，用户消息与附件元数据通过 stdin 注入；stdin 在整轮期间保持打开 |
 | Codex | 逐个追加 `--image <path>` 命令行参数 |
+
+### 回合内交互
+
+Claude 启动参数固定带 `--input-format stream-json` 与 `--permission-prompt-tool stdio`，通过 stdout `control_request` / stdin `control_response` 与 CLI 双向通信：
+
+- CLI 发 `control_request`（`request.subtype === 'can_use_tool'`）请求 AskUserQuestion 或工具权限确认；`server.js` 的 `handleClaudeControlRequest` 登记到 `entry.pendingInteractions`，向挂载该会话的所有页面广播 `interactive_request`。
+- 前端回 `interactive_response` 后，`handleInteractiveResponse` 向 stdin 写 `control_response`。权限类按 `behavior` 返回 `allow`（`updatedInput` 为原输入）或 `deny`；AskUserQuestion 的 `allow` 带 `updatedInput: { questions, answers }`，`answers` 是 `{ 问题文本: 答案 }`，没有有效答案时按 `deny` 处理。
+- `result` 到达后关闭 stdin 让 CLI 退出；`abort` 与进程结束会清空 `pendingInteractions` 并广播 `interactive_clear`。加载或重连会话时重发未处理请求。
+- `yolo` 模式下 AskUserQuestion 仍会走该通道，不会自动跳过。
+
+Codex 当前走 `codex exec --json`，没有审批/提问通道；AGY print/stream-json 模式同样不支持交互（权限自动放行，ask_question 被跳过，ACP 协议具备交互能力但尚未接入）。
 
 ### 模型 spec 拆分
 
@@ -149,3 +160,4 @@ Claude 直接 `--model <name>`，不拆分。
 - `/compact`
 - resume 行为
 - 附件注入
+- 回合内交互（`control_request` / `control_response` 与 stdin 生命周期）

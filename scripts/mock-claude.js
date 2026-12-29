@@ -14,6 +14,50 @@ function readStdin() {
   });
 }
 
+function createStreamLineReader() {
+  let buf = '';
+  const queued = [];
+  const waiters = [];
+  function dispatch(line) {
+    for (let i = 0; i < waiters.length; i++) {
+      let matched = false;
+      try { matched = waiters[i].pred(line); } catch {}
+      if (matched) {
+        const waiter = waiters.splice(i, 1)[0];
+        waiter.resolve(line);
+        return;
+      }
+    }
+    queued.push(line);
+  }
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (line) dispatch(line);
+    }
+  });
+  process.stdin.on('end', () => {
+    const tail = buf.trim();
+    buf = '';
+    if (tail) dispatch(tail);
+    for (const waiter of waiters.splice(0)) waiter.resolve(null);
+  });
+  return {
+    nextLineWith(pred) {
+      for (let i = 0; i < queued.length; i++) {
+        let matched = false;
+        try { matched = pred(queued[i]); } catch {}
+        if (matched) return Promise.resolve(queued.splice(i, 1)[0]);
+      }
+      return new Promise((resolve) => waiters.push({ pred, resolve }));
+    },
+  };
+}
+
 (async function main() {
   const args = process.argv.slice(2);
   const resumeIndex = args.indexOf('--resume');
@@ -33,8 +77,11 @@ function readStdin() {
     } catch {}
   }
 
-  const input = (await readStdin()).trim();
   const usesStreamJson = inputFormatIndex >= 0 && args[inputFormatIndex + 1] === 'stream-json';
+  // 真实 Claude CLI 的 stream-json 输入边读边处理、在收到 result 后等 stdin 关闭才退出；
+  // mock 也按行取第一条消息，并保持 stdin 打开以接收交互 control_response。
+  const streamReader = usesStreamJson ? createStreamLineReader() : null;
+  const input = streamReader ? String(await streamReader.nextLineWith(() => true) || '').trim() : (await readStdin()).trim();
 
   process.stdout.write(`${JSON.stringify({ type: 'system', session_id: sessionId })}\n`);
 
@@ -396,6 +443,128 @@ function readStdin() {
 
   if (effectiveInput === 'trigger claude context limit' && state.compacted) {
     try { fs.unlinkSync(statePath); } catch {}
+  }
+
+  const writeMockResult = () => {
+    process.stdout.write(`${JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      session_id: sessionId,
+      total_cost_usd: 0,
+      duration_api_ms: 1500,
+      usage: {
+        input_tokens: 120,
+        cache_read_input_tokens: 30,
+        cache_creation_input_tokens: 50,
+        output_tokens: 40,
+      },
+    })}\n`);
+  };
+  const waitMockControlResponse = async (requestId) => {
+    if (!streamReader) return null;
+    const line = await streamReader.nextLineWith((raw) => {
+      try {
+        const parsed = JSON.parse(raw);
+        return parsed.type === 'control_response' && parsed.response?.request_id === requestId;
+      } catch {
+        return false;
+      }
+    });
+    if (!line) return null;
+    try { return JSON.parse(line).response || null; } catch { return null; }
+  };
+
+  if (effectiveInput === 'trigger claude ask user question') {
+    const toolUseId = 'call_mock_ask_1';
+    const questions = [{
+      question: '选哪个选项？',
+      header: '选择',
+      multiSelect: false,
+      options: [
+        { label: 'A', description: '选项 A' },
+        { label: 'B', description: '选项 B' },
+      ],
+    }];
+    process.stdout.write(`${JSON.stringify({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { content: [{ type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: { questions } }] },
+    })}\n`);
+    process.stdout.write(`${JSON.stringify({
+      type: 'control_request',
+      request_id: 'ctl_mock_ask_1',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'AskUserQuestion',
+        input: { questions },
+        tool_use_id: toolUseId,
+        requires_user_interaction: true,
+      },
+    })}\n`);
+    const control = await waitMockControlResponse('ctl_mock_ask_1');
+    const answers = control?.response?.behavior === 'allow' ? (control.response.updatedInput?.answers || {}) : null;
+    process.stdout.write(`${JSON.stringify({
+      type: 'user',
+      session_id: sessionId,
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: toolUseId,
+          content: answers ? `Your questions have been answered: ${JSON.stringify(answers)}` : '用户拒绝了回答',
+          is_error: !answers,
+        }],
+      },
+    })}\n`);
+    process.stdout.write(`${JSON.stringify({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { content: [{ type: 'text', text: `ASK_ANSWER:${answers ? JSON.stringify(answers) : 'DENIED'}` }] },
+    })}\n`);
+    writeMockResult();
+    return;
+  }
+
+  if (effectiveInput === 'trigger claude permission confirm') {
+    const toolUseId = 'call_mock_perm_1';
+    const input = { command: 'rm -rf important.txt', description: '删除重要文件' };
+    process.stdout.write(`${JSON.stringify({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { content: [{ type: 'tool_use', id: toolUseId, name: 'Bash', input }] },
+    })}\n`);
+    process.stdout.write(`${JSON.stringify({
+      type: 'control_request',
+      request_id: 'ctl_mock_perm_1',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'Bash',
+        input,
+        tool_use_id: toolUseId,
+      },
+    })}\n`);
+    const control = await waitMockControlResponse('ctl_mock_perm_1');
+    const behavior = control?.response?.behavior || 'none';
+    process.stdout.write(`${JSON.stringify({
+      type: 'user',
+      session_id: sessionId,
+      message: {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: toolUseId,
+          content: behavior === 'allow' ? 'PERMISSION_ALLOWED' : `PERMISSION_DENIED:${control?.response?.message || ''}`,
+          is_error: behavior !== 'allow',
+        }],
+      },
+    })}\n`);
+    process.stdout.write(`${JSON.stringify({
+      type: 'assistant',
+      session_id: sessionId,
+      message: { content: [{ type: 'text', text: `PERMISSION_RESULT:${behavior}` }] },
+    })}\n`);
+    writeMockResult();
+    return;
   }
 
   let text = '';
