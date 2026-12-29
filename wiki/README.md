@@ -53,7 +53,8 @@ rg -o '\(shots/[^)]+\)' wiki/wiki.md | sed -e 's#(shots/##' -e 's#)##' \
 ## 4. 发布
 
 目标页面固定在个人 wiki 个人空间的「工具」页下，
-标题格式固定为 `cc-web魔改版（最后更新 YYYY-MM-DD）`，每次发布同步改日期。
+标题格式固定为 `cc-web魔改版（最后更新 YYYY-MM-DD）`。每次发布新建一个同级页，
+旧页保留不动，正文开头链接到上一版。
 
 用 wiki MCP（`wiki-confluence_*`），不用浏览器或 curl：
 
