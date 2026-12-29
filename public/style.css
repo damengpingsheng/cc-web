@@ -2022,6 +2022,9 @@ mark.search-hit.current {
 .msg-bubble p:last-child { margin-bottom: 0; }
 .msg-bubble ul, .msg-bubble ol { margin: 4px 0 8px 20px; }
 .msg-bubble li { margin-bottom: 2px; }
+/* KaTeX 数学公式：块级公式在气泡内横向滚动，避免长公式撑破布局 */
+.math-block { display: block; margin: 10px 0; overflow-x: auto; overflow-y: hidden; }
+.math-block .katex-display { margin: 0; }
 .msg-bubble h1, .msg-bubble h2, .msg-bubble h3, .msg-bubble h4 {
   margin: 12px 0 6px 0;
 }

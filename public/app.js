@@ -3766,6 +3766,41 @@
     },
   });
 
+  // --- LaTeX 数学公式（KaTeX） ---
+  // marked 12 不识别 $...$ / $$...$$，这里先切成占位节点；KaTeX 输出带大量内联 style，
+  // DOMPurify 会连同 math 标签一起清掉，所以放在 decorateMath 里于 sanitize 之后渲染。
+  function renderMathPlaceholder(displayMode, tex) {
+    const cls = displayMode ? 'math-block' : 'math-inline';
+    const raw = displayMode ? `$$${tex}$$` : `$${tex}$`;
+    return `<span class="${cls}" data-math="${escapeHtml(tex)}">${escapeHtml(raw)}</span>`;
+  }
+  // 块级公式也走行内扩展：marked 的 block 扩展会在段中提前截断段落，且行尾断言
+  // 会被同一段里的 $$ 误配对；inline 扩展支持跨行，再用 CSS 把 .math-block 设为块级。
+  const mathInlineExtension = {
+    name: 'mathInline',
+    level: 'inline',
+    start(src) {
+      const idx = src.indexOf('$');
+      return idx === -1 ? undefined : idx;
+    },
+    tokenizer(src) {
+      const display = /^\$\$([\s\S]+?)\$\$/.exec(src);
+      if (display) {
+        return { type: 'mathInline', raw: display[0], text: display[1].trim(), displayMode: true };
+      }
+      const inline = /^\$(?!\$)((?:\\\$|[^$\n])+?)\$(?!\$)/.exec(src);
+      if (!inline) return;
+      const tex = inline[1];
+      // 排除 "$5 ... $10" 这类货币写法：开 $ 后、闭 $ 前都不能是空白
+      if (!tex.trim() || /^\s/.test(tex) || /\s$/.test(tex)) return;
+      return { type: 'mathInline', raw: inline[0], text: tex };
+    },
+    renderer(token) {
+      return renderMathPlaceholder(Boolean(token.displayMode), token.text);
+    },
+  };
+  marked.use({ extensions: [mathInlineExtension] });
+
   // navigator.clipboard 只在 secure context（https / localhost）下存在。内网 http://IP:PORT
   // 访问时它是 undefined，直接 .writeText 会抛 TypeError —— 降级到 execCommand('copy')。
   // 必须留在 click 的同步调用栈里，execCommand 脱离用户手势就会被浏览器拒掉。
@@ -3919,6 +3954,22 @@
         }
       }
     }
+  }
+
+  function decorateMath(container) {
+    if (!container) return;
+    const nodes = container.querySelectorAll('.math-inline[data-math], .math-block[data-math]');
+    nodes.forEach((el) => {
+      const tex = el.getAttribute('data-math') || '';
+      el.removeAttribute('data-math');
+      if (typeof katex === 'undefined') return;
+      const displayMode = el.classList.contains('math-block');
+      try {
+        katex.render(tex, el, { displayMode, throwOnError: false, strict: 'ignore', trust: false });
+      } catch {
+        el.textContent = displayMode ? `$$${tex}$$` : `$${tex}$`;
+      }
+    });
   }
 
   function decorateCodeBlocks(container) {
@@ -4665,6 +4716,7 @@
       mdBody.innerHTML = data.content ? renderMarkdown(data.content) : '<div class="fp-loading">（空文件）</div>';
       decorateCodeBlocks(mdBody);
       decorateFileLinks(mdBody, { allowHashOnly: true, baseDir: file.dirPath });
+      decorateMath(mdBody);
       fpBody.replaceChildren(mdBody);
       if (options.headingSlug) {
         requestAnimationFrame(() => scrollToPreviewHeading(options.headingSlug));
@@ -6486,6 +6538,7 @@
       st.committed = text.slice(0, cut);
       decorateCodeBlocks(textDiv);
       decorateFileLinks(textDiv);
+      decorateMath(textDiv);
     }
     const tailText = text.slice(st.committed.length);
     // 流式尾巴会整段重建。先记住每块当前 Wrap / Diff 状态，装饰完再恢复，
@@ -6499,6 +6552,7 @@
     if (tailText) {
       decorateCodeBlocks(st.tail);
       decorateFileLinks(st.tail);
+      decorateMath(st.tail);
       const wrappers = st.tail.querySelectorAll('.code-block-wrapper');
       if (wrappers.length === tailBlockStates.length) wrappers.forEach((wrapper, index) => {
         const saved = tailBlockStates[index];
@@ -6824,6 +6878,7 @@
       if (content) {
         decorateCodeBlocks(bubble);
         decorateFileLinks(bubble);
+        decorateMath(bubble);
       }
       if (attachments.length > 0) {
         bubble.insertAdjacentHTML('beforeend', renderAttachmentLabels(attachments));
@@ -7023,6 +7078,7 @@
     body.innerHTML = renderMarkdown(m.content || '');
     decorateCodeBlocks(body);
     decorateFileLinks(body);
+    decorateMath(body);
     details.appendChild(body);
 
     div.appendChild(details);
@@ -7046,6 +7102,7 @@
           bubble.appendChild(textDiv);
           decorateCodeBlocks(textDiv);
           decorateFileLinks(textDiv);
+          decorateMath(textDiv);
           return;
         }
         const toolCards = (segment.toolCalls || []).map((tc) => {
@@ -8455,6 +8512,7 @@
       if (text) {
         decorateCodeBlocks(content);
         decorateFileLinks(content);
+        decorateMath(content);
       }
       return content;
     }
