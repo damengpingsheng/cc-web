@@ -3589,6 +3589,7 @@ async function main() {
   // 会话标题（首问候选识别 + 运行中保护 + 自动整理 + 手工标题来源保护）
   await testSessionTitleAudit();
   await testAutoSessionTitle();
+  await testAutoSessionTitleHardening();
   await testBenignCodexStderrExit();
   await testCodexHistoricalToolOutputWarning();
   await testCodexEmptyFinalRecovery();
@@ -5051,6 +5052,7 @@ async function testSessionTitleAudit() {
       assert(audit.aiStatus === 'ready', `Retries should recover truncated batches (got ${audit.aiStatus}: ${audit.aiMessage})`);
       assert(titleApiRequests.length === 4, `Title audit should retry only the missing candidates (got ${titleApiRequests.length})`);
       assert(titleApiRequests.every((request) => request.max_tokens === 4096), 'Every title batch should request 4096 output tokens');
+      assert(titleApiRequests.every((request) => request.reasoning_effort === 'none'), 'Every title batch should disable reasoning by default');
       assert(titleApiRequests.every((request) => request.model === 'test-model'), 'Every title batch should use the configured model');
       const batchSizes = titleApiRequests.map((request) => {
         const prompt = request.messages?.[0]?.content || '';
@@ -5354,6 +5356,301 @@ async function testAutoSessionTitle() {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
   console.log('Auto session title checks passed.');
+}
+
+async function testAutoSessionTitleHardening() {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-auto-title-hardening-'));
+  const configDir = path.join(tempRoot, 'config');
+  const sessionsDir = path.join(tempRoot, 'sessions');
+  const logsDir = path.join(tempRoot, 'logs');
+  const homeDir = path.join(tempRoot, 'home');
+  const workDir = path.join(tempRoot, 'work');
+  for (const dir of [configDir, sessionsDir, logsDir, homeDir, workDir]) mkdirp(dir);
+  const password = 'AutoTitleHard!234';
+  const port = await getFreePort();
+
+  const jiraSummaries = {
+    'LAGSW-10393': '[M57][Sensor][OV2311] 移植 162432/168000 双路驱动改动',
+    'LAGSW-10299': '日报样例工单二',
+    'LAGSW-10445': '日报样例工单三',
+    'LAGSW-10102': 'AWB-001测试统计信息，白点未聚集一处',
+    'LAGSW-10282': 'AWBS/AES cpu loading优化',
+  };
+  const queriedJiraKeys = [];
+  const jiraApiServer = http.createServer((req, res) => {
+    const match = req.url.match(/^\/rest\/api\/2\/issue\/([^?]+)/);
+    const key = match ? decodeURIComponent(match[1]) : '';
+    queriedJiraKeys.push(key);
+    const summary = jiraSummaries[key];
+    if (!summary) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ errorMessages: ['Issue Does Not Exist'] }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ key, fields: { summary } }));
+  });
+  await new Promise((resolve, reject) => {
+    jiraApiServer.once('error', reject);
+    jiraApiServer.listen(0, '127.0.0.1', resolve);
+  });
+  const jiraApiPort = jiraApiServer.address().port;
+
+  let mode = 'normal';
+  const apiBodies = [];
+  const apiSessionHeaders = [];
+  const titleApiServer = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      apiBodies.push(parsed);
+      const sessHeader = req.headers['x-session-id'] || '';
+      apiSessionHeaders.push(sessHeader);
+
+      if (mode === 'reject-reasoning-effort' && (parsed.reasoning_effort || parsed.thinking)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unsupported parameter: reasoning_effort / thinking' } }));
+        return;
+      }
+
+      const prompt = parsed.messages?.[0]?.content || '';
+      const items = JSON.parse(prompt.slice(prompt.lastIndexOf('\n') + 1));
+      const candidate = items[0] || {};
+      const isCondense = /-condense$/.test(sessHeader);
+      const isTruncateRetry = /-retry$/.test(sessHeader);
+
+      if (mode === 'truncated-empty' || (mode === 'truncated-recover' && !isTruncateRetry)) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          choices: [{ message: { content: '' }, finish_reason: 'length' }],
+          usage: { completion_tokens: 4096, completion_tokens_details: { reasoning_tokens: 4096, text_tokens: 0 } },
+        }));
+        return;
+      }
+
+      let title = '搭建日报周报自动化流程与钉钉格式规则';
+      if (mode === 'truncated-recover') {
+        title = '精简重试恢复的完整标题';
+      } else if (mode === 'reject-reasoning-effort') {
+        title = '兼容不支持reasoning参数的摘要模型';
+      } else if (mode === 'unchanged') {
+        title = candidate.oldTitle;
+      } else if (mode === 'bare-jira') {
+        title = 'LAGSW-10393';
+      } else if (mode === 'heal-broken') {
+        title = '日报周报自动化构建与多端同步规则';
+      } else if (mode === 'jira-chinese-partial') {
+        title = 'LAGSW-10102 白点未聚集排查与统计读图指南';
+      } else if (mode === 'jira-target-second') {
+        title = 'LAGSW-10282 评审补丁与核查';
+      } else if (mode === 'jira-unknown-id') {
+        title = 'LAGSW-99999 独立核查记录';
+      } else if (mode === 'condense-recover') {
+        title = isCondense
+          ? '长会话多轮迭代压缩后的完整标题'
+          : '这是一个明显超过八十字硬上限的冗长会话标题样例把前面几十轮的每一处细碎改动和规则微调全部平铺直叙堆叠在一起用于验证系统必须拒绝过长标题并触发单次精简重试而不是从半个词中间直接硬截断留下残缺末尾';
+      } else if (mode === 'condense-still-ellipsis') {
+        title = isCondense
+          ? '仍然以省略号结尾的不合规标题…'
+          : '首次返回就以省略号结尾的不合规标题…';
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify([{ id: candidate.id, title }]) }, finish_reason: 'stop' }],
+      }));
+    });
+  });
+  await new Promise((resolve, reject) => {
+    titleApiServer.once('error', reject);
+    titleApiServer.listen(0, '127.0.0.1', resolve);
+  });
+  const titleApiPort = titleApiServer.address().port;
+
+  const fixedTs = '2026-12-30T03:00:00.000Z';
+  const writeSeedSession = (id, title, titleSource, messages) => {
+    const sess = {
+      id,
+      title,
+      titleSource,
+      agent: 'codex',
+      cwd: workDir,
+      permissionMode: 'yolo',
+      codexGateway: 'direct-apirouter',
+      created: fixedTs,
+      updated: fixedTs,
+      messages,
+    };
+    fs.writeFileSync(path.join(sessionsDir, `${id}.json`), JSON.stringify(sess, null, 2));
+  };
+
+  // Seed a 6-turn daily-report session (no Jira IDs yet) with a valid auto title
+  const reportSessionId = 'hardening-report-session';
+  const reportMsgs = [];
+  for (let i = 1; i <= 6; i++) {
+    reportMsgs.push({ role: 'user', content: `梳理日报周报规范第 ${i} 轮讨论`, timestamp: fixedTs });
+    reportMsgs.push({ role: 'assistant', content: `已更新日报周报第 ${i} 轮规范。`, timestamp: fixedTs });
+  }
+  writeSeedSession(reportSessionId, '搭建日报周报自动化流程与钉钉格式规则', 'auto', reportMsgs);
+
+  // Seed a damaged auto-titled session ending with ellipsis to verify trivial turns still self-heal it
+  const brokenSessionId = 'hardening-broken-ellipsis';
+  writeSeedSession(brokenSessionId, 'LAGSW-10393 [M57] 移植 162432/168…', 'auto', [
+    { role: 'user', content: '整理日报周报流程', timestamp: fixedTs },
+    { role: 'assistant', content: '已整理流程。', timestamp: fixedTs },
+  ]);
+
+  // Seed a multi-Jira session (two early tickets) to test Chinese partial matching & targeted augmentation
+  const multiJiraSessionId = 'hardening-multi-jira';
+  writeSeedSession(multiJiraSessionId, 'AWB 白点统计问题分析', 'prompt', [
+    { role: 'user', content: '先看 LAGSW-10102 白点未聚集问题，再看 LAGSW-10282 补丁', timestamp: fixedTs },
+    { role: 'assistant', content: '已分析两个工单。', timestamp: fixedTs },
+  ]);
+
+  try {
+    await withServer({
+      PORT: String(port),
+      CC_WEB_PASSWORD: password,
+      CC_WEB_CONFIG_DIR: configDir,
+      CC_WEB_SESSIONS_DIR: sessionsDir,
+      CC_WEB_LOGS_DIR: logsDir,
+      HOME: homeDir,
+      CODEX_LITELLM_END_USER_ID: 'title-hardening-user',
+      JIRA_API_TOKEN: 'jira-test-token',
+      JIRA_BASE_URL: `http://127.0.0.1:${jiraApiPort}`,
+      CLAUDE_PATH: MOCK_CLAUDE,
+      CODEX_PATH: MOCK_CODEX,
+    }, async () => {
+      const { ws, messages } = await connectWs(port, password);
+      await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
+      const setSummaryModel = (model) => {
+        fs.writeFileSync(path.join(configDir, 'notify.json'), JSON.stringify({
+          provider: 'off',
+          summary: {
+            enabled: false,
+            autoTitle: true,
+            apiSource: 'custom',
+            apiBase: `http://127.0.0.1:${titleApiPort}`,
+            apiKey: 'test-key',
+            model,
+          },
+        }, null, 2));
+      };
+      setSummaryModel('glm-flash-test');
+
+      const sendTurn = async (sessionId, text) => {
+        ws.send(JSON.stringify({ type: 'message', text, sessionId, mode: 'yolo', agent: 'codex' }));
+        await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === sessionId);
+        await sleep(220);
+      };
+
+      // 1) Trivial confirmation turns on valid auto-titled session skip API entirely
+      const beforeTrivialCount = apiBodies.length;
+      await sendTurn(reportSessionId, '提交推送');
+      await sendTurn(reportSessionId, '好的，继续吧！');
+      assert(apiBodies.length === beforeTrivialCount, `Trivial followup turns must skip auto-title API (got ${apiBodies.length - beforeTrivialCount} calls)`);
+
+      // 2) Late multi-ticket paste (>=3 Jira IDs in turn 7+ of a >=6-turn session) must not query Jira or pollute jiraIssues
+      mode = 'unchanged';
+      const beforePasteJira = queriedJiraKeys.length;
+      await sendTurn(reportSessionId, '对比昨日日报样例：LAGSW-10393、LAGSW-10299、LAGSW-10445 的格式排版');
+      assert(queriedJiraKeys.length === beforePasteJira, `Late multi-ticket paste must not trigger Jira lookups (queried ${queriedJiraKeys.slice(beforePasteJira).join(',')})`);
+      const pasteReq = apiBodies[apiBodies.length - 1];
+      assert(pasteReq.reasoning_effort === 'none' && pasteReq.thinking?.type === 'disabled', 'Auto-title request must disable reasoning via reasoning_effort and thinking');
+      const pastePrompt = pasteReq.messages[0].content;
+      const pasteCandidates = JSON.parse(pastePrompt.slice(pastePrompt.lastIndexOf('\n') + 1));
+      assert((pasteCandidates[0].jiraIssues || []).length === 0, 'Late multi-ticket paste must keep jiraIssues empty');
+      assert(pasteCandidates[0].titleSource === 'auto', 'Existing valid auto title must be marked as auto in prompt');
+      assert(JSON.parse(fs.readFileSync(path.join(sessionsDir, `${reportSessionId}.json`), 'utf8')).title === '搭建日报周报自动化流程与钉钉格式规则', 'Unchanged model output must preserve auto title');
+
+      // 3) API 4096 empty truncation retries once with minimal prompt; if still failing, NEVER falls back to Jira
+      mode = 'truncated-empty';
+      const beforeTruncFailCount = apiBodies.length;
+      await sendTurn(reportSessionId, '另外顺便提一下 LAGSW-10393 在日报里的链接样式');
+      assert(apiBodies.length - beforeTruncFailCount === 2, `Truncated empty API response must trigger 1 minimal-prompt retry (got ${apiBodies.length - beforeTruncFailCount} calls)`);
+      assert(/-retry$/.test(apiSessionHeaders[apiSessionHeaders.length - 1]), 'Truncated empty retry must use -retry session header');
+      const afterTruncated = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${reportSessionId}.json`), 'utf8'));
+      assert(afterTruncated.title === '搭建日报周报自动化流程与钉钉格式规则', `API failure must never overwrite existing auto title with Jira fallback (got ${afterTruncated.title})`);
+
+      // 3b) Minimal-prompt retry succeeds when first call is truncated empty
+      mode = 'truncated-recover';
+      await sendTurn(reportSessionId, '补充测试截断后的精简提示词单次重试恢复');
+      const afterTruncRecover = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${reportSessionId}.json`), 'utf8'));
+      assert(afterTruncRecover.title === '精简重试恢复的完整标题', `Minimal-prompt retry must recover from first-call truncation (got ${afterTruncRecover.title})`);
+
+      // 4) Bare Jira ID returned for an existing auto title must NOT downgrade it
+      mode = 'bare-jira';
+      await sendTurn(reportSessionId, '调整日报里 LAGSW-10393 的超链接格式');
+      const afterBareJira = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${reportSessionId}.json`), 'utf8'));
+      assert(afterBareJira.title === '精简重试恢复的完整标题', `Bare Jira ID must not downgrade existing auto title (got ${afterBareJira.title})`);
+
+      // 5) Over-long title triggers one condense retry and never slices mid-word; failed ellipsis retry keeps old title
+      mode = 'condense-recover';
+      const beforeCondenseCount = apiBodies.length;
+      await sendTurn(reportSessionId, '补充跨年归档规则与仓库推送说明');
+      assert(apiBodies.length - beforeCondenseCount === 2, `Over-long draft must trigger exactly one condense retry (got ${apiBodies.length - beforeCondenseCount} calls)`);
+      assert(/-condense$/.test(apiSessionHeaders[apiSessionHeaders.length - 1]), 'Condense retry must use -condense session header');
+      const afterCondense = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${reportSessionId}.json`), 'utf8'));
+      assert(afterCondense.title === '长会话多轮迭代压缩后的完整标题', `Condense retry must apply clean title (got ${afterCondense.title})`);
+
+      mode = 'condense-still-ellipsis';
+      await sendTurn(reportSessionId, '再调整一次周报模板的缩进');
+      const afterBadCondense = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${reportSessionId}.json`), 'utf8'));
+      assert(afterBadCondense.title === '长会话多轮迭代压缩后的完整标题', `Ellipsis title must never be persisted (got ${afterBadCondense.title})`);
+
+      // 6) Broken existing auto title ending with ellipsis MUST NOT be skipped by trivial followup throttle
+      mode = 'heal-broken';
+      await sendTurn(brokenSessionId, '继续');
+      const healed = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${brokenSessionId}.json`), 'utf8'));
+      assert(healed.title === '日报周报自动化构建与多端同步规则', `Damaged ellipsis title must self-heal even on short turn (got ${healed.title})`);
+
+      // 7) Chinese partial matching in titleIncludesJiraSummary + targeted augmentation + unknown Jira ID
+      mode = 'jira-chinese-partial';
+      await sendTurn(multiJiraSessionId, '总结白点未聚集的定位结论');
+      const afterZhPartial = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${multiJiraSessionId}.json`), 'utf8'));
+      assert(afterZhPartial.title === 'LAGSW-10102 白点未聚集排查与统计读图指南', `Chinese partial phrase match must not trigger duplicate Jira prepend (got ${afterZhPartial.title})`);
+
+      mode = 'jira-target-second';
+      await sendTurn(multiJiraSessionId, '继续核查第二个工单补丁');
+      const afterTargetSecond = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${multiJiraSessionId}.json`), 'utf8'));
+      assert(afterTargetSecond.title === 'LAGSW-10282 AWBS/AES cpu loading优化；评审补丁与核查', `Augmentation must target the exact Jira ID in the title (got ${afterTargetSecond.title})`);
+
+      mode = 'jira-unknown-id';
+      await sendTurn(multiJiraSessionId, '补充核查独立记录');
+      const afterUnknownJira = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${multiJiraSessionId}.json`), 'utf8'));
+      assert(afterUnknownJira.title === 'LAGSW-99999 独立核查记录', `Jira ID without fetched summary must be accepted instead of falling back to jiraIssues[0] (got ${afterUnknownJira.title})`);
+
+      // 8) HTTP 400 rejecting reasoning_effort automatically retries without it and caches unsupported status
+      setSummaryModel('no-reasoning-model');
+      mode = 'reject-reasoning-effort';
+      const beforeFallbackIdx = apiBodies.length;
+      await sendTurn(multiJiraSessionId, '验证不兼容 reasoning_effort 的模型回退');
+      const fallbackPair = apiBodies.slice(beforeFallbackIdx);
+      assert(fallbackPair.length === 2, `400 on reasoning_effort must trigger 1 fallback retry (got ${fallbackPair.length})`);
+      assert(fallbackPair[0].reasoning_effort === 'none' && fallbackPair[0].thinking?.type === 'disabled' && !('reasoning_effort' in fallbackPair[1]) && !('thinking' in fallbackPair[1]), 'Fallback retry must omit reasoning_effort and thinking');
+      const afterFallback = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${multiJiraSessionId}.json`), 'utf8'));
+      assert(afterFallback.title === '兼容不支持reasoning参数的摘要模型', `Fallback retry must succeed and update title (got ${afterFallback.title})`);
+
+      mode = 'unchanged';
+      const beforeCachedIdx = apiBodies.length;
+      await sendTurn(multiJiraSessionId, '验证缓存后直接省略 reasoning_effort');
+      const cachedCalls = apiBodies.slice(beforeCachedIdx);
+      assert(cachedCalls.length === 1 && !('reasoning_effort' in cachedCalls[0]) && !('thinking' in cachedCalls[0]), 'Cached unsupported model must omit reasoning_effort and thinking on subsequent calls');
+
+      const logEntries = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
+        .trim().split('\n').map((line) => JSON.parse(line));
+      assert(logEntries.some((e) => e.event === 'auto_title_skipped' && e.reason === 'trivial_turn'), 'Trivial followup skip must be logged');
+      assert(logEntries.some((e) => e.event === 'auto_title_unchanged'), 'Unchanged auto title must be logged as auto_title_unchanged');
+      ws.close();
+    });
+  } finally {
+    await new Promise((resolve) => titleApiServer.close(resolve));
+    await new Promise((resolve) => jiraApiServer.close(resolve));
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+  console.log('Auto session title hardening checks passed.');
 }
 
 // Codex may write non-fatal diagnostics to stderr while still exiting 0. The PID

@@ -327,7 +327,9 @@ function extractSummaryApiText(json) {
   return '';
 }
 
-function callSummaryApi(creds, prompt, options = {}) {
+const summaryReasoningUnsupported = new Set();
+
+function postSummaryApiRequest(creds, prompt, options = {}, reasoningEffort = '') {
   return new Promise((resolve) => {
     try {
       const base = creds.apiBase.replace(/\/+$/, '');
@@ -335,11 +337,16 @@ function callSummaryApi(creds, prompt, options = {}) {
       const mod = url.protocol === 'https:' ? require('https') : require('http');
       const model = creds.model || 'claude-opus-4-6';
       const outputTokenLimit = options.maxTokens || 1024;
-      const body = JSON.stringify({
+      const payload = {
         model,
         max_tokens: outputTokenLimit,
         messages: [{ role: 'user', content: prompt }],
-      });
+      };
+      if (reasoningEffort) {
+        payload.reasoning_effort = reasoningEffort;
+        if (reasoningEffort === 'none') payload.thinking = { type: 'disabled' };
+      }
+      const body = JSON.stringify(payload);
       const headers = {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${creds.apiKey}`,
@@ -402,6 +409,23 @@ function callSummaryApi(creds, prompt, options = {}) {
       resolve({ ok: false, text: '', error: error.message });
     }
   });
+}
+
+async function callSummaryApi(creds, prompt, options = {}) {
+  const requestedEffort = typeof options.reasoningEffort === 'string' ? options.reasoningEffort.trim() : '';
+  const base = String(creds?.apiBase || '').replace(/\/+$/, '');
+  const model = creds?.model || 'claude-opus-4-6';
+  const effortCacheKey = requestedEffort ? `${base}|${model}|${requestedEffort}` : '';
+  const useEffort = requestedEffort && !summaryReasoningUnsupported.has(effortCacheKey) ? requestedEffort : '';
+  const first = await postSummaryApiRequest(creds, prompt, options, useEffort);
+  if (useEffort && !first.ok && (first.statusCode === 400 || first.statusCode === 422)) {
+    const retry = await postSummaryApiRequest(creds, prompt, options, '');
+    if (retry.ok || (retry.statusCode && retry.statusCode !== 400 && retry.statusCode !== 422)) {
+      summaryReasoningUnsupported.add(effortCacheKey);
+    }
+    return retry;
+  }
+  return first;
 }
 
 function buildSummaryPrompt(sessionTitle, lastUserMsg, fullText, isError, errorDesc) {
@@ -2668,9 +2692,13 @@ function normalizeSessionTitleText(text) {
   return String(text || '').replace(/\s+/g, ' ').trim();
 }
 
+const SESSION_TITLE_MAX_LENGTH = 80;
+
 function validateSessionTitleSuggestion(title, candidate) {
   const value = normalizeSessionTitleText(title);
   if (!value) return 'empty';
+  if (value.length > SESSION_TITLE_MAX_LENGTH) return 'too-long';
+  if (/(?:…|\.{3})\s*$/.test(value)) return 'trailing-ellipsis';
   if (/[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]/.test(value)) return 'japanese-kana';
   if (value.includes('\ufffd')) return 'invalid-unicode';
   const jiraIdPattern = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/gi;
@@ -2785,16 +2813,38 @@ function collectJiraIdsFromText(text) {
 
 function buildSessionTitleContext(messages) {
   const phases = buildSessionTitlePhases(messages);
-  const jiraIds = new Set();
+  const jiraStats = new Map();
+  let totalTurns = 0;
   for (const message of messages) {
     const text = getSessionTitleUserText(message);
-    for (const key of collectJiraIdsFromText(text)) jiraIds.add(key);
+    if (!text) continue;
+    totalTurns += 1;
+    const keys = [...new Set(collectJiraIdsFromText(text))];
+    const inList = keys.length >= 3;
+    for (const key of keys) {
+      if (!jiraStats.has(key)) {
+        jiraStats.set(key, { firstTurn: totalTurns, turns: 0, inListTurns: 0 });
+      }
+      const stat = jiraStats.get(key);
+      stat.turns += 1;
+      if (inList) stat.inListTurns += 1;
+    }
   }
+  // 长会话中仅在后期多工单列表（如贴出的日报/周报样例）里顺带出现的 Jira ID 视为噪声，不查工单也不注入标题上下文。
+  const filtered = [...jiraStats.entries()]
+    .filter(([, stat]) => !(totalTurns >= 6 && stat.firstTurn > 3 && stat.inListTurns === stat.turns))
+    .slice(0, 5);
+  const jiraMeta = Object.fromEntries(filtered.map(([key, stat]) => [key, {
+    firstTurn: stat.firstTurn,
+    turns: stat.turns,
+  }]));
   return {
     phases,
+    totalTurns,
     users: phases.flatMap((phase) => phase.requests),
     assistantTail: phases.map((phase) => phase.result).filter(Boolean),
-    jiraIds: [...jiraIds].slice(0, 5),
+    jiraIds: filtered.map(([key]) => key),
+    jiraMeta,
   };
 }
 
@@ -2826,7 +2876,10 @@ function getJiraApiToken() {
 }
 
 function extractJiraIds(candidate) {
-  const keys = new Set(candidate?.jiraIds || []);
+  if (Array.isArray(candidate?.jiraIds)) {
+    return [...new Set(candidate.jiraIds)].slice(0, 5);
+  }
+  const keys = new Set();
   for (const context of candidate?.users || []) {
     for (const key of collectJiraIdsFromText(context)) keys.add(key);
   }
@@ -2865,45 +2918,115 @@ async function attachJiraIssues(candidate) {
   const keys = extractJiraIds(candidate);
   if (keys.length === 0) return candidate;
   const summaries = await Promise.all(keys.map((key) => fetchJiraIssueSummary(key)));
-  const jiraIssues = keys.map((key, index) => ({ key, summary: summaries[index] })).filter((issue) => issue.summary);
+  const jiraIssues = keys
+    .map((key, index) => {
+      const summary = summaries[index];
+      if (!summary) return null;
+      const meta = candidate?.jiraMeta?.[key];
+      return meta
+        ? { key, summary, firstTurn: meta.firstTurn, turns: meta.turns }
+        : { key, summary };
+    })
+    .filter(Boolean);
   return jiraIssues.length > 0 ? { ...candidate, jiraIssues } : candidate;
 }
 
-function buildJiraTitleFallback(candidate, suggestedTitle = '') {
-  for (const issue of candidate?.jiraIssues || []) {
-    const summary = normalizeSessionTitleText(issue.summary)
-      .replace(/^(?:【[^】]*】\s*)+/, '')
-      .trim();
-    if (!summary) continue;
-    const issueTitle = `${issue.key} ${summary}`;
-    const suggestion = normalizeSessionTitleText(suggestedTitle)
-      .replace(/\b[A-Z][A-Z0-9]{1,9}-\d+\b/gi, '')
-      .replace(/^[\s，,。.:：;；/\\|()（）\[\]【】_-]+|[\s，,。.:：;；/\\|()（）\[\]【】_-]+$/g, '')
-      .trim();
-    const title = truncateSessionTitleContext(suggestion ? `${issueTitle}；${suggestion}` : issueTitle, suggestion ? 96 : 48);
-    if (!validateSessionTitleSuggestion(title, candidate)) return title;
+function cleanJiraSummaryForTitle(summary) {
+  return normalizeSessionTitleText(summary)
+    .replace(/^(?:【[^】]*】\s*)+/, '')
+    .trim();
+}
+
+function singleJiraSummaryIncluded(compactTitle, issue) {
+  const cleaned = cleanJiraSummaryForTitle(issue?.summary);
+  if (!cleaned) return true;
+  const matchBase = cleaned.replace(/^(?:\[[^\]]*\]\s*)+/, '').trim() || cleaned;
+  const compactSummary = matchBase
+    .replace(/[\s，,。.:：;；/\\|()（）\[\]【】_-]+/g, '')
+    .toLowerCase();
+  if (!compactSummary || compactTitle.includes(compactSummary)) return true;
+  let totalUnits = 0;
+  let hits = 0;
+  const asciiTerms = [...new Set((matchBase.toLowerCase().match(/[a-z]{2,}|\d+/g) || []))];
+  for (const term of asciiTerms) {
+    totalUnits += 1;
+    if (compactTitle.includes(term)) hits += 1;
   }
-  return '';
+  const zhSegments = matchBase.match(/[\u4e00-\u9fff]{2,}/g) || [];
+  for (const seg of zhSegments) {
+    if (seg.length === 2) {
+      totalUnits += 1;
+      if (compactTitle.includes(seg)) hits += 1;
+      continue;
+    }
+    totalUnits += 2;
+    if (compactTitle.includes(seg)) {
+      hits += 2;
+      continue;
+    }
+    const bigrams = new Set();
+    for (let i = 0; i < seg.length - 1; i++) bigrams.add(seg.slice(i, i + 2));
+    let matchedBigrams = 0;
+    for (const bg of bigrams) {
+      if (compactTitle.includes(bg)) matchedBigrams += 1;
+    }
+    if (matchedBigrams >= 2) hits += 2;
+    else if (matchedBigrams === 1) hits += 1;
+  }
+  return totalUnits > 0 && hits >= Math.min(2, totalUnits);
 }
 
 function titleIncludesJiraSummary(title, candidate) {
   const value = normalizeSessionTitleText(title).toLowerCase();
   const titleJiraIds = collectJiraIdsFromText(title);
   if (titleJiraIds.length === 0) return true;
+  const compactTitle = value.replace(/[\s，,。.:：;；/\\|()（）\[\]【】_-]+/g, '');
   return titleJiraIds.every((key) => {
     const issue = (candidate?.jiraIssues || []).find((entry) => entry.key === key);
-    if (!issue) return false;
-    const summary = normalizeSessionTitleText(issue.summary)
-      .replace(/^(?:【[^】]*】\s*)+/, '')
-      .replace(/[\s，,。.:：;；/\\|()（）\[\]【】_-]+/g, '')
-      .toLowerCase();
-    if (!summary) return false;
-    const compactTitle = value.replace(/[\s，,。.:：;；/\\|()（）\[\]【】_-]+/g, '');
-    if (compactTitle.includes(summary)) return true;
-    const terms = summary.match(/[a-z]+|\d+|[\u4e00-\u9fff]{2,}/gi) || [];
-    const matched = terms.filter((term) => compactTitle.includes(term.toLowerCase())).length;
-    return terms.length > 0 && matched >= Math.min(2, terms.length);
+    // 未查到该工单摘要时无法核对，直接信任模型生成的标题，避免误判或错配到其他工单。
+    if (!issue) return true;
+    return singleJiraSummaryIncluded(compactTitle, issue);
   });
+}
+
+// 仅在模型明确输出某个 Jira ID 且漏掉对应工单主题时，针对标题中实际出现的该 ID 补齐摘要，
+// 不做省略号硬截断，也不在 API 失败时借无关 Jira ID 覆盖原标题。
+function augmentTitleWithJiraSummary(suggestedTitle, candidate) {
+  const titleJiraIds = collectJiraIdsFromText(suggestedTitle);
+  const compactTitle = normalizeSessionTitleText(suggestedTitle)
+    .toLowerCase()
+    .replace(/[\s，,。.:：;；/\\|()（）\[\]【】_-]+/g, '');
+  for (const key of titleJiraIds) {
+    const issue = (candidate?.jiraIssues || []).find((entry) => entry.key === key);
+    if (!issue || singleJiraSummaryIncluded(compactTitle, issue)) continue;
+    const summary = cleanJiraSummaryForTitle(issue.summary);
+    if (!summary) continue;
+    const issueTitle = `${issue.key} ${summary}`;
+    const rest = normalizeSessionTitleText(suggestedTitle)
+      .replace(new RegExp(`\\b${issue.key}\\b`, 'gi'), '')
+      .replace(/^[\s，,。.:：;；/\\|()（）\[\]【】_-]+|[\s，,。.:：;；/\\|()（）\[\]【】_-]+$/g, '')
+      .trim();
+    const combined = rest ? `${issueTitle}；${rest}` : issueTitle;
+    const reason = validateSessionTitleSuggestion(combined, candidate);
+    if (!reason) return { title: combined, issue };
+    return { title: '', reason, draft: combined, issue };
+  }
+  return { title: suggestedTitle, issue: null };
+}
+
+function expandBareJiraTitle(rawTitle, candidate) {
+  const keys = collectJiraIdsFromText(rawTitle);
+  for (const key of keys) {
+    const issue = (candidate?.jiraIssues || []).find((entry) => entry.key === key);
+    if (!issue) continue;
+    const summary = cleanJiraSummaryForTitle(issue.summary);
+    if (!summary) continue;
+    const combined = `${issue.key} ${summary}`;
+    const reason = validateSessionTitleSuggestion(combined, candidate);
+    if (!reason) return { title: combined, issue };
+    return { title: '', reason, draft: combined, issue };
+  }
+  return { title: '', reason: 'jira-id-only', draft: rawTitle, issue: null };
 }
 
 function auditSessionTitles() {
@@ -2920,6 +3043,7 @@ function auditSessionTitles() {
       candidates.push({
         id,
         title: String(session.title || 'Untitled'),
+        titleSource: 'prompt',
         agent: getSessionAgent(session),
         updated: session.updated || null,
         messageCount: messages.length,
@@ -2933,54 +3057,121 @@ function auditSessionTitles() {
   return candidates.sort((a, b) => new Date(b.updated || 0) - new Date(a.updated || 0));
 }
 
+function canKeepExistingAutoTitle(candidate) {
+  return candidate?.titleSource === 'auto'
+    && !validateSessionTitleSuggestion(candidate.title, candidate);
+}
+
 function buildSessionTitleSuggestionPrompt(candidates) {
+  const hasAutoCandidate = candidates.some((candidate) => canKeepExistingAutoTitle(candidate));
   const input = candidates.map((candidate) => ({
     id: candidate.id,
     oldTitle: candidate.title,
+    titleSource: canKeepExistingAutoTitle(candidate) ? 'auto' : 'prompt',
     agent: candidate.agent,
+    totalTurns: candidate.totalTurns || (candidate.phases || []).length,
     phases: candidate.phases,
     jiraIssues: candidate.jiraIssues || [],
   }));
-  return `请整理 cc-web 会话标题。下面每个候选的旧标题由首条用户提问自动派生，不能直接沿用。
+  const intro = hasAutoCandidate
+    ? '为 cc-web 会话生成简洁的简体中文标题。titleSource 为 "prompt" 时旧标题是首问派生，必须重写；为 "auto" 时旧标题已是摘要标题，若已涵盖全部主要事务且无新增独立事务，请直接原样返回 oldTitle。'
+    : '为 cc-web 会话生成简洁的简体中文标题。旧标题由首条用户提问派生，不能直接沿用。';
+  return `${intro}
 
-规则：
-1. phases 按时间顺序覆盖完整会话。逐个阶段识别主要事务，标题必须同时保留前段和后续的不同主要事务；不能只总结最后一轮或最后几轮，后段事务不能覆盖或替代前段事务。
-2. 使用简体中文，优先使用 12-48 个中文字符的短名词或动作短语；事务较多时可适度延长并缩略各事务，保留能区分工作的功能名、Gerrit ID、pipe、寄存器或芯片名。
-3. jiraIssues 只提供用户请求中出现的工单。只有 Jira 工单本身构成主要事务时才在标题中写 Jira ID；命令、日志、代码示例、验证样例或助手回复中顺带出现的 ID 不应写入。若标题写了 Jira ID，必须同时包含 jiraIssues 中对应工单标题的核心内容；工单标题太长可缩略，但不能只输出一个 Jira ID，也不能只写后续操作而丢掉工单主题。
-4. 去掉“帮我、我想、是否可以、可行吗、为什么、请”等提问外壳和问号。
-5. 后续实现或诊断改变了范围时，只补充最终范围，不能删除前段已经完成或调查过的主要事务；只有证据支持时才写“完成/修复”，否则用“分析、核查、排查、评审”等中性动词。
-6. 不使用日文假名；UUID 和内部会话 ID 只用于定位上下文，不能写进标题，也不能生成“记录某个会话”这类指令残片。
-7. 不复制日志、密钥、长路径或个人数据，不使用 Markdown，不换行。运行中的会话也给建议，但客户端不会应用。
-8. 只输出 JSON 数组，每项严格为 {"id":"原 id","title":"新标题"}，不要解释。
+要求：
+1. 按 phases 全程概括主要事务，后段事务不能覆盖或替代前段事务；同一主题的多轮微调、规则增补或调试合并概括，不要平铺细节。
+2. 长度控制在 15-45 字（多主题不超过 60 字），只保留 1-2 个最核心的标识词，不必塞满所有编号和寄存器名；语义完整，末尾严禁写 … 或 ...。
+3. jiraIssues 仅作参考（含 firstTurn/turns 与 totalTurns）。只有 Jira 工单本身是核心主线时才写 Jira ID；长会话中后期贴样例、日报/周报或顺带提及的零散工单不要写入。若写了 Jira ID，须包含对应工单核心主题，不能只写后续操作而丢掉工单主题，也不能只输出 ID。
+4. 去掉“帮我、请、为什么”等提问外壳；无证据支持时用“分析、排查、核查、评审”等中性词；不要含日文假名、UUID、会话 ID、路径、日志或 Markdown。
+5. 直接给出一版最准结果，不要反复拟定多版草稿。只输出 JSON 数组 [{"id":"原 id","title":"新标题"}]。
 
 候选：
 ${JSON.stringify(input)}`;
 }
 
-function parseSessionTitleSuggestions(text, candidates) {
+function buildSessionTitleCondensePrompt(candidate, draftTitle, reason, requiredIssue) {
+  const input = [{
+    id: candidate.id,
+    draftTitle,
+    reason,
+    requiredIssue: requiredIssue ? { key: requiredIssue.key, summary: cleanJiraSummaryForTitle(requiredIssue.summary) } : null,
+    phases: candidate.phases,
+  }];
+  const issueRule = requiredIssue
+    ? `必须保留 ${requiredIssue.key} 及该工单标题的核心主题，不可省略。`
+    : '不要凭空添加 Jira ID。';
+  return `刚才生成的 cc-web 会话标题过长或包含末尾省略号，请重写为一条语义完整、简洁凝练的中文标题。
+
+要求：
+1. 严格控制在 12-45 个字，最多不超过 60 个字；合并同类迭代，保留前后端主要事务。
+2. 语义必须完整，严禁在末尾写 … 或 ...。
+3. ${issueRule}
+4. 只输出 JSON 数组，格式为 [{"id":"原 id","title":"精简后的标题"}]，不要解释。
+
+输入：
+${JSON.stringify(input)}`;
+}
+
+// 当首轮主提示词触发思考模型输出截断且无正文时，改用极简直出提示词单次重试，避免再次在多条细则间反复拟草稿。
+function buildSessionTitleMinimalPrompt(candidate) {
+  const input = [{
+    id: candidate.id,
+    phases: candidate.phases,
+    jiraIssues: candidate.jiraIssues || [],
+  }];
+  return `为下面 cc-web 会话写一条 15-45 字的简体中文标题（不超过 60 字，末尾不要写省略号，合并同类迭代，仅在 Jira 工单是核心主线时写 Jira ID 及主题）。直接输出 JSON 数组 [{"id":"原 id","title":"标题"}]，不要解释或反复拟草稿：
+${JSON.stringify(input)}`;
+}
+
+function parseSessionTitleOutcomes(text, candidates) {
+  const empty = { suggestions: new Map(), unchanged: new Set(), rejected: new Map() };
   const source = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
   const start = source.indexOf('[');
   const end = source.lastIndexOf(']');
-  if (start < 0 || end <= start) return new Map();
+  if (start < 0 || end <= start) return empty;
   let parsed;
-  try { parsed = JSON.parse(source.slice(start, end + 1)); } catch { return new Map(); }
-  if (!Array.isArray(parsed)) return new Map();
-  const candidateIds = new Set(candidates.map((candidate) => candidate.id));
+  try { parsed = JSON.parse(source.slice(start, end + 1)); } catch { return empty; }
+  if (!Array.isArray(parsed)) return empty;
+  const candidateMap = new Map(candidates.map((candidate) => [candidate.id, candidate]));
   const suggestions = new Map();
+  const unchanged = new Set();
+  const rejected = new Map();
   for (const item of parsed) {
     const id = typeof item?.id === 'string' ? item.id : '';
-    if (!candidateIds.has(id) || suggestions.has(id)) continue;
-    const title = normalizeSessionTitleText(item?.title).replace(/^["'“”]+|["'“”]+$/g, '').slice(0, 100);
-    if (!title || title === candidates.find((entry) => entry.id === id)?.title) continue;
-    const candidate = candidates.find((entry) => entry.id === id);
-    if (validateSessionTitleSuggestion(title, candidate)) continue;
+    const candidate = candidateMap.get(id);
+    if (!candidate || suggestions.has(id) || unchanged.has(id) || rejected.has(id)) continue;
+    const rawTitle = normalizeSessionTitleText(item?.title).replace(/^["'“”]+|["'“”]+$/g, '');
+    if (!rawTitle) {
+      rejected.set(id, { rawTitle: '', reason: 'empty' });
+      continue;
+    }
+    if (rawTitle === candidate.title) {
+      if (canKeepExistingAutoTitle(candidate)) {
+        unchanged.add(id);
+      } else {
+        rejected.set(id, { rawTitle, reason: 'unchanged' });
+      }
+      continue;
+    }
+    const invalidReason = validateSessionTitleSuggestion(rawTitle, candidate);
+    if (invalidReason) {
+      rejected.set(id, { rawTitle, reason: invalidReason });
+      continue;
+    }
     if (classifyPromptDerivedSessionTitle({
-      title,
+      title: rawTitle,
       messages: candidate?.firstLine ? [{ role: 'user', content: candidate.firstLine }] : [],
-    })) continue;
-    suggestions.set(id, title);
+    })) {
+      rejected.set(id, { rawTitle, reason: 'prompt-derived' });
+      continue;
+    }
+    suggestions.set(id, rawTitle);
   }
-  return suggestions;
+  return { suggestions, unchanged, rejected };
+}
+
+function parseSessionTitleSuggestions(text, candidates) {
+  return parseSessionTitleOutcomes(text, candidates).suggestions;
 }
 
 function getSessionTitleSuggestionCredentials() {
@@ -2997,6 +3188,43 @@ const SESSION_TITLE_BATCH_SIZE = 8;
 const SESSION_TITLE_RETRY_BATCH_SIZE = 4;
 const SESSION_TITLE_MAX_TOKENS = 4096;
 const SESSION_TITLE_TIMEOUT_MS = 45000;
+const SESSION_TITLE_REASONING_EFFORT = 'none';
+
+const TRIVIAL_FOLLOWUP_TOKENS = new Set([
+  '好', '好的', '好吧', '好嘞', '行', '行的', '中', '嗯', '嗯嗯', '哦', '噢', '收到', '明白', '了解', '知道了', '懂了',
+  '可以', '可以的', '没问题', '没有问题', '效果没问题', '看起来没问题', '同意', '同意你的建议', '赞同', '认可',
+  '确认', '确认可以', '确定', '是的', '对', '对的', '没错', '正确', '不错', '很好', '太好了', '谢谢', '感谢', '辛苦了',
+  '继续', '继续吧', '继续做', '接着做', '按你的建议做', '按这个做', '按这个来', '就这样', '就这样吧', '照做', '照此执行',
+  '全做', '全部做', '都做', '一起做', '开始', '开始吧', '执行', '执行吧', '做吧', '改吧', '修吧', '弄吧', '来吧',
+  '跑吧', '测吧', '试吧', '试试', '重试', '重跑', '重发', '重发吧', '再试一次', '再跑一次', '再看下', '再看看',
+  '需要', '不需要', '不用', '不用了', '不必', '算了', '跳过', '取消',
+  '提交', '提交吧', '推送', '推送吧', '提交推送', '提交并推送', '推吧', '合并', '合并吧',
+  '现在呢', '好了吗', '怎么样了', '进度呢', '结果呢', '然后呢',
+  'ok', 'okay', 'yes', 'yep', 'yeah', 'sure', 'fine', 'good', 'great', 'nice', 'thanks', 'thx', 'lgtm',
+  'go', 'go ahead', 'continue', 'proceed', 'do it', 'push', 'commit', 'commit and push', 'retry', 'rerun', 'done',
+]);
+
+function isTrivialAutoTitleFollowup(text) {
+  const raw = normalizeSessionTitleText(text);
+  if (!raw || raw.length > 24) return false;
+  if (/https?:\/\/|[\/\\]|\b[A-Z][A-Z0-9]{1,9}-\d+\b/i.test(raw)) return false;
+  const cleaned = raw
+    .replace(/^[，,。.!！?？、~～；;：:\s]+|[，,。.!！?？、~～；;：:\s]+$/g, '')
+    .toLowerCase();
+  if (!cleaned || cleaned.length > 18) return false;
+  if (TRIVIAL_FOLLOWUP_TOKENS.has(cleaned)) return true;
+  const parts = cleaned.split(/[，,。.!！?？、~～；;：:\s]+/).filter(Boolean);
+  return parts.length >= 2 && parts.length <= 3 && parts.every((part) => TRIVIAL_FOLLOWUP_TOKENS.has(part));
+}
+
+function getLastSessionTitleUserText(messages) {
+  if (!Array.isArray(messages)) return '';
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const text = getSessionTitleUserText(messages[index]);
+    if (text) return text;
+  }
+  return '';
+}
 
 function summarizeTitleApiResult(result) {
   return {
@@ -3029,6 +3257,7 @@ async function requestSessionTitleBatch(creds, candidates, sessionId, attempt) {
   const result = await callSummaryApi(creds, buildSessionTitleSuggestionPrompt(candidates), {
     maxTokens: SESSION_TITLE_MAX_TOKENS,
     timeoutMs: SESSION_TITLE_TIMEOUT_MS,
+    reasoningEffort: SESSION_TITLE_REASONING_EFFORT,
     sessionId,
   });
   const suggestions = result.ok ? parseSessionTitleSuggestions(result.text, candidates) : new Map();
@@ -3228,6 +3457,7 @@ function buildAutoTitleCandidate(session) {
   return {
     id: session.id,
     title: String(session.title || 'Untitled'),
+    titleSource: getSessionTitleSource(session),
     agent: getSessionAgent(session),
     firstLine: classifyPromptDerivedSessionTitle(session)?.firstLine || '',
     ...titleContext,
@@ -3248,11 +3478,36 @@ function beginSessionTitleRequest(sessionId) {
   return true;
 }
 
+async function requestCondensedSessionTitle(creds, candidate, draftTitle, reason, requiredIssue, sessionId) {
+  const retryResult = await callSummaryApi(
+    creds,
+    buildSessionTitleCondensePrompt(candidate, draftTitle, reason, requiredIssue),
+    {
+      maxTokens: SESSION_TITLE_MAX_TOKENS,
+      timeoutMs: SESSION_TITLE_TIMEOUT_MS,
+      reasoningEffort: SESSION_TITLE_REASONING_EFFORT,
+      sessionId: `${sessionId}-condense`,
+    },
+  );
+  if (!retryResult.ok) return { title: '', result: retryResult };
+  const retryOutcome = parseSessionTitleOutcomes(retryResult.text, [candidate]);
+  const condensed = retryOutcome.suggestions.get(candidate.id) || '';
+  if (!condensed) return { title: '', result: retryResult };
+  if (titleIncludesJiraSummary(condensed, candidate)) return { title: condensed, result: retryResult };
+  const aug = augmentTitleWithJiraSummary(condensed, candidate);
+  return { title: aug.title || '', result: retryResult };
+}
+
 function scheduleAutoSessionTitle(sessionId) {
   const config = loadNotifyConfig().summary || {};
   if (!config.autoTitle) return;
   const session = loadSession(sessionId);
   if (!session || !canAutoManageSessionTitle(session)) return;
+  const candidate = buildAutoTitleCandidate(session);
+  if (canKeepExistingAutoTitle(candidate) && isTrivialAutoTitleFollowup(getLastSessionTitleUserText(session.messages))) {
+    plog('INFO', 'auto_title_skipped', { sessionId: sessionId.slice(0, 8), reason: 'trivial_turn' });
+    return;
+  }
   if (!beginSessionTitleRequest(sessionId)) {
     autoTitlePending.add(sessionId);
     return;
@@ -3268,38 +3523,112 @@ function scheduleAutoSessionTitle(sessionId) {
   if (previous) cancelAutoSessionTitle(sessionId);
   const state = { generation: 1, running: null };
   autoTitleState.set(sessionId, state);
-  const candidate = buildAutoTitleCandidate(session);
   const expectedTitle = candidate.title;
   const expectedMessageCount = session.messages.length;
 
   state.running = (async () => {
     const enrichedCandidate = await attachJiraIssues(candidate);
-    const result = await callSummaryApi(creds, buildSessionTitleSuggestionPrompt([enrichedCandidate]), {
+    const titlePrompt = buildSessionTitleSuggestionPrompt([enrichedCandidate]);
+    let result = await callSummaryApi(creds, titlePrompt, {
       maxTokens: SESSION_TITLE_MAX_TOKENS,
       timeoutMs: SESSION_TITLE_TIMEOUT_MS,
+      reasoningEffort: SESSION_TITLE_REASONING_EFFORT,
       sessionId,
     });
-    const suggestions = result.ok ? parseSessionTitleSuggestions(result.text, [enrichedCandidate]) : new Map();
+    if (result.truncated && !result.ok) {
+      result = await callSummaryApi(creds, buildSessionTitleMinimalPrompt(enrichedCandidate), {
+        maxTokens: SESSION_TITLE_MAX_TOKENS,
+        timeoutMs: SESSION_TITLE_TIMEOUT_MS,
+        reasoningEffort: SESSION_TITLE_REASONING_EFFORT,
+        sessionId: `${sessionId}-retry`,
+      });
+    }
+    const outcome = result.ok
+      ? parseSessionTitleOutcomes(result.text, [enrichedCandidate])
+      : { suggestions: new Map(), unchanged: new Set(), rejected: new Map() };
     const apiDiagnostics = {
       sessionId: sessionId.slice(0, 8),
       ...summarizeTitleApiResult(result),
     };
-    if (!result.ok || suggestions.size === 0) {
+    if (outcome.unchanged.has(sessionId)) {
+      plog('INFO', 'auto_title_unchanged', {
+        sessionId: sessionId.slice(0, 8),
+        title: expectedTitle,
+      });
+      return;
+    }
+
+    let newTitle = '';
+    let rejectReason = '';
+    let condenseAttempt = null;
+    const suggestedTitle = outcome.suggestions.get(sessionId) || '';
+    if (suggestedTitle) {
+      if (titleIncludesJiraSummary(suggestedTitle, enrichedCandidate)) {
+        newTitle = suggestedTitle;
+      } else {
+        const aug = augmentTitleWithJiraSummary(suggestedTitle, enrichedCandidate);
+        if (aug.title) {
+          newTitle = aug.title;
+        } else if (aug.reason === 'too-long' || aug.reason === 'trailing-ellipsis') {
+          condenseAttempt = { draft: aug.draft, reason: aug.reason, issue: aug.issue };
+        } else {
+          rejectReason = aug.reason || 'jira-augment-failed';
+        }
+      }
+    } else {
+      const rejected = outcome.rejected.get(sessionId);
+      rejectReason = rejected?.reason || '';
+      if (rejected?.reason === 'jira-id-only' && enrichedCandidate.titleSource !== 'auto') {
+        const expanded = expandBareJiraTitle(rejected.rawTitle, enrichedCandidate);
+        if (expanded.title) {
+          newTitle = expanded.title;
+        } else if (expanded.reason === 'too-long' || expanded.reason === 'trailing-ellipsis') {
+          condenseAttempt = { draft: expanded.draft, reason: expanded.reason, issue: expanded.issue };
+        } else {
+          rejectReason = expanded.reason || 'jira-id-only';
+        }
+      } else if (rejected?.reason === 'too-long' || rejected?.reason === 'trailing-ellipsis') {
+        condenseAttempt = { draft: rejected.rawTitle, reason: rejected.reason, issue: null };
+      }
+    }
+
+    if (!newTitle && condenseAttempt) {
+      const condensed = await requestCondensedSessionTitle(
+        creds,
+        enrichedCandidate,
+        condenseAttempt.draft,
+        condenseAttempt.reason,
+        condenseAttempt.issue,
+        sessionId,
+      );
+      if (condensed.title) {
+        newTitle = condensed.title;
+      } else {
+        rejectReason = `${condenseAttempt.reason}-retry-failed`;
+      }
+    }
+
+    if (!newTitle) {
       plog('WARN', 'auto_title_api_failed', {
         ...apiDiagnostics,
+        ...(rejectReason ? { rejectReason } : {}),
         error: describeTitleBatchFailure(result, 1),
       });
-    } else if (result.truncated) {
+      return;
+    }
+    if (result.truncated) {
       plog('WARN', 'auto_title_api_truncated', {
         ...apiDiagnostics,
         error: describeTitleBatchFailure(result, 1),
       });
     }
-    const suggestedTitle = suggestions.get(sessionId) || '';
-    const newTitle = suggestedTitle && titleIncludesJiraSummary(suggestedTitle, enrichedCandidate)
-      ? suggestedTitle
-      : buildJiraTitleFallback(enrichedCandidate, suggestedTitle);
-    if (!newTitle) return;
+    if (newTitle === expectedTitle && enrichedCandidate.titleSource === 'auto') {
+      plog('INFO', 'auto_title_unchanged', {
+        sessionId: sessionId.slice(0, 8),
+        title: expectedTitle,
+      });
+      return;
+    }
 
     // 请求期间若有新一轮、手工改名、会话删除或开关关闭，丢弃这个旧结果。
     if (autoTitleState.get(sessionId) !== state || state.generation !== 1) return;
