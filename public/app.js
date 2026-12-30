@@ -410,6 +410,18 @@
   const apirouterUsagePlan = $('#apirouter-usage-plan');
   const apirouterUsageWallet = $('#apirouter-usage-wallet');
   const apirouterUsageKey = $('#apirouter-usage-key');
+  const apirouterUsageTodayGroup = $('#apirouter-usage-today-group');
+  const apirouterUsageToday = $('#apirouter-usage-today');
+  const apirouterUsageTodayNote = $('#apirouter-usage-today-note');
+  const apirouterUsageTodayModels = $('#apirouter-usage-today-models');
+  const apirouterUsage3dGroup = $('#apirouter-usage-3d-group');
+  const apirouterUsage3d = $('#apirouter-usage-3d');
+  const apirouterUsage3dNote = $('#apirouter-usage-3d-note');
+  const apirouterUsage3dModels = $('#apirouter-usage-3d-models');
+  const apirouterUsage7dGroup = $('#apirouter-usage-7d-group');
+  const apirouterUsage7d = $('#apirouter-usage-7d');
+  const apirouterUsage7dNote = $('#apirouter-usage-7d-note');
+  const apirouterUsage7dModels = $('#apirouter-usage-7d-models');
   const apirouterUsageUpdated = $('#apirouter-usage-updated');
   const apirouterUsageRefresh = $('#apirouter-usage-refresh');
   let llmproxyUsageHasData = false;
@@ -3382,25 +3394,44 @@
     /^gemini-4-carbon$/i,
   ];
 
-  function highTierModelSpend(models) {
+  function isHighTierModel(rawModel) {
+    const name = String(rawModel || '')
+      .split('/').pop()
+      .replace(/\[[^\]]*\]$/, '')
+      .trim();
+    return HIGH_TIER_MODEL_PATTERNS.some((pattern) => pattern.test(name));
+  }
+
+  function highTierModelStats(models) {
     if (!Array.isArray(models)) return null;
-    let total = 0;
+    let spend = 0;
+    let totalTokens = 0;
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let cacheReadTokens = 0;
     for (const model of models) {
-      const name = String(model?.model || '')
-        .split('/').pop()
-        .replace(/\[[^\]]*\]$/, '')
-        .trim();
-      if (HIGH_TIER_MODEL_PATTERNS.some((pattern) => pattern.test(name))) {
-        total += Number(model?.spend) || 0;
+      if (isHighTierModel(model?.model)) {
+        spend += Number(model?.spend) || 0;
+        totalTokens += Number(model?.totalTokens) || 0;
+        promptTokens += Number(model?.promptTokens) || 0;
+        completionTokens += Number(model?.completionTokens) || 0;
+        cacheReadTokens += Number(model?.cacheReadTokens) || 0;
       }
     }
-    return total;
+    return { spend, totalTokens, promptTokens, completionTokens, cacheReadTokens };
+  }
+
+  function highTierModelSpend(models) {
+    return highTierModelStats(models)?.spend ?? null;
   }
 
   function setHighTierSpend(el, models) {
     if (!el) return;
-    const spend = highTierModelSpend(models);
-    el.textContent = spend === null ? '高阶模型费用 --' : `高阶模型费用 ${formatUsageUsd(spend)}`;
+    const stats = highTierModelStats(models);
+    el.textContent = stats === null
+      ? '高阶 --'
+      : `高阶 ${formatUsageUsd(stats.spend)} · ${formatUsageMillions(stats.totalTokens)} tokens`
+        + `（输入 ${formatUsageMillions(stats.promptTokens)} / 输出 ${formatUsageMillions(stats.completionTokens)} / 缓存 ${formatUsageMillions(stats.cacheReadTokens)}）`;
   }
 
   function formatUsageUpdated(iso) {
@@ -3416,10 +3447,10 @@
       return;
     }
     el.textContent = `${formatUsageUsd(metrics.spend)} · ${formatUsageMillions(metrics.totalTokens)} tokens`
-      + `（输入 ${formatUsageMillions(metrics.promptTokens)} / 输出 ${formatUsageMillions(metrics.completionTokens)} / cache ${formatUsageMillions(metrics.cacheReadTokens)}）`;
+      + `（输入 ${formatUsageMillions(metrics.promptTokens)} / 输出 ${formatUsageMillions(metrics.completionTokens)} / 缓存 ${formatUsageMillions(metrics.cacheReadTokens)}）`;
   }
 
-  function setUsageModels(el, models) {
+  function setUsageModels(el, models, { markHighTier = false, formatSpend = formatUsageUsd } = {}) {
     if (!el) return;
     el.replaceChildren();
     if (!Array.isArray(models)) {
@@ -3443,13 +3474,14 @@
       const fullName = String(model?.model || 'unknown-model');
       name.className = 'llmproxy-usage-model-name';
       name.title = fullName;
-      name.textContent = fullName.replace(/^openai\//i, '');
+      const displayName = fullName.replace(/^openai\//i, '');
+      name.textContent = markHighTier && isHighTierModel(fullName) ? `★ ${displayName}` : displayName;
       const tokens = document.createElement('span');
       tokens.className = 'llmproxy-usage-model-tokens';
       tokens.textContent = `${Number(model?.calls) || 0} 次 · ${formatUsageMillions(model?.totalTokens)} tok`;
       const spend = document.createElement('span');
       spend.className = 'llmproxy-usage-model-spend';
-      spend.textContent = formatUsageUsd(model?.spend);
+      spend.textContent = formatSpend(model?.spend);
       row.append(name, tokens, spend);
       el.appendChild(row);
     }
@@ -3472,9 +3504,9 @@
       setUsageDetails(llmproxyUsageToday, null);
       setUsageDetails(llmproxyUsageMonth, null);
       setUsageDetails(llmproxyUsageHistory, null);
-      setUsageModels(llmproxyUsageTodayModels, null);
-      setUsageModels(llmproxyUsageMonthModels, null);
-      setUsageModels(llmproxyUsageHistoryModels, null);
+      setUsageModels(llmproxyUsageTodayModels, null, { markHighTier: true });
+      setUsageModels(llmproxyUsageMonthModels, null, { markHighTier: true });
+      setUsageModels(llmproxyUsageHistoryModels, null, { markHighTier: true });
       setHighTierSpend(llmproxyUsageTodayHighTier, null);
       setHighTierSpend(llmproxyUsageMonthHighTier, null);
       setHighTierSpend(llmproxyUsageHistoryHighTier, null);
@@ -3489,16 +3521,18 @@
     const quota = Number(msg.monthlyQuotaUsd) || 0;
     const remaining = quota - used;
     const percent = quota > 0 ? (used / quota) * 100 : 0;
-    llmproxyUsagePercent.textContent = `${percent.toFixed(1)}%`;
-    llmproxyUsageAmount.textContent = `${formatUsageUsd(used)} / ${formatUsageUsd(quota)}`;
-    llmproxyUsageRemaining.textContent = remaining >= 0
+    const remainingText = remaining >= 0
       ? `剩余 ${formatUsageUsd(remaining)}`
       : `超额 ${formatUsageUsd(Math.abs(remaining))}`;
+    llmproxyUsagePercent.textContent = `${percent.toFixed(1)}%`;
+    llmproxyUsageAmount.textContent = `${formatUsageUsd(used)} / ${formatUsageUsd(quota)}`;
+    llmproxyUsageRemaining.textContent = remainingText;
     llmproxyUsageFill.style.width = `${Math.min(100, Math.max(0, percent))}%`;
     llmproxyUsage.setAttribute(
       'aria-label',
       `llmproxy本月高阶额度，已使用 ${percent.toFixed(1)}%，${formatUsageUsd(used)} / ${formatUsageUsd(quota)}`,
     );
+    llmproxyUsage.title = `llmproxy 本月高阶 ${formatUsageUsd(used)} / ${formatUsageUsd(quota)}（${remainingText}）| 今日总计 ${formatUsageUsd(msg.today?.spend)}`;
     if (percent >= 100) llmproxyUsage.classList.add('over-budget');
     else if (percent >= 90) llmproxyUsage.classList.add('warning');
     if (msg.stale) llmproxyUsage.classList.add('stale');
@@ -3506,20 +3540,18 @@
     setUsageDetails(llmproxyUsageToday, msg.today);
     setUsageDetails(llmproxyUsageMonth, msg.monthToDate);
     setUsageDetails(llmproxyUsageHistory, msg.history);
-    setUsageModels(llmproxyUsageTodayModels, msg.today?.models);
-    setUsageModels(llmproxyUsageMonthModels, msg.monthToDate?.models);
-    setUsageModels(llmproxyUsageHistoryModels, msg.history?.models);
+    setUsageModels(llmproxyUsageTodayModels, msg.today?.models, { markHighTier: true });
+    setUsageModels(llmproxyUsageMonthModels, msg.monthToDate?.models, { markHighTier: true });
+    setUsageModels(llmproxyUsageHistoryModels, msg.history?.models, { markHighTier: true });
     setHighTierSpend(llmproxyUsageTodayHighTier, msg.today?.models);
     setHighTierSpend(llmproxyUsageMonthHighTier, msg.monthToDate?.models);
     setHighTierSpend(llmproxyUsageHistoryHighTier, msg.history?.models);
     if (llmproxyUsageMonthStart) {
       const monthlyStart = Array.isArray(msg.monthlyStart) ? msg.monthlyStart : [];
-      const startText = monthlyStart.length
-        ? `起算：${[...new Set(monthlyStart.map((rule) => rule.start))].join(' / ')}`
-        : '';
-      llmproxyUsageMonthStart.textContent = startText;
-      if (startText) {
-        llmproxyUsageMonthStart.title = monthlyStart.map((rule) => `${rule.match} ${rule.start}`).join(' · ');
+      const rulesText = monthlyStart.map((rule) => `${rule.match} >= ${rule.start}`).join(' · ');
+      llmproxyUsageMonthStart.textContent = rulesText ? `月度起算：${rulesText}` : '';
+      if (rulesText) {
+        llmproxyUsageMonthStart.title = rulesText;
       } else {
         llmproxyUsageMonthStart.removeAttribute('title');
       }
@@ -3541,6 +3573,46 @@
     return `${symbol}${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
 
+  function formatApirouterPeriodSummary(period, msg) {
+    if (!period) return '暂不可用';
+    const spendText = formatApirouterAmount(period.spend, msg);
+    const cachePart = period.cacheWriteTokens > 0
+      ? `缓存读 ${formatUsageMillions(period.cacheReadTokens)} / 写 ${formatUsageMillions(period.cacheWriteTokens)}`
+      : `缓存 ${formatUsageMillions(period.cacheReadTokens)}`;
+    return `${spendText} · ${formatUsageMillions(period.totalTokens)} tokens（输入 ${formatUsageMillions(period.promptTokens)} / 输出 ${formatUsageMillions(period.completionTokens)} / ${cachePart}）`;
+  }
+
+  function formatApirouterPeriodNote(period) {
+    if (!period) return '';
+    if (period.spendSource === 'checkpoint') {
+      return '离线期间日志有缺口，费用已按累计差值补齐；Token 仅统计已采集请求';
+    }
+    if (!period.isComplete) {
+      if (period.hasLogGap) {
+        return `已记录 ${period.coveredDays}/${period.windowDays} 天，期间日志超过 1000 条上限有缺口`;
+      }
+      return `本地已记录 ${period.coveredDays}/${period.windowDays} 天，持续运行后自动补全`;
+    }
+    return '';
+  }
+
+  function renderApirouterPeriod(groupEl, summaryEl, noteEl, modelsEl, period, msg) {
+    if (!groupEl) return;
+    if (!period) {
+      groupEl.hidden = true;
+      if (summaryEl) summaryEl.textContent = '';
+      if (noteEl) noteEl.textContent = '';
+      if (modelsEl) modelsEl.replaceChildren();
+      return;
+    }
+    groupEl.hidden = false;
+    if (summaryEl) summaryEl.textContent = formatApirouterPeriodSummary(period, msg);
+    if (noteEl) noteEl.textContent = formatApirouterPeriodNote(period);
+    setUsageModels(modelsEl, period.models, {
+      formatSpend: (value) => formatApirouterAmount(value, msg),
+    });
+  }
+
   function renderApirouterUsage(msg) {
     if (!apirouterUsage) return;
     apirouterUsage.hidden = false;
@@ -3558,6 +3630,9 @@
       apirouterUsagePlan.textContent = '暂不可用';
       apirouterUsageWallet.textContent = '暂不可用';
       apirouterUsageKey.textContent = '暂不可用';
+      renderApirouterPeriod(apirouterUsageTodayGroup, apirouterUsageToday, apirouterUsageTodayNote, apirouterUsageTodayModels, null, msg);
+      renderApirouterPeriod(apirouterUsage3dGroup, apirouterUsage3d, apirouterUsage3dNote, apirouterUsage3dModels, null, msg);
+      renderApirouterPeriod(apirouterUsage7dGroup, apirouterUsage7d, apirouterUsage7dNote, apirouterUsage7dModels, null, msg);
       apirouterUsageUpdated.textContent = formatUsageUpdated(msg?.updatedAt);
       return;
     }
@@ -3568,15 +3643,20 @@
     const remaining = plan?.remaining == null ? null : Number(plan.remaining);
     const hasPlan = Number.isFinite(used) && Number.isFinite(total) && total > 0;
     const percent = hasPlan
-      ? Math.min(100, Math.max(0, Number(plan?.usedPercent) || (used / total) * 100))
+      ? Math.max(0, Number(plan?.usedPercent) || (used / total) * 100)
       : 0;
+    const todaySpendPart = msg.today && msg.today.spend !== null && msg.today.spend !== undefined
+      ? ` | 今日 ${formatApirouterAmount(msg.today.spend, msg)}`
+      : '';
     if (hasPlan) {
-      apirouterUsagePercent.textContent = `${percent.toFixed(1)}%`;
-      apirouterUsageAmount.textContent = `${formatApirouterAmount(used, msg)} / ${formatApirouterAmount(total, msg)}`;
-      apirouterUsageRemaining.textContent = Number.isFinite(remaining)
+      const remText = Number.isFinite(remaining)
         ? `${remaining >= 0 ? '剩余' : '超额'} ${formatApirouterAmount(Math.abs(remaining), msg)}`
         : '';
-      apirouterUsageFill.style.width = `${percent}%`;
+      apirouterUsagePercent.textContent = `${percent.toFixed(1)}%`;
+      apirouterUsageAmount.textContent = `${formatApirouterAmount(used, msg)} / ${formatApirouterAmount(total, msg)}`;
+      apirouterUsageRemaining.textContent = remText;
+      apirouterUsageFill.style.width = `${Math.min(100, Math.max(0, percent))}%`;
+      apirouterUsage.title = `APIRouter ${plan.title || '当前订阅'} ${formatApirouterAmount(used, msg)} / ${formatApirouterAmount(total, msg)}${remText ? `（${remText}）` : ''}${todaySpendPart}`;
       if (percent >= 100) apirouterUsage.classList.add('over-budget');
       else if (percent >= 90) apirouterUsage.classList.add('warning');
     } else {
@@ -3584,6 +3664,7 @@
       apirouterUsageAmount.textContent = msg.key?.unlimitedQuota ? '无限额度 key' : '订阅信息暂不可用';
       apirouterUsageRemaining.textContent = '';
       apirouterUsageFill.style.width = '0%';
+      apirouterUsage.title = `APIRouter ${msg.key?.name || '模型 key'} | 累计 ${formatApirouterAmount(msg.key?.used, msg)}${todaySpendPart}`;
     }
     if (msg.stale) apirouterUsage.classList.add('stale');
     apirouterUsageHasData = true;
@@ -3600,7 +3681,8 @@
       const observedText = observed && Number.isFinite(observed.getTime())
         ? ` · 最近计费 ${observed.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
         : '';
-      apirouterUsagePlan.textContent = `${plan.title || '当前订阅'}${observedText}`;
+      const billingText = plan.billingSource ? ` (${plan.billingSource})` : '';
+      apirouterUsagePlan.textContent = `${plan.title || '当前订阅'}${observedText}${billingText}`;
     } else {
       apirouterUsagePlan.textContent = '暂无带订阅计费的最近记录';
     }
@@ -3617,9 +3699,16 @@
       if (Number.isFinite(expires.getTime())) keyText += ` · 到期 ${expires.toLocaleDateString('zh-CN')}`;
     }
     apirouterUsageKey.textContent = keyText;
+
+    renderApirouterPeriod(apirouterUsageTodayGroup, apirouterUsageToday, apirouterUsageTodayNote, apirouterUsageTodayModels, msg.today, msg);
+    renderApirouterPeriod(apirouterUsage3dGroup, apirouterUsage3d, apirouterUsage3dNote, apirouterUsage3dModels, msg.last3Days, msg);
+    renderApirouterPeriod(apirouterUsage7dGroup, apirouterUsage7d, apirouterUsage7dNote, apirouterUsage7dModels, msg.last7Days, msg);
+
     apirouterUsageUpdated.textContent = [
       formatUsageUpdated(msg.updatedAt),
-      msg.stale ? (msg.warning || '刷新失败，显示上次成功数据') : '模型 key',
+      msg.stale
+        ? (msg.warning || '刷新失败，显示上次成功数据')
+        : (msg.ledgerSince ? `台账自 ${msg.ledgerSince}` : '模型 key'),
     ].filter(Boolean).join(' · ');
   }
 

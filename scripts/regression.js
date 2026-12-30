@@ -431,7 +431,7 @@ async function testLlmproxyUsage() {
   });
   const payload = await collector.refresh({
     enabled: true, baseUrl: 'https://llmproxy.example', authToken: 'test-token', endUser: 'huxiaojie',
-    monthlyQuotaUsd: 2000, timezone: 'Asia/Shanghai', historyStart: '2000-01-01',
+    monthlyQuotaUsd: 2000, timezone: 'Asia/Shanghai', historyStart: '2026-11-10',
   });
   assert(requests.length === 2, `llmproxy usage must fetch every page (got ${requests.length})`);
   assert(requests.every((url) => url.searchParams.get('end_user') === 'huxiaojie'), 'llmproxy usage must always filter by the configured end_user');
@@ -461,7 +461,7 @@ async function testLlmproxyUsage() {
   });
   const startPayload = await startCollector.refresh({
     enabled: true, baseUrl: 'https://llmproxy.example', authToken: 'test-token', endUser: 'huxiaojie',
-    monthlyQuotaUsd: 2000, timezone: 'Asia/Shanghai', historyStart: '2000-01-01',
+    monthlyQuotaUsd: 2000, timezone: 'Asia/Shanghai', historyStart: '2026-11-10',
     monthlyStart: { 'gpt-*-astra': '2026-11-10 02:00' },
   });
   assert(startPayload.monthToDate.spend === 7, 'llmproxy monthlyStart must exclude matching rows before the start');
@@ -515,10 +515,11 @@ async function testLlmproxyUsage() {
       return { ok: true, json: async () => ({ data: [], total_pages: 1, total_is_capped: false }) };
     },
     cacheTtlMs: 0,
+    nowProvider: () => new Date('2026-11-10T08:50:00Z'),
   });
   const retryConfig = {
     enabled: true, baseUrl: 'https://llmproxy.example', authToken: 'test-token', endUser: 'huxiaojie',
-    monthlyQuotaUsd: 2000, timezone: 'Asia/Shanghai', historyStart: '2000-01-01',
+    monthlyQuotaUsd: 2000, timezone: 'Asia/Shanghai', historyStart: '2026-11-10',
   };
   await retryCollector.refresh(retryConfig).catch(() => {});
   const retryPayload = await retryCollector.refresh(retryConfig);
@@ -572,6 +573,154 @@ async function testLlmproxyUsage() {
   assert(/if \(llmproxyUsageHasData\)[\s\S]{0,180}classList\.add\('stale'\)/.test(appSource), 'llmproxy refresh errors must preserve rendered data');
   assert(/if \(apirouterUsageHasData\)[\s\S]{0,180}classList\.add\('stale'\)/.test(appSource), 'APIRouter refresh errors must preserve rendered data');
 
+  // 1) High-traffic burst (>1500 rows in 6h) must never double-count; hourly deep reconcile picks up late rows.
+  const burstRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-llmproxy-burst-'));
+  const burstPath = path.join(burstRoot, 'usage.json');
+  const burstTotal = 1750;
+  const burstBaseMs = Date.parse('2026-12-17T08:00:00.000Z');
+  const burstRows = Array.from({ length: burstTotal }, (_, idx) => ({
+    request_id: `req-burst-${idx}`,
+    startTime: new Date(burstBaseMs + idx * 5000).toISOString(),
+    model: 'openai/gemini-4-carbon',
+    spend: 0.1,
+    prompt_tokens: 1000,
+    completion_tokens: 100,
+    total_tokens: 1100,
+  }));
+  let burstNowMs = burstBaseMs + burstTotal * 5000 + 60000;
+  const burstCollector = createUsageCollector({
+    fetchImpl: async (url) => {
+      const parsed = new URL(url);
+      const start = Date.parse(`${parsed.searchParams.get('start_date').replace(' ', 'T')}Z`);
+      const end = Date.parse(`${parsed.searchParams.get('end_date').replace(' ', 'T')}Z`);
+      const page = Number(parsed.searchParams.get('page') || '1');
+      const pageSize = Number(parsed.searchParams.get('page_size') || '1000');
+      const matching = burstRows.filter((row) => {
+        const ts = Date.parse(row.startTime);
+        return ts >= start && ts <= end;
+      });
+      const totalPages = Math.max(1, Math.ceil(matching.length / pageSize));
+      const slice = matching.slice((page - 1) * pageSize, page * pageSize);
+      return { ok: true, json: async () => ({ total_is_capped: false, total_pages: totalPages, data: slice }) };
+    },
+    cacheTtlMs: 0,
+    snapshotPath: burstPath,
+    nowProvider: () => new Date(burstNowMs),
+  });
+  const burstCfg = {
+    enabled: true, baseUrl: 'https://llmproxy.example', authToken: 'test-token', endUser: 'huxiaojie',
+    monthlyQuotaUsd: 1000, timezone: 'Asia/Shanghai', historyStart: '2026-12-17',
+  };
+  const burstFirst = await burstCollector.refresh(burstCfg, { force: true });
+  assert(burstFirst.monthToDate.models[0].calls === burstTotal && Math.abs(burstFirst.monthToDate.spend - 175) < 1e-6,
+    'llmproxy burst initial sync must count all 1750 rows accurately');
+  for (let round = 0; round < 3; round += 1) {
+    burstNowMs += 3 * 60 * 1000;
+    const burstNext = await burstCollector.refresh(burstCfg, { force: true });
+    assert(burstNext.monthToDate.models[0].calls === burstTotal && Math.abs(burstNext.monthToDate.spend - 175) < 1e-6,
+      'llmproxy fast incremental polls must not recount rows when 6h overlap exceeds 1500 rows');
+  }
+  burstRows.push({
+    request_id: 'req-burst-delayed',
+    startTime: new Date(burstBaseMs + 30 * 60 * 1000).toISOString(),
+    model: 'openai/gemini-4-carbon',
+    spend: 2.5,
+    prompt_tokens: 1000,
+    completion_tokens: 100,
+    total_tokens: 1100,
+  });
+  burstNowMs += 65 * 60 * 1000;
+  const burstDeep = await burstCollector.refresh(burstCfg, { force: false });
+  assert(burstDeep.monthToDate.models[0].calls === burstTotal + 1 && Math.abs(burstDeep.monthToDate.spend - 177.5) < 1e-6,
+    'llmproxy hourly 6h deep reconcile must pick up delayed rows without recounting existing keys');
+  fs.rmSync(burstRoot, { recursive: true, force: true });
+
+  // 2) Auto-sync remote premium-budget resets & user quota + daily buckets targeted rebuild.
+  const budgetRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-llmproxy-budget-'));
+  const budgetPath = path.join(budgetRoot, 'usage.json');
+  let remoteResets = {
+    gpt: '2026-12-03T11:18:00+00:00',
+    claude: '2026-12-05T00:00:00+00:00',
+    gemini: '2026-12-03T11:18:00+00:00',
+  };
+  let remoteLimit = 1000;
+  const budgetRanges = [];
+  const budgetRows = [
+    { request_id: 'b-d20-astra', startTime: '2026-12-20T04:00:00.000Z', model: 'openai/gpt-6.3-astra', spend: 120, prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+    { request_id: 'b-d22-pre', startTime: '2026-12-22T01:00:00.000Z', model: 'anthropic/claude-opus-5-6', spend: 30, prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+    { request_id: 'b-d22-post', startTime: '2026-12-22T06:00:00.000Z', model: 'anthropic/claude-opus-5-6', spend: 40, prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+    { request_id: 'b-d25-opus', startTime: '2026-12-25T04:00:00.000Z', model: 'anthropic/claude-opus-5-6', spend: 80, prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+    { request_id: 'b-d29-astra', startTime: '2026-12-29T04:00:00.000Z', model: 'openai/gpt-6.3-astra', spend: 22, prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+  ];
+  let budgetNowIso = '2026-12-29T10:00:00.000Z';
+  const budgetCollector = createUsageCollector({
+    fetchImpl: async (url) => {
+      if (String(url).includes('/api/premium-budget')) {
+        return {
+          ok: true,
+          json: async () => ({
+            month: '2026-12',
+            limit_usd: 1000,
+            models: [
+              { model: 'gpt-*-astra' },
+              { model: 'claude-fable-*' },
+              { model: 'claude-opus-*' },
+              { model: 'gemini-4-carbon' },
+            ],
+            channel_resets: remoteResets,
+            users: [{ login: 'huxiaojie', limit_usd: remoteLimit }],
+          }),
+        };
+      }
+      const parsed = new URL(url);
+      const startStr = parsed.searchParams.get('start_date');
+      const endStr = parsed.searchParams.get('end_date');
+      budgetRanges.push({ start: startStr, end: endStr });
+      const start = Date.parse(`${startStr.replace(' ', 'T')}Z`);
+      const end = Date.parse(`${endStr.replace(' ', 'T')}Z`);
+      const matching = budgetRows.filter((row) => {
+        const ts = Date.parse(row.startTime);
+        return ts >= start && ts < end;
+      });
+      return { ok: true, json: async () => ({ total_is_capped: false, total_pages: 1, data: matching }) };
+    },
+    cacheTtlMs: 0,
+    snapshotPath: budgetPath,
+    nowProvider: () => new Date(budgetNowIso),
+  });
+  const budgetCfg = {
+    enabled: true, baseUrl: 'https://llmproxy.example', authToken: 'test-token', endUser: 'huxiaojie',
+    budgetApiUrl: 'https://xiaozhi.example/dashboard/api/premium-budget',
+    monthlyQuotaUsd: 1000, timezone: 'Asia/Shanghai', historyStart: '2026-12-01',
+    monthlyStart: {
+      'gpt-*-astra': '2026-12-03 19:18',
+      'gemini-4-carbon': '2026-12-03 19:18',
+      'claude-fable-*': '2026-12-05 00:00',
+      'claude-opus-*': '2026-12-05 00:00',
+    },
+  };
+  const budgetFirst = await budgetCollector.refresh(budgetCfg, { force: true });
+  assert(budgetFirst.monthToDate.spend === 292 && budgetFirst.history.spend === 292,
+    'llmproxy initial sync must include pre-reset rows before remote reset');
+  budgetRanges.length = 0;
+  budgetNowIso = '2026-12-29T10:03:00.000Z';
+  remoteResets = {
+    gpt: '2026-12-29T02:34:30+00:00',
+    claude: '2026-12-22T03:40:06+00:00',
+    gemini: '2026-12-29T02:34:41+00:00',
+  };
+  remoteLimit = 1200;
+  const budgetSecond = await budgetCollector.refresh(budgetCfg, { force: true });
+  // b-d20-astra ($120) and b-d22-pre ($30) dropped from monthToDate -> 292 - 150 = 142; history stays 292.
+  assert(budgetSecond.monthToDate.spend === 142 && budgetSecond.history.spend === 292,
+    `llmproxy remote reset must drop pre-reset rows from monthToDate only (got month=${budgetSecond.monthToDate.spend}, history=${budgetSecond.history.spend})`);
+  assert(budgetSecond.monthlyQuotaUsd === 1200, 'llmproxy remote sync must apply personal limit_usd');
+  assert(budgetSecond.monthlyStart.some((rule) => rule.match === 'gpt-*-astra' && rule.start === '2026-12-29 10:34:30'),
+    'llmproxy remote sync must expose synced channel reset timestamp');
+  // Daily buckets rebuild only fetches incremental + boundary slices (22nd & 29th), far fewer than full month.
+  assert(budgetRanges.length <= 3, `llmproxy daily bucket rebuild must fetch only incremental + boundary slices (got ${budgetRanges.length})`);
+  fs.rmSync(budgetRoot, { recursive: true, force: true });
+
   const protocolRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-llmproxy-protocol-'));
   const protocolConfigDir = path.join(protocolRoot, 'config');
   const protocolSessionsDir = path.join(protocolRoot, 'sessions');
@@ -579,18 +728,25 @@ async function testLlmproxyUsage() {
   const protocolHomeDir = path.join(protocolRoot, 'home');
   for (const dir of [protocolConfigDir, protocolSessionsDir, protocolLogsDir, protocolHomeDir]) mkdirp(dir);
   let protocolFetchCount = 0;
-  const protocolUsage = {
-    data: [{
-      startTime: new Date().toISOString(), model: 'openai/protocol-model', spend: 1.25,
-      total_tokens: 2000000, prompt_tokens: 1500000, completion_tokens: 500000,
-    }],
-    total_pages: 1,
-    total_is_capped: false,
+  const protocolRow = {
+    request_id: 'protocol-row-1',
+    startTime: new Date().toISOString(), model: 'openai/protocol-model', spend: 1.25,
+    total_tokens: 2000000, prompt_tokens: 1500000, completion_tokens: 500000,
   };
   const protocolMock = http.createServer((req, res) => {
-    if (req.url?.startsWith('/spend/logs/v2?')) protocolFetchCount += 1;
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    if (parsed.pathname === '/spend/logs/v2') protocolFetchCount += 1;
+    const startMs = Date.parse(`${(parsed.searchParams.get('start_date') || '').replace(' ', 'T')}Z`);
+    const endMs = Date.parse(`${(parsed.searchParams.get('end_date') || '').replace(' ', 'T')}Z`);
+    const rowMs = Date.parse(protocolRow.startTime);
+    const inRange = (!Number.isFinite(startMs) || rowMs >= startMs)
+      && (!Number.isFinite(endMs) || rowMs < endMs);
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(protocolUsage));
+    res.end(JSON.stringify({
+      data: inRange ? [protocolRow] : [],
+      total_pages: 1,
+      total_is_capped: false,
+    }));
   });
   await new Promise((resolve, reject) => {
     protocolMock.once('error', reject);
@@ -790,6 +946,128 @@ async function testApirouterUsage() {
   assert(restoredApirouterCollector.getCached()?.key.name === 'auto_group', 'APIRouter snapshot must restore the last successful payload');
   assert(restoredApirouterCollector.isFresh() === false, 'APIRouter disk snapshots must still trigger an in-memory refresh');
   fs.rmSync(apiSnapshotRoot, { recursive: true, force: true });
+
+  // Multi-day ledger: Anthropic/OpenAI token semantics, gap checkpoint recovery, key isolation, subscription preservation.
+  const ledgerRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-apirouter-ledger-'));
+  const ledgerPath = path.join(ledgerRoot, 'usage.json');
+  let ledgerNowIso = '2026-12-27T12:00:00.000Z';
+  let ledgerTotalUsed = 500000;
+  let ledgerLogsFail = false;
+  let ledgerLogs = [
+    {
+      request_id: 'r-d1-claude',
+      type: 2,
+      created_at: Math.floor(Date.parse('2026-12-27T02:00:00.000Z') / 1000),
+      model_name: 'claude-opus-5-6',
+      quota: 50000,
+      prompt_tokens: 10,
+      completion_tokens: 1000,
+      other: JSON.stringify({
+        usage_semantic: 'anthropic',
+        cache_tokens: 90000,
+        cache_write_tokens: 9990,
+        subscription_plan_title: '标准版',
+        subscription_total: 1000000,
+        subscription_used: 50000,
+        subscription_remain: 950000,
+        billing_source: 'subscription',
+      }),
+    },
+    {
+      request_id: 'r-d1-gpt',
+      type: 2,
+      created_at: Math.floor(Date.parse('2026-12-27T03:00:00.000Z') / 1000),
+      model_name: 'gpt-6.3-astra',
+      quota: 50000,
+      prompt_tokens: 200000,
+      completion_tokens: 5000,
+      other: JSON.stringify({ cache_tokens: 150000 }),
+    },
+    {
+      request_id: 'r-d1-err',
+      type: 5,
+      created_at: Math.floor(Date.parse('2026-12-27T03:05:00.000Z') / 1000),
+      model_name: 'claude-opus-5-6',
+      quota: 0,
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      other: JSON.stringify({ error_code: 'api_error' }),
+    },
+  ];
+  const ledgerCollector = createApirouterUsageCollector({
+    fetchImpl: async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/api/status') {
+        return {
+          ok: true,
+          json: async () => ({ success: true, data: { quota_per_unit: 500000, quota_display_type: 'CNY', usd_exchange_rate: 7.0 } }),
+        };
+      }
+      if (parsed.pathname === '/api/usage/token/') {
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            data: {
+              object: 'token_usage',
+              name: 'auto_group',
+              unlimited_quota: true,
+              total_available: 0,
+              total_granted: 0,
+              total_used: ledgerTotalUsed,
+              user_quota: { total_available: 100000, total_used: ledgerTotalUsed },
+            },
+          }),
+        };
+      }
+      if (ledgerLogsFail) throw new Error('temporary log failure');
+      return { ok: true, json: async () => ({ success: true, data: ledgerLogs }) };
+    },
+    cacheTtlMs: 0,
+    snapshotPath: ledgerPath,
+    nowProvider: () => new Date(ledgerNowIso),
+    logBatchCap: 4,
+  });
+  const ledgerCfg = { enabled: true, baseUrl: 'https://apirouter.example', authToken: 'sk-key-a', timezone: 'Asia/Shanghai' };
+  const day1 = await ledgerCollector.refresh(ledgerCfg, { force: true });
+  assert(day1.today.calls === 2 && close(day1.today.spend, 1.4), 'APIRouter ledger must aggregate consume rows and exclude error rows');
+  assert(day1.today.promptTokens === 300000 && day1.today.completionTokens === 6000 && day1.today.totalTokens === 306000,
+    'APIRouter ledger must normalize Anthropic and OpenAI prompt/cache token semantics');
+  assert(day1.today.cacheReadTokens === 240000 && day1.today.cacheWriteTokens === 9990,
+    'APIRouter ledger must separate cache read and write tokens');
+  assert(day1.today.spendSource === 'logs' && day1.last3Days.isComplete && day1.last7Days.isComplete,
+    'APIRouter ledger must mark complete periods when batch is below cap');
+
+  // Failed log poll must preserve previous subscription instead of clearing it.
+  ledgerLogsFail = true;
+  const preservedSub = await ledgerCollector.refresh(ledgerCfg, { force: true });
+  assert(preservedSub.subscription?.title === '标准版', 'APIRouter log failure must preserve previously observed subscription');
+  ledgerLogsFail = false;
+
+  // Simulate Day 3 gap (> cap) and verify checkpoint delta recovery: 900000 - 400000 = 500000 -> ¥7.00.
+  ledgerNowIso = '2026-12-29T10:00:00.000Z';
+  ledgerTotalUsed = 900000;
+  ledgerLogs = [6, 7, 8, 9].map((hour, idx) => ({
+    request_id: `r-d3-${idx}`,
+    type: 2,
+    created_at: Math.floor(Date.parse(`2026-12-29T0${hour}:00:00.000Z`) / 1000),
+    model_name: 'gpt-6.3-astra',
+    quota: 25000,
+    prompt_tokens: 50000,
+    completion_tokens: 1000,
+    other: '{}',
+  }));
+  const day3 = await ledgerCollector.refresh(ledgerCfg, { force: true });
+  assert(day3.last3Days.hasLogGap === true && day3.last3Days.spendSource === 'checkpoint' && close(day3.last3Days.spend, 7.0),
+    'APIRouter ledger must recover offline gap spend via total_used checkpoint delta');
+
+  // Switching API key resets ledger cleanly without leaking previous key data.
+  ledgerLogs = [];
+  ledgerTotalUsed = 0;
+  const switchedKey = await ledgerCollector.refresh({ ...ledgerCfg, authToken: 'sk-key-b' }, { force: true });
+  assert(switchedKey.last3Days.calls === 0 && switchedKey.last3Days.spend === 0,
+    'Switching APIRouter API key must isolate and reset the local ledger');
+  fs.rmSync(ledgerRoot, { recursive: true, force: true });
   console.log('APIRouter usage checks passed.');
 }
 
@@ -1278,11 +1556,27 @@ function testApirouterUsageFormatting() {
   const start = source.indexOf('  function formatApirouterAmount');
   const end = source.indexOf('  function renderApirouterUsage', start);
   assert(start >= 0 && end > start, 'APIRouter amount formatter must be extractable from public/app.js');
-  const formatAmount = new Function(`${source.slice(start, end)}; return formatApirouterAmount;`)();
+  const formatUsageMillions = (value) => {
+    const amount = Number(value);
+    if (!Number.isFinite(amount)) return '--';
+    return `${(amount / 1_000_000).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}M`;
+  };
+  const helpers = new Function('formatUsageMillions', `${source.slice(start, end)}; return { formatApirouterAmount, formatApirouterPeriodSummary, formatApirouterPeriodNote };`)(formatUsageMillions);
+  const formatAmount = helpers.formatApirouterAmount;
   assert(formatAmount(null, { currencySymbol: '¥' }) === '--', 'Missing APIRouter amounts must not render as zero');
   assert(formatAmount(undefined, { currencySymbol: '¥' }) === '--', 'Undefined APIRouter amounts must render as unavailable');
   assert(formatAmount(12.5, { currencySymbol: '¥' }) === '¥12.50', 'APIRouter currency amounts must use the configured symbol');
   assert(formatAmount(1250, { currency: 'TOKENS' }) === '1,250 tokens', 'APIRouter token quotas must render as token counts');
+  const summaryWithWrite = helpers.formatApirouterPeriodSummary({
+    spend: 7, totalTokens: 306000, promptTokens: 300000, completionTokens: 6000,
+    cacheReadTokens: 240000, cacheWriteTokens: 10000,
+  }, { currencySymbol: '¥' });
+  assert(summaryWithWrite.includes('¥7.00') && summaryWithWrite.includes('缓存读 0.24M / 写 0.01M'),
+    `APIRouter period summary must include cache read/write breakdown (got ${summaryWithWrite})`);
+  assert(helpers.formatApirouterPeriodNote({ spendSource: 'checkpoint', isComplete: true, hasLogGap: true }).includes('累计差值补齐'),
+    'APIRouter checkpoint note must explain spend delta recovery');
+  assert(helpers.formatApirouterPeriodNote({ spendSource: 'logs_partial', isComplete: false, hasLogGap: false, coveredDays: 2, windowDays: 7 }).includes('2/7 天'),
+    'APIRouter partial note must show covered days');
   console.log('APIRouter usage formatting checks passed.');
 }
 

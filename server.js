@@ -1844,6 +1844,7 @@ function loadLlmproxyUsageConfig() {
 const llmproxyUsageCollector = createUsageCollector({
   cacheTtlMs: LLMPROXY_USAGE_REFRESH_MS,
   snapshotPath: LLMPROXY_USAGE_SNAPSHOT_PATH,
+  log: (message) => plog('INFO', 'llmproxy_usage_sync', { message }),
 });
 
 function loadApirouterUsageConfig() {
@@ -1872,9 +1873,12 @@ function resolveAgyDefaultGateway() {
   return gatewayEnv.resolveAgyDefaultGateway();
 }
 
-async function refreshLlmproxyUsage(force = false) {
+async function refreshLlmproxyUsage(force = false, onProgress = null) {
   try {
-    const payload = await llmproxyUsageCollector.refresh(loadLlmproxyUsageConfig(), { force });
+    const payload = await llmproxyUsageCollector.refresh(loadLlmproxyUsageConfig(), {
+      force,
+      ...(typeof onProgress === 'function' ? { onProgress } : {}),
+    });
     return payload?.status === 'disabled'
       ? { ...payload, type: 'llmproxy_usage', ok: false }
       : { ...payload, type: 'llmproxy_usage' };
@@ -6211,7 +6215,8 @@ wss.on('connection', (ws, req) => {
           wsSend(ws, { ...cachedUsage, type: 'llmproxy_usage' });
         }
         if (!cachedUsage || !llmproxyUsageCollector.isFresh()) {
-          refreshLlmproxyUsage().then((usage) => wsSend(ws, usage));
+          refreshLlmproxyUsage(false, (partial) => wsSend(ws, { ...partial, type: 'llmproxy_usage' }))
+            .then((usage) => wsSend(ws, usage));
         }
         const cachedApirouterUsage = apirouterUsageCollector.getCached(loadApirouterUsageConfig());
         if (cachedApirouterUsage) {
@@ -6321,7 +6326,10 @@ wss.on('connection', (ws, req) => {
         wsSend(ws, { type: 'codex_config', config: getCodexConfigMasked() });
         break;
       case 'get_llmproxy_usage':
-        refreshLlmproxyUsage(msg.force === true).then((usage) => wsSend(ws, usage));
+        refreshLlmproxyUsage(
+          msg.force === true,
+          (partial) => wsSend(ws, { ...partial, type: 'llmproxy_usage' }),
+        ).then((usage) => wsSend(ws, usage));
         break;
       case 'get_apirouter_usage':
         refreshApirouterUsage(msg.force === true).then((usage) => wsSend(ws, usage));
