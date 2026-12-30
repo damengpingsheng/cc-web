@@ -55,6 +55,7 @@ const { createSessionBodySearch } = require('./lib/session-body-search');
 const { createUsageCollector } = require('./lib/llmproxy-usage');
 const { createApirouterUsageCollector } = require('./lib/apirouter-usage');
 const { createGatewayEnvResolver } = require('./lib/gateway-env');
+const { createGatewayRouterClient } = require('./lib/gateway-router-client');
 const {
   normalizeGateway,
   normalizeGatewayForAgent,
@@ -1831,6 +1832,7 @@ function applyCustomTemplateToSettings(tpl) {
 }
 
 const gatewayEnv = createGatewayEnvResolver({ env: process.env });
+const gatewayRouterClient = createGatewayRouterClient({ env: process.env, log: plog });
 
 function loadLlmproxyUsageConfig() {
   try {
@@ -1965,17 +1967,35 @@ async function fetchGatewayModels(upstream, { force = false } = {}) {
     return cache.models;
   }
   if (gatewayModelsInFlight[target]) return gatewayModelsInFlight[target];
-  const { baseUrl, apiKey: token } = gatewayEnv.resolveGateway(target);
-  const base = baseUrl.replace(/\/v1$/i, '').replace(/\/+$/, '');
-  if (!base || !token) return null;
   const request = (async () => {
     try {
+      const sharedRouter = await gatewayRouterClient.probe();
+      const sharedModelsUrl = sharedRouter?.available
+        ? gatewayRouterClient.buildRouteUrl(target, 'codex', '/v1/models')
+        : '';
+      const { baseUrl, apiKey: token } = gatewayEnv.resolveGateway(target);
+      const base = baseUrl.replace(/\/v1$/i, '').replace(/\/+$/, '');
+      let modelsUrl = '';
+      let reqHeaders = null;
+      if (sharedModelsUrl) {
+        modelsUrl = sharedModelsUrl;
+        reqHeaders = {
+          Authorization: `Bearer ${sharedRouter.dataToken || 'ccweb-router-token'}`,
+          'X-Gateway-Client': 'cc-web',
+          'anthropic-version': '2023-06-01',
+        };
+      } else if (base && token) {
+        modelsUrl = `${base}/v1/models`;
+        reqHeaders = { Authorization: `Bearer ${token}`, 'x-api-key': token, 'anthropic-version': '2023-06-01' };
+      } else {
+        return null;
+      }
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), 8000);
       let res;
       try {
-        res = await fetch(`${base}/v1/models`, {
-          headers: { Authorization: `Bearer ${token}`, 'x-api-key': token, 'anthropic-version': '2023-06-01' },
+        res = await fetch(modelsUrl, {
+          headers: reqHeaders,
           signal: ac.signal,
         });
       } finally {
@@ -4296,6 +4316,9 @@ function classifyAgyRuntimeError(condensed, gateway = '') {
   if (/forbidden|\b403\b|permission_error/i.test(condensed)) {
     return `Antigravity 请求被上游拒绝（HTTP 403，${gatewayText}）。网关地址和 API Key 可以正常使用；请检查该网关的模型权限或上游账号状态。`;
   }
+  if (/invalid_cli_envelope|"stage"\s*:\s*"cli_envelope"|expected a supported (?:text )?conversation with/i.test(condensed)) {
+    return `Antigravity 请求被上游 CLI 信封校验拒绝（HTTP 400，${gatewayText}）。请确认本机共享网关路由服务正在运行，或切回其他兼容网关后重试。`;
+  }
   return '';
 }
 
@@ -4327,6 +4350,9 @@ function formatRuntimeError(agent, raw, context = {}) {
   }
 
   if (agent === 'codex') {
+    if (/encrypted_content|encrypted history cannot be verified|invalid_encrypted_content/i.test(condensed)) {
+      return 'Codex 跨网关切换后历史加密推理项无法在当前网关验证（HTTP 400）。请确认本机共享网关路由服务正在运行以自动剥离并重试，或切回原网关 / 新建会话。';
+    }
     if (/stream disconnected before completion|stream closed before response\.completed|response\.completed/i.test(condensed)) {
       return 'Codex 上游响应流提前中断：当前自定义 API 的 Responses 流式协议没有完整发送 response.completed。请检查该 API 端点是否完整兼容 OpenAI Responses SSE，或切回确认兼容的 API 模板。';
     }
@@ -4356,6 +4382,9 @@ function formatRuntimeError(agent, raw, context = {}) {
 
   if (/ENOENT|not found|No such file/i.test(condensed)) {
     return '找不到 Claude CLI。请检查当前环境是否能直接运行 `claude`。';
+  }
+  if (/signature/i.test(condensed) && /(?:thinking|redacted_thinking)/i.test(condensed)) {
+    return 'Claude 跨网关切换后历史思考签名校验不通过（HTTP 400）。请确认本机共享网关路由服务正在运行以自动剥离并重试，或切回原网关 / 新建会话。';
   }
   if (/authentication|unauthorized|forbidden|api key|credential/i.test(condensed)) {
     return 'Claude 鉴权失败。请确认本机 Claude CLI 已完成登录，且凭据仍然有效。';
@@ -8697,8 +8726,15 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
       ? `Create and persist a durable goal for this thread: ${nonNativeGoalMatch[1].trim()}\n\nWork autonomously toward this goal now. Keep the goal updated with meaningful progress, and only mark it complete when the stated condition is satisfied.`
       : 'Clear the durable goal for this thread. Confirm that it has been removed.')
     : textValue;
+  // 探测本机共享网关路由服务（在线时通过 /route/<upstream>/<agent> 统一处理跨网关兼容恢复；
+  // 离线或未配置时自动回落原有直连，不影响 cc-web 独立运行）。
+  const shouldProbeSharedRouter = (sessionAgent === 'claude' && loadModelConfig().mode !== 'custom')
+    || (sessionAgent === 'codex' && loadCodexConfig().mode !== 'custom')
+    || (sessionAgent === 'agy' && Boolean(roundGateway));
+  const sharedRouter = shouldProbeSharedRouter ? await gatewayRouterClient.probe() : null;
+
   // 网关/模型已在第一次 await 前固定（roundGateway/roundModel），持久化仍保留磁盘上的新选择。
-  // 等待网关校验期间用户可能已经点了停止；真正拉起 CLI 之前再确认一次。
+  // 等待网关校验或路由探测期间用户可能已经点了停止；真正拉起 CLI 之前再确认一次。
   if (pendingCancelled()) return finishPendingCancelled(session);
 
   // 模型校验和代理就绪都会 await。等待期间另一个标签页可能已经成功切换网关、
@@ -8751,11 +8787,19 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
     spawnSpec = buildClaudeSpawnSpec(spawnSession, {
       attachments: resolvedAttachments,
       settingsPath: path.join(dir, 'claude-settings.json'),
+      sharedRouter,
     });
   } else if (sessionAgent === 'codex') {
-    spawnSpec = buildCodexSpawnSpec(spawnSession, { attachments: resolvedAttachments });
+    spawnSpec = buildCodexSpawnSpec(spawnSession, {
+      attachments: resolvedAttachments,
+      sharedRouter,
+    });
   } else {
-    spawnSpec = buildAgySpawnSpec(spawnSession, { attachments: resolvedAttachments });
+    spawnSpec = buildAgySpawnSpec(spawnSession, {
+      attachments: resolvedAttachments,
+      sharedRouter,
+      agyAutoCompactOverride: lastObservedAgyAutoCompactOverride.value || '512000',
+    });
   }
   if (spawnSpec?.error) {
     cleanRunDir(currentSessionId);
@@ -8941,6 +8985,7 @@ async function handleMessageRun(ws, msg, options, pendingRun) {
     // 记录实际传给 CLI 的模型，而不是磁盘上可能已被下一轮切换的新值。
     model: spawnSession.model || 'default',
     resume: spawnSpec.resume,
+    viaSharedRouter: Boolean(spawnSpec.viaSharedRouter),
     codexHomeDir: spawnSpec.codexHomeDir || null,
     codexRuntimeKey: spawnSpec.codexRuntimeKey || null,
     args: spawnSpec.args.join(' '),

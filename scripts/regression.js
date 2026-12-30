@@ -82,6 +82,9 @@ const {
   createGatewayEnvResolver,
 } = require(path.join(REPO_DIR, 'lib', 'gateway-env.js'));
 const {
+  createGatewayRouterClient,
+} = require(path.join(REPO_DIR, 'lib', 'gateway-router-client.js'));
+const {
   normalizeGateway,
   normalizeGatewayForAgent,
   gatewayParts,
@@ -3555,6 +3558,7 @@ async function main() {
   await testEmptyStreamBubbleCleanup();
   await testPendingSpawnCancellation();
   await testClaudeInteractiveRequests();
+  await testSharedGatewayRouterAndAgyBypass();
 
   // Static + HTTP-header checks for XSS hardening (Goal 2)
   await testXssHardening();
@@ -12384,6 +12388,253 @@ async function testClaudeInteractiveRequests() {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
   console.log('Claude interactive request checks passed.');
+}
+
+async function testSharedGatewayRouterAndAgyBypass() {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-web-shared-router-'));
+  const homeDir = path.join(tempRoot, 'home');
+  const agentsDir = path.join(homeDir, '.agents');
+  const routerDir = path.join(homeDir, 'Tools', 'orca-gateway-router');
+  const configDir = path.join(tempRoot, 'config');
+  const sessionsDir = path.join(tempRoot, 'sessions');
+  const logsDir = path.join(tempRoot, 'logs');
+  const workDir = path.join(tempRoot, 'work');
+  for (const dir of [homeDir, agentsDir, routerDir, configDir, sessionsDir, logsDir, workDir]) mkdirp(dir);
+
+  const dataToken = 'shared-router-test-token-0600';
+  const tokenFile = path.join(routerDir, 'data-token');
+  fs.writeFileSync(tokenFile, `${dataToken}\n`, { mode: 0o600 });
+
+  // 1) gateway-env.js: apirouter.env fallback and replace-me filtering
+  fs.writeFileSync(path.join(agentsDir, 'codex.env'), [
+    'APIROUTER_BASE_URL="https://apirouter.example/v1"',
+    'APIROUTER_API_KEY="replace-me"',
+    'LLMPROXY_BASE_URL="https://llmproxy.example/v1"',
+    'LLMPROXY_OPENAI_API_KEY="team-llmproxy-key"',
+  ].join('\n'));
+  fs.writeFileSync(path.join(agentsDir, 'apirouter.env'), 'OPENAI_API_KEY="sk-from-apirouter-env"\n');
+  const envResolver = createGatewayEnvResolver({ env: { HOME: homeDir } });
+  assert(envResolver.resolveGateway('apirouter').apiKey === 'sk-from-apirouter-env',
+    'gateway-env must fall back to ~/.agents/apirouter.env when APIROUTER_API_KEY is placeholder');
+  assert(envResolver.resolveGateway('llmproxy').apiKey === 'team-llmproxy-key',
+    'gateway-env must fall back to LLMPROXY_OPENAI_API_KEY when LLMPROXY_API_KEY is unset');
+  assert(envResolver.resolveAnthropicGateway('apirouter').authToken === 'sk-from-apirouter-env',
+    'gateway-env Anthropic apirouter route must also read ~/.agents/apirouter.env fallback');
+
+  // 2) gateway-router-client.js probe states + mock shared router HTTP server
+  const routerRequests = [];
+  let advertiseStateless = true;
+  const mockRouter = http.createServer((req, res) => {
+    routerRequests.push({ method: req.method, url: req.url, auth: req.headers.authorization || '', client: req.headers['x-gateway-client'] || '' });
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        service: 'orca-gateway-router',
+        version: '1.5.0',
+        stateless_route: advertiseStateless,
+        data_auth_required: true,
+      }));
+      return;
+    }
+    if (req.url === '/route/mm_magpie/codex/v1/models') {
+      if (req.headers.authorization !== `Bearer ${dataToken}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'unauthorized' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'openai/gpt-6.3-astra' }, { id: 'claude-sonnet-5' }] }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'not found' } }));
+  });
+  await new Promise((resolve, reject) => {
+    mockRouter.once('error', reject);
+    mockRouter.listen(0, '127.0.0.1', resolve);
+  });
+  const routerPort = mockRouter.address().port;
+  const routerBaseUrl = `http://127.0.0.1:${routerPort}`;
+
+  try {
+    const disabledClient = createGatewayRouterClient({ env: { CC_WEB_GATEWAY_ROUTER_URL: 'off', HOME: homeDir } });
+    assert((await disabledClient.probe()).available === false, 'CC_WEB_GATEWAY_ROUTER_URL=off must disable shared router');
+
+    const missingTokClient = createGatewayRouterClient({
+      env: { CC_WEB_GATEWAY_ROUTER_URL: routerBaseUrl, HOME: path.join(tempRoot, 'empty-home') },
+    });
+    const missingTokRes = await missingTokClient.probe();
+    assert(missingTokRes.available === false && missingTokRes.reason === 'missing_token',
+      `Missing data-token must fall back cleanly (got ${JSON.stringify(missingTokRes)})`);
+
+    advertiseStateless = false;
+    const unsupportedClient = createGatewayRouterClient({ env: { CC_WEB_GATEWAY_ROUTER_URL: routerBaseUrl, HOME: homeDir } });
+    assert((await unsupportedClient.probe()).reason === 'unsupported', 'Router without stateless_route must not be used');
+    advertiseStateless = true;
+
+    const okClient = createGatewayRouterClient({ env: { CC_WEB_GATEWAY_ROUTER_URL: routerBaseUrl, HOME: homeDir } });
+    const okRes = await okClient.probe();
+    assert(okRes.available === true && okRes.dataToken === dataToken,
+      `Shared router probe must succeed with 0600 data-token (got ${JSON.stringify(okRes)})`);
+
+    // 3) Agent runtime unit checks: Claude/Codex/AGY shared router URLs + AGY managed wrapper bypass
+    const runtime = createAgentRuntime({
+      processEnv: {
+        HOME: homeDir,
+        USER: 'huxiaojie',
+        HOSTNAME: 'devbox.local',
+        CODEX_LITELLM_END_USER_ID: 'huxiaojie',
+        CODEX_CLIENT_HOSTNAME: 'devbox',
+      },
+      CLAUDE_PATH: '/opt/claude-code/bin/claude',
+      CODEX_PATH: '/opt/codex/bin/codex',
+      AGY_PATH: '/opt/antigravity/bin/agy',
+      AGY_REAL_PATH: '/opt/antigravity/cli/current/bin/agy',
+      fsExistsSync: (p) => p === '/opt/antigravity/cli/current/bin/agy',
+      MODEL_MAP: {},
+      loadModelConfig: () => ({ mode: 'local' }),
+      applyCustomTemplateToSettings: () => {},
+      loadCodexConfig: () => ({ mode: 'local', gateway: 'direct-llmproxy' }),
+      prepareCodexCustomRuntime: () => ({ mode: 'local' }),
+      resolveCodexGatewayEnv: (upstream) => ({ baseUrl: `https://${upstream}.example/v1`, apiKey: `real-${upstream}-key` }),
+      resolveAnthropicGateway: (upstream) => ({ baseUrl: `https://${upstream}.example`, authToken: `real-${upstream}-tok` }),
+      resolveAgyDefaultGateway: () => ({ baseUrl: '', apiKey: '' }),
+      gatewayParts,
+      wsSend: () => {},
+      truncateObj: (x) => x,
+      sanitizeToolInput: (_, x) => x,
+      isInjectedClaudeUserEntry: () => false,
+      loadSession: () => null,
+      saveSession: () => {},
+      setRuntimeSessionId: () => {},
+      clearRuntimeSessionId: () => {},
+      getRuntimeSessionId: () => null,
+    });
+
+    const claudeShared = runtime.buildClaudeSpawnSpec(
+      { id: 'sess-c1', model: 'claude-sonnet-5', permissionMode: 'yolo', cwd: workDir, codexGateway: 'direct-apirouter' },
+      { settingsPath: path.join(tempRoot, 'claude-settings.json'), sharedRouter: okRes },
+    );
+    assert(claudeShared.viaSharedRouter === true, 'Claude spawn must mark viaSharedRouter=true');
+    assert(claudeShared.settingsEnv.ANTHROPIC_BASE_URL === `${routerBaseUrl}/route/apirouter/claude`,
+      `Claude must route via stateless /route/apirouter/claude (got ${claudeShared.settingsEnv.ANTHROPIC_BASE_URL})`);
+    assert(claudeShared.settingsEnv.ANTHROPIC_AUTH_TOKEN === dataToken,
+      'Claude settings file must hold local data-token rather than real upstream key');
+    assert(claudeShared.settingsEnv.ANTHROPIC_CUSTOM_HEADERS.includes('X-Gateway-Client: cc-web'),
+      'Claude shared router headers must identify cc-web client');
+    assert(claudeShared.env.NO_PROXY.includes('127.0.0.1') && claudeShared.env.NO_PROXY.includes('localhost'),
+      'Claude shared router spawn must bypass proxy for loopback');
+
+    const codexShared = runtime.buildCodexSpawnSpec(
+      { id: 'sess-x1', model: 'gpt-6.3-astra', permissionMode: 'yolo', cwd: workDir, codexGateway: 'direct-mm_magpie' },
+      { sharedRouter: okRes },
+    );
+    assert(codexShared.viaSharedRouter === true, 'Codex spawn must mark viaSharedRouter=true');
+    const codexProviderArg = codexShared.args.find((a) => a.startsWith('model_providers.ccweb_gateway={'));
+    assert(codexProviderArg.includes(`base_url="${routerBaseUrl}/route/mm_magpie/codex/v1"`),
+      `Codex must route via /route/mm_magpie/codex/v1 (got ${codexProviderArg})`);
+    assert(codexProviderArg.includes('supports_websockets=false') && codexProviderArg.includes('request_max_retries=6'),
+      'Codex shared router provider must disable websockets and set request_max_retries=6');
+    assert(codexProviderArg.includes('env_key="CC_WEB_GATEWAY_ROUTER_TOKEN"')
+      && codexShared.env.CC_WEB_GATEWAY_ROUTER_TOKEN === dataToken,
+      'Codex shared router spawn must pass data-token via CC_WEB_GATEWAY_ROUTER_TOKEN');
+    assert(codexShared.env.NO_PROXY.includes('127.0.0.1'), 'Codex shared router spawn must bypass proxy for loopback');
+
+    const agySharedMm = runtime.buildAgySpawnSpec(
+      { id: 'sess-a1', agent: 'agy', model: 'gemini-4-neon-high', permissionMode: 'yolo', cwd: workDir, codexGateway: 'direct-mm_magpie' },
+      { sharedRouter: okRes },
+    );
+    assert(agySharedMm.viaSharedRouter === true && agySharedMm.bypassedAgyWrapper === true,
+      'AGY explicit gateway must use shared router and bypass /opt/antigravity/bin/agy wrapper');
+    assert(agySharedMm.command === '/opt/antigravity/cli/current/bin/agy',
+      `AGY explicit gateway must exec real binary directly (got ${agySharedMm.command})`);
+    assert(agySharedMm.env.AGY_LLM_GATEWAY_URL === `${routerBaseUrl}/route/mm_magpie/agy`
+      && agySharedMm.env.AGY_LLM_GATEWAY_API_KEY === dataToken,
+      'AGY shared router env must target /route/mm_magpie/agy with data-token');
+    assert(!agySharedMm.env.AGY_CLI_AUTO_COMPACT_OVERRIDE,
+      'AGY mm_magpie route must not inject llmproxy/apirouter auto-compact override');
+    const agyHeaders = JSON.parse(agySharedMm.env.AGY_LLM_GATEWAY_HEADERS);
+    assert(agyHeaders['X-Gateway-Client'] === 'cc-web' && agyHeaders['X-LiteLLM-End-User-Id'] === 'huxiaojie',
+      'AGY bypass must preserve attribution headers and set X-Gateway-Client');
+
+    const agyDirectLlm = runtime.buildAgySpawnSpec(
+      { id: 'sess-a2', agent: 'agy', model: 'gemini-4-neon-high', permissionMode: 'yolo', cwd: workDir, codexGateway: 'direct-llmproxy' },
+      { sharedRouter: { available: false }, agyAutoCompactOverride: '512000' },
+    );
+    assert(agyDirectLlm.bypassedAgyWrapper === true && agyDirectLlm.command === '/opt/antigravity/cli/current/bin/agy',
+      'AGY direct explicit gateway must also bypass /opt/antigravity/bin/agy to prevent apirouter overwrite');
+    assert(agyDirectLlm.env.AGY_LLM_GATEWAY_URL === 'https://llmproxy.example'
+      && agyDirectLlm.env.AGY_LLM_GATEWAY_API_KEY === 'real-llmproxy-key'
+      && agyDirectLlm.env.AGY_CLI_AUTO_COMPACT_OVERRIDE === '512000',
+      'AGY direct llmproxy route must preserve selected URL, key, and auto-compact override');
+
+    const agyCliDefault = runtime.buildAgySpawnSpec(
+      { id: 'sess-a3', agent: 'agy', model: 'gemini-4-neon-high', permissionMode: 'yolo', cwd: workDir, codexGateway: '' },
+      { sharedRouter: okRes },
+    );
+    assert(agyCliDefault.command === '/opt/antigravity/bin/agy' && !agyCliDefault.viaSharedRouter,
+      'AGY cli-default (empty gateway) must keep managed wrapper and defer to CLI defaults');
+
+    // 4) End-to-end server.js check with shared router enabled
+    const port = await getFreePort();
+    const password = 'SharedRouter!234';
+    await withServer({
+      PORT: String(port),
+      CC_WEB_PASSWORD: password,
+      CC_WEB_CONFIG_DIR: configDir,
+      CC_WEB_SESSIONS_DIR: sessionsDir,
+      CC_WEB_LOGS_DIR: logsDir,
+      HOME: homeDir,
+      CLAUDE_PATH: MOCK_CLAUDE,
+      CODEX_PATH: MOCK_CODEX,
+      AGY_PATH: MOCK_AGY,
+      CC_WEB_GATEWAY_ROUTER_URL: routerBaseUrl,
+      APIROUTER_BASE_URL: 'https://apirouter.example/v1',
+      APIROUTER_API_KEY: 'apirouter-key',
+      LLMPROXY_BASE_URL: 'https://llmproxy.example/v1',
+      LLMPROXY_API_KEY: 'llmproxy-key',
+      MM_MAGPIE_BASE_URL: 'https://mm.example/v1',
+      MM_MAGPIE_API_KEY: 'mm-magpie-key',
+    }, async () => {
+      const { ws, messages } = await connectWs(port, password);
+      try {
+        await nextMessage(messages, ws, (msg) => msg.type === 'session_list');
+        // Trigger list_models for mm_magpie -> should fetch via /route/mm_magpie/codex/v1/models with data-token
+        ws.send(JSON.stringify({ type: 'list_models', agent: 'codex', gateway: 'direct-mm_magpie', seq: 77 }));
+        const modelOpts = await nextMessage(messages, ws, (msg) => msg.type === 'model_options' && msg.seq === 77);
+        assert(modelOpts.gateway === 'mm_magpie', `Expected mm_magpie gateway in model_options, got ${modelOpts.gateway}`);
+        assert(routerRequests.some((r) => r.url === '/route/mm_magpie/codex/v1/models' && r.auth === `Bearer ${dataToken}`),
+          'fetchGatewayModels must use shared router /route/mm_magpie/codex/v1/models with Bearer data-token');
+
+        // Spawn a Codex session on direct-mm_magpie and verify process_spawn uses shared router
+        ws.send(JSON.stringify({
+          type: 'new_session', agent: 'codex', cwd: workDir, mode: 'yolo', codexGateway: 'direct-mm_magpie',
+        }));
+        const info = await nextMessage(messages, ws, (msg) => msg.type === 'session_info' && msg.agent === 'codex');
+        ws.send(JSON.stringify({
+          type: 'message', text: 'shared router codex turn', sessionId: info.sessionId, mode: 'yolo', agent: 'codex',
+        }));
+        await nextMessage(messages, ws, (msg) => msg.type === 'done' && msg.sessionId === info.sessionId);
+
+        const spawnEv = fs.readFileSync(path.join(logsDir, 'process.log'), 'utf8')
+          .split('\n').filter(Boolean)
+          .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+          .find((item) => item?.event === 'process_spawn' && item.sessionId === info.sessionId.slice(0, 8));
+        assert(spawnEv?.viaSharedRouter === true, 'Server spawn log must record viaSharedRouter=true');
+        assert(spawnEv.args.includes(`base_url="${routerBaseUrl}/route/mm_magpie/codex/v1"`),
+          `Server Codex spawn must route through shared router (got ${spawnEv.args})`);
+        assert(spawnEv.args.includes('supports_websockets=false'),
+          'Server Codex shared-router spawn must pass supports_websockets=false');
+      } finally {
+        ws.close();
+      }
+    });
+  } finally {
+    mockRouter.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+  console.log('Shared gateway router & AGY wrapper bypass checks passed.');
 }
 
 main().catch((err) => {

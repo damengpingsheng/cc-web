@@ -102,10 +102,11 @@
 ### 2.4 企业网关路由与并发锁优化
 
 1. **会话级网关切换**：
-   本机 `/opt/antigravity/bin/agy` 包装脚本使用 `${AGY_LLM_GATEWAY_URL:-$_agy_base}` 与 `${AGY_LLM_GATEWAY_API_KEY:-$_agy_key}`，且 `/etc/antigravity-cli/antigravity.env` 未硬编码覆盖这两个变量。因此：
+   团队托管的 `/opt/antigravity/bin/agy` 包装脚本在加载 `/opt/agents/load-env.sh` 后，若检测到 `~/.agents/apirouter.env` 存在且无 `~/.agents/use-llmproxy-gateway`，会无条件把 `AGY_LLM_GATEWAY_URL` 与 `AGY_LLM_GATEWAY_API_KEY` 覆盖成 `apirouter`。因此：
    - `agy` 无需经过 `codex-api-proxy`（直接走网关的 OpenAI Chat Completions 兼容端点 `{base}/v1/chat/completions`）。
-   - 当会话选择 `apirouter` 或 `llmproxy` 上游时，`buildAgySpawnSpec` 从 `resolveCodexGatewayEnv(route.upstream)` 取出 `baseUrl`（去掉末尾 `/v1`，因 `agy` 会自行拼接 `/v1/...`）与 `apiKey`，注入子进程 `env.AGY_LLM_GATEWAY_URL`、`env.AGY_LLM_GATEWAY_API_KEY`、`env.AGY_LLM_GATEWAY_WIRE_PROTOCOL = 'openai'`。
-   - 当会话已指定 `apirouter` 或 `llmproxy`（`direct-apirouter` / `direct-llmproxy`）但缺少对应的 `APIROUTER_*` / `LLMPROXY_*` 凭据时，直接向用户返回错误提示并中止本次调用（避免在用户不知情的情况下静默串路由到其他网关）；仅当会话未绑定具体网关时，依次回退 `~/.agents/antigravity.env` 与 `/opt/antigravity/bin/agy` 自身的团队默认配置。
+   - 当会话显式选择 `apirouter` / `llmproxy` / `mm_magpie` 上游时，`buildAgySpawnSpec` 在检测到默认包装路径 `/opt/antigravity/bin/agy` 且真实二进制 `/opt/antigravity/cli/current/bin/agy` 存在时，直接拉起真实二进制并补齐 `AGY_LLM_GATEWAY_HEADERS`、`AGY_LLM_GATEWAY_MODELS`、`AGY_LLM_GATEWAY_TIER_*`、`AGY_CLI_AUTO_COMPACT_OVERRIDE`、`AGY_CLI_DISABLE_AUTO_UPDATE` 与 `NO_PROXY` 等非路由默认值，防止所选网关被启动脚本改写。
+   - 若本机共享网关路由服务（`http://127.0.0.1:18787`，`stateless_route: true` + `0600` `data-token`）在线，三类 Agent 在内置网关模式下优先通过 `/route/<upstream>/<agent>` 转发，统一复用跨网关兼容恢复（含 AGY 发往 `mm_magpie` 时的 `<SYSTEM_MESSAGE>` 折叠）；服务不可达或未配置 token 时自动回退到直连上游。
+   - 仅当会话未绑定具体网关（`cli-default`）时，依次回退 `~/.agents/antigravity.env` 与 `/opt/antigravity/bin/agy` 自身的团队默认配置。
 2. **跳过重复的用户配置同步锁**：
    `/opt/antigravity/bin/agy` 每次启动默认运行 `python3 /opt/antigravity/libexec/sync-user-config.py` 并竞争 `~/.gemini/antigravity-cli/.team-sync.lock`。在 `cc-web` 中，对 `resume === true`（已有 `agyConversationId`）的轮次默认设置 `env.ANTIGRAVITY_USER_SYNC_DISABLED = '1'`，消除多会话并发锁等待与额外 Python 启动耗时；新建会话首轮保留同步以确保 `~/.gemini/config/mcp_config.json` 与技能目录最新。
 3. **环境清理**：
